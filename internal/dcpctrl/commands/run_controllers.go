@@ -60,6 +60,7 @@ If --workload-id is set, newly-created persistent Containers, Executables, Conta
 	kubeconfig.EnsureKubeconfigPortFlag(runControllersCmd.Flags())
 
 	container_flags.EnsureRuntimeFlag(runControllersCmd.Flags())
+	container_flags.EnsureTestContainerOrchestratorSocketFlag(runControllersCmd.Flags())
 	cmds.AddWorkloadIDFlag(runControllersCmd)
 
 	cmds.AddMonitorFlags(runControllersCmd)
@@ -153,9 +154,15 @@ func runControllers(log logr.Logger) func(cmd *cobra.Command, _ []string) error 
 
 		processExecutor := process.NewOSExecutor(log)
 		defer processExecutor.Dispose()
-		containerOrchestrator, orchestratorErr := runtimes.FindAvailableContainerRuntime(ctrlCtx, log.WithName("ContainerOrchestrator").WithValues("ContainerRuntime", container_flags.GetRuntimeFlagValue()), processExecutor)
-		if orchestratorErr != nil {
-			return orchestratorErr
+		containerOrchestrator := container_flags.TryGetRemoteContainerOrchestrator(ctrlCtx, log.WithName("RemoteContainerOrchestrator"))
+		if containerOrchestrator != nil {
+			log.V(1).Info("Using the test container orchestrator instead of a container runtime")
+		} else {
+			runtimeOrchestrator, orchestratorErr := runtimes.FindAvailableContainerRuntime(ctrlCtx, log.WithName("ContainerOrchestrator").WithValues("ContainerRuntime", container_flags.GetRuntimeFlagValue()), processExecutor)
+			if orchestratorErr != nil {
+				return orchestratorErr
+			}
+			containerOrchestrator = runtimeOrchestrator
 		}
 		// Start watching the status of the container orchestrator in the background
 		containerOrchestrator.EnsureBackgroundStatusUpdates(ctrlCtx)

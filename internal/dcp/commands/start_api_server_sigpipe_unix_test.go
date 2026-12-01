@@ -34,6 +34,7 @@ import (
 	"github.com/microsoft/dcp/internal/testutil/ctrlutil"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
+	"github.com/microsoft/dcp/pkg/logger"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
@@ -41,6 +42,9 @@ import (
 const (
 	apiServerStartedMarker   = "API server started"
 	controllersStartedMarker = "Starting workers"
+	programStartMarker       = "Starting DCP..."
+
+	controllerHostTestOrchestratorMarker = "Using the test container orchestrator instead of a container runtime"
 )
 
 type closedPipes uint32
@@ -126,11 +130,16 @@ func TestStartApiServerCleansUpSessionWhenOutputPipesAreClosed(t *testing.T) {
 			defer testCancel()
 
 			owner := startOwnerProcess(t, testCtx)
-			apiServer := startApiServerProcess(t, testCtx, tc.serverOnly, owner, "--monitor-interval", "1")
+			apiServer := startApiServerProcess(t, testCtx, owner, apiServerOptions{
+				serverOnly: tc.serverOnly,
+				extraArgs:  []string{"--monitor-interval", "1"},
+			})
 
 			waitForOutput(t, testCtx, apiServer, apiServerStartedMarker)
 			if !tc.serverOnly {
 				waitForOutput(t, testCtx, apiServer, controllersStartedMarker)
+				require.Contains(t, apiServer.stderr.String(), controllerHostTestOrchestratorMarker,
+					"the controller host must use the test container orchestrator, not a container runtime of the machine")
 			}
 
 			if tc.closed&closedPipesStdout != 0 {
@@ -147,15 +156,39 @@ func TestStartApiServerCleansUpSessionWhenOutputPipesAreClosed(t *testing.T) {
 	}
 }
 
+// Verifies that start-apiserver is not terminated by SIGPIPE when it writes to a closed stderr pipe while setting up
+// its logger (to report that its log socket is unavailable), and that it removes its session folder
+// after the monitored parent process exits.
+func TestStartApiServerCleansUpSessionWhenStderrIsClosedDuringLoggerSetup(t *testing.T) {
+	testCtx, testCancel := testutil.GetTestContext(t, 0)
+	defer testCancel()
+
+	diagnosticsLogFolder := t.TempDir()
+	owner := startOwnerProcess(t, testCtx)
+	apiServer := startApiServerProcess(t, testCtx, owner, apiServerOptions{
+		serverOnly:        true,
+		closedBeforeStart: closedPipesStderr,
+		extraEnv:          loggerSetupFailureEnv(diagnosticsLogFolder),
+		extraArgs:         []string{"--monitor-interval", "1"},
+	})
+
+	waitForDiagnosticsLogOutput(t, testCtx, apiServer, diagnosticsLogFolder, apiServerStartedMarker)
+	require.NoError(t, owner.Process.Kill())
+
+	requireExitedWithoutSignal(t, testCtx, apiServer)
+	require.NoDirExists(t, apiServer.sessionFolder)
+}
+
 // Verifies that start-apiserver removes its session folder when it fails during startup.
 func TestStartApiServerCleansUpSessionOnEarlyError(t *testing.T) {
 	testCtx, testCancel := testutil.GetTestContext(t, 0)
 	defer testCancel()
 
 	owner := startOwnerProcess(t, testCtx)
-	apiServer := startApiServerProcess(t, testCtx, true, owner,
-		"--workload-id", strings.Repeat("a", commonapi.MaxWorkloadIDLength+1),
-	)
+	apiServer := startApiServerProcess(t, testCtx, owner, apiServerOptions{
+		serverOnly: true,
+		extraArgs:  []string{"--workload-id", strings.Repeat("a", commonapi.MaxWorkloadIDLength+1)},
+	})
 
 	select {
 	case <-apiServer.exited:
@@ -166,8 +199,9 @@ func TestStartApiServerCleansUpSessionOnEarlyError(t *testing.T) {
 	require.NoDirExists(t, apiServer.sessionFolder)
 }
 
-// Verifies that a command without SIGPIPE signal handling keeps the default behavior
-// and is terminated by SIGPIPE when writing to a closed stdout pipe.
+// Verifies that a command without SIGPIPE signal handling is not terminated when it writes to a closed stderr pipe
+// while setting up its logger, but once it starts executing, it is terminated by SIGPIPE (the default behavior)
+// when it writes to a closed stdout pipe.
 func TestCommandWithoutSigpipeSignalHandlingIsTerminatedBySigpipe(t *testing.T) {
 	testCtx, testCancel := testutil.GetTestContext(t, 0)
 	defer testCancel()
@@ -175,14 +209,21 @@ func TestCommandWithoutSigpipeSignalHandlingIsTerminatedBySigpipe(t *testing.T) 
 	dcppaths.EnableTestPathProbing()
 	dcpPath, dcpPathErr := dcppaths.GetDcpExePath()
 	require.NoError(t, dcpPathErr)
-	stdoutRead, stdoutWrite, pipeErr := os.Pipe()
-	require.NoError(t, pipeErr)
+	stdoutRead, stdoutWrite, stdoutPipeErr := os.Pipe()
+	require.NoError(t, stdoutPipeErr)
 	require.NoError(t, stdoutRead.Close())
+	stderrRead, stderrWrite, stderrPipeErr := os.Pipe()
+	require.NoError(t, stderrPipeErr)
+	require.NoError(t, stderrRead.Close())
+	diagnosticsLogFolder := t.TempDir()
 
 	command := exec.CommandContext(testCtx, dcpPath, "version")
+	command.Env = append(os.Environ(), loggerSetupFailureEnv(diagnosticsLogFolder)...)
 	command.Stdout = stdoutWrite
+	command.Stderr = stderrWrite
 	require.NoError(t, command.Start())
 	require.NoError(t, stdoutWrite.Close())
+	require.NoError(t, stderrWrite.Close())
 
 	runErr := command.Wait()
 	var exitErr *exec.ExitError
@@ -191,6 +232,11 @@ func TestCommandWithoutSigpipeSignalHandlingIsTerminatedBySigpipe(t *testing.T) 
 	require.True(t, isWaitStatus)
 	require.True(t, waitStatus.Signaled(), "expected 'dcp version' to be terminated by a signal")
 	require.Equal(t, syscall.SIGPIPE, waitStatus.Signal())
+
+	// The program start message is logged after logger setup, right before the command starts executing.
+	diagnosticsLog, readErr := readDiagnosticsLogs(diagnosticsLogFolder)
+	require.NoError(t, readErr)
+	require.Contains(t, diagnosticsLog, programStartMarker, "'dcp version' was terminated before it started executing")
 }
 
 func startOwnerProcess(t *testing.T, ctx context.Context) *exec.Cmd {
@@ -215,12 +261,25 @@ func startOwnerProcess(t *testing.T, ctx context.Context) *exec.Cmd {
 	return command
 }
 
+// apiServerOptions configures the start-apiserver process started by startApiServerProcess().
+type apiServerOptions struct {
+	// Runs only the API server, without the controller host.
+	serverOnly bool
+
+	// Output pipes whose reader is closed before start-apiserver starts, so that even its first write to them fails.
+	closedBeforeStart closedPipes
+
+	// Environment variables that override the variables inherited from the test process.
+	extraEnv []string
+
+	extraArgs []string
+}
+
 func startApiServerProcess(
 	t *testing.T,
 	ctx context.Context,
-	serverOnly bool,
 	owner *exec.Cmd,
-	extraArgs ...string,
+	opts apiServerOptions,
 ) *apiServerProcess {
 	t.Helper()
 
@@ -233,28 +292,38 @@ func startApiServerProcess(
 	t.Cleanup(func() { _ = os.RemoveAll(sessionFolder) })
 	kubeconfigPath := filepath.Join(t.TempDir(), "kubeconfig")
 
+	// The test container orchestrator keeps the API server, and the controller host,
+	// from using (and cleaning up) resources of a container runtime installed on the machine.
+	tco, tcoErr := ctrlutil.NewTestContainerOrchestrator(
+		context.WithoutCancel(ctx),
+		logr.Discard(),
+		ctrlutil.TcoOptionEnableSocketListener,
+	)
+	require.NoError(t, tcoErr)
+	t.Cleanup(func() { _ = tco.Close() })
+
 	args := []string{
 		"-v=debug",
 		"start-apiserver",
 		"--kubeconfig", kubeconfigPath,
 		"--monitor", strconv.Itoa(owner.Process.Pid),
+		"--test-container-orchestrator-socket", tco.GetSocketFilePath(),
 	}
-	if serverOnly {
-		tco, tcoErr := ctrlutil.NewTestContainerOrchestrator(
-			context.WithoutCancel(ctx),
-			logr.Discard(),
-			ctrlutil.TcoOptionEnableSocketListener,
-		)
-		require.NoError(t, tcoErr)
-		t.Cleanup(func() { _ = tco.Close() })
-		args = append(args, "--server-only", "--test-container-orchestrator-socket", tco.GetSocketFilePath())
+	if opts.serverOnly {
+		args = append(args, "--server-only")
 	}
-	args = append(args, extraArgs...)
+	args = append(args, opts.extraArgs...)
 
 	stdoutRead, stdoutWrite, stdoutPipeErr := os.Pipe()
 	require.NoError(t, stdoutPipeErr)
 	stderrRead, stderrWrite, stderrPipeErr := os.Pipe()
 	require.NoError(t, stderrPipeErr)
+	if opts.closedBeforeStart&closedPipesStdout != 0 {
+		require.NoError(t, stdoutRead.Close())
+	}
+	if opts.closedBeforeStart&closedPipesStderr != 0 {
+		require.NoError(t, stderrRead.Close())
+	}
 
 	// Do not use exec.CommandContext(): it kills the process on context cancellation, preventing cleanup.
 	command := exec.Command(dcpPath, args...)
@@ -266,6 +335,7 @@ func startApiServerProcess(
 		fmt.Sprintf("%s=%s", usvc_io.DCP_SESSION_FOLDER, sessionFolder),
 		fmt.Sprintf("%s=%s", statestore.DCP_STATE_STORE_PATH, filepath.Join(sessionFolder, "state.sqlite3")),
 	)
+	command.Env = append(command.Env, opts.extraEnv...)
 	command.Stdout = stdoutWrite
 	command.Stderr = stderrWrite
 	require.NoError(t, command.Start())
@@ -313,6 +383,57 @@ func waitForOutput(t *testing.T, ctx context.Context, apiServer *apiServerProces
 		return strings.Contains(apiServer.stderr.String(), marker), nil
 	})
 	require.NoError(t, pollErr, "waiting for start-apiserver output '%s'", marker)
+}
+
+// waitForDiagnosticsLogOutput waits until a diagnostics log written to the given folder contains the marker.
+func waitForDiagnosticsLogOutput(
+	t *testing.T,
+	ctx context.Context,
+	apiServer *apiServerProcess,
+	diagnosticsLogFolder string,
+	marker string,
+) {
+	t.Helper()
+	pollErr := wait.PollUntilContextCancel(ctx, 50*time.Millisecond, true, func(context.Context) (bool, error) {
+		select {
+		case <-apiServer.exited:
+			return false, fmt.Errorf("start-apiserver exited prematurely: %v", apiServer.exitErr)
+		default:
+		}
+		diagnosticsLog, readErr := readDiagnosticsLogs(diagnosticsLogFolder)
+		if readErr != nil {
+			return false, readErr
+		}
+		return strings.Contains(diagnosticsLog, marker), nil
+	})
+	require.NoError(t, pollErr, "waiting for start-apiserver diagnostics log output '%s'", marker)
+}
+
+// readDiagnosticsLogs returns the combined contents of the diagnostics logs in the given folder.
+func readDiagnosticsLogs(diagnosticsLogFolder string) (string, error) {
+	logFiles, globErr := filepath.Glob(filepath.Join(diagnosticsLogFolder, "*.log"))
+	if globErr != nil {
+		return "", globErr
+	}
+	var diagnosticsLog strings.Builder
+	for _, logFile := range logFiles {
+		content, readErr := os.ReadFile(logFile)
+		if readErr != nil {
+			return "", readErr
+		}
+		diagnosticsLog.Write(content)
+	}
+	return diagnosticsLog.String(), nil
+}
+
+// loggerSetupFailureEnv returns environment variables that make a DCP command write its diagnostics log to the given folder,
+// and make its logger setup write an error to stderr, because the specified log socket does not exist.
+func loggerSetupFailureEnv(diagnosticsLogFolder string) []string {
+	return []string{
+		fmt.Sprintf("%s=%s", logger.DCP_LOG_SOCKET, filepath.Join(diagnosticsLogFolder, "missing.sock")),
+		fmt.Sprintf("%s=debug", logger.DCP_DIAGNOSTICS_LOG_LEVEL),
+		fmt.Sprintf("%s=%s", logger.DCP_DIAGNOSTICS_LOG_FOLDER, diagnosticsLogFolder),
+	}
 }
 
 func requireExitedWithoutSignal(t *testing.T, ctx context.Context, apiServer *apiServerProcess) {

@@ -6,9 +6,12 @@
 package hosting
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os/exec"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	internal_testutil "github.com/microsoft/dcp/internal/testutil"
+	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
@@ -25,6 +29,10 @@ const (
 
 	// The test executor hands out sequential PIDs starting at 1, and every test uses its own executor.
 	firstTestProcessPID process.Pid_t = 1
+
+	// How long tests watch for something that must not happen (for example, a blocked call returning).
+	// The absence of an event can only be observed for a limited time, so a short, fixed period is used.
+	absenceObservationPeriod = 200 * time.Millisecond
 )
 
 // newTestCommandService creates a CommandService backed by an executor that never runs a real process.
@@ -204,9 +212,9 @@ func (e *exitErrorExecutor) StartProcess(
 
 var _ process.Executor = (*exitErrorExecutor)(nil)
 
-// Verifies that CommandService forwards command stdout and stderr to the configured destinations,
+// Verifies that CommandService forwards the command stderr to the configured destination,
 // and keeps forwarding after Run returns for a service that outlives its context, until the command exits.
-func Test_CommandService_ForwardsOutputUntilCommandExits(t *testing.T) {
+func Test_CommandService_ForwardsStderrUntilCommandExits(t *testing.T) {
 	execCtx, cancelExecCtx := testutil.GetTestContext(t, hostingTestTimeout)
 	defer cancelExecCtx()
 
@@ -216,10 +224,8 @@ func Test_CommandService_ForwardsOutputUntilCommandExits(t *testing.T) {
 	svcCtx, cancelSvcCtx := context.WithCancel(execCtx)
 	defer cancelSvcCtx()
 
-	svc := newTestCommandService(t, executor, CommandServiceRunOptionShowStdout|CommandServiceRunOptionShowStderr|CommandServiceRunOptionDontTerminate)
-	stdoutWrites := make(chan string, 10)
+	svc := newTestCommandService(t, executor, CommandServiceRunOptionShowStderr|CommandServiceRunOptionDontTerminate)
 	stderrWrites := make(chan string, 10)
-	svc.stdout = channelWriter(stdoutWrites)
 	svc.stderr = channelWriter(stderrWrites)
 
 	runResult := runCommandServiceAsync(svc, svcCtx)
@@ -227,24 +233,141 @@ func Test_CommandService_ForwardsOutputUntilCommandExits(t *testing.T) {
 	pe, found := executor.FindByPid(firstTestProcessPID)
 	require.True(t, found)
 
-	_, stdoutWriteErr := pe.Cmd.Stdout.Write([]byte("out before cancel\r\n"))
-	require.NoError(t, stdoutWriteErr)
 	_, stderrWriteErr := pe.Cmd.Stderr.Write([]byte("err before cancel\n"))
 	require.NoError(t, stderrWriteErr)
-	requireForwarded(t, execCtx, stdoutWrites, "out before cancel\r\n")
 	requireForwarded(t, execCtx, stderrWrites, "err before cancel\n")
 
 	cancelSvcCtx()
 	require.NoError(t, <-runResult)
 
-	_, stdoutWriteErr = pe.Cmd.Stdout.Write([]byte("out after cancel\n"))
-	require.NoError(t, stdoutWriteErr, "command output must stay writable while the command runs")
 	_, stderrWriteErr = pe.Cmd.Stderr.Write([]byte("err after cancel"))
 	require.NoError(t, stderrWriteErr, "command output must stay writable while the command runs")
 
 	executor.SimulateProcessExit(t, firstTestProcessPID, 0)
-	requireForwarded(t, execCtx, stdoutWrites, "out after cancel\n")
-	requireForwarded(t, execCtx, stderrWrites, "err after cancel\n")
+	requireForwarded(t, execCtx, stderrWrites, "err after cancel"+string(osutil.LineSep()))
+}
+
+// Verifies that CommandService.Run, after the command exits, does not return until the output
+// that the command wrote before exiting has been forwarded.
+func Test_CommandService_RunWaitsForStderrForwarding(t *testing.T) {
+	execCtx, cancelExecCtx := testutil.GetTestContext(t, hostingTestTimeout)
+	defer cancelExecCtx()
+
+	executor := internal_testutil.NewTestProcessExecutor(execCtx)
+	defer executor.Dispose()
+
+	svc := newTestCommandService(t, executor, CommandServiceRunOptionShowStderr)
+	stderr := newBlockingWriter()
+	defer stderr.unblock()
+	svc.stderr = stderr
+	// The test, rather than the drain timeout, decides when forwarding can complete.
+	svc.outputDrainTimeout = hostingTestTimeout
+
+	runResult := runCommandServiceAsync(svc, execCtx)
+	waitForTestProcessStart(t, execCtx, executor)
+	pe, found := executor.FindByPid(firstTestProcessPID)
+	require.True(t, found)
+
+	_, writeErr := pe.Cmd.Stderr.Write([]byte("final output\n"))
+	require.NoError(t, writeErr)
+	executor.SimulateProcessExit(t, firstTestProcessPID, 0)
+
+	select {
+	case <-stderr.writeStarted:
+	case <-execCtx.Done():
+		require.FailNow(t, "timed out waiting for the command output to be forwarded")
+	}
+
+	select {
+	case <-runResult:
+		require.FailNow(t, "Run returned before the command output was forwarded")
+	case <-time.After(absenceObservationPeriod):
+	}
+
+	stderr.unblock()
+	require.NoError(t, <-runResult)
+	require.Equal(t, "final output\n", stderr.String())
+}
+
+// Verifies that CommandService.Run returns after the command exits even if the command output
+// cannot be forwarded because the destination does not accept it.
+func Test_CommandService_RunReturnsWhenStderrForwardingIsStuck(t *testing.T) {
+	execCtx, cancelExecCtx := testutil.GetTestContext(t, hostingTestTimeout)
+	defer cancelExecCtx()
+
+	executor := internal_testutil.NewTestProcessExecutor(execCtx)
+	defer executor.Dispose()
+
+	svc := newTestCommandService(t, executor, CommandServiceRunOptionShowStderr)
+	stderr := newBlockingWriter()
+	defer stderr.unblock()
+	svc.stderr = stderr
+	svc.outputDrainTimeout = time.Millisecond
+
+	runResult := runCommandServiceAsync(svc, execCtx)
+	waitForTestProcessStart(t, execCtx, executor)
+	pe, found := executor.FindByPid(firstTestProcessPID)
+	require.True(t, found)
+
+	_, writeErr := pe.Cmd.Stderr.Write([]byte("output that cannot be forwarded\n"))
+	require.NoError(t, writeErr)
+	executor.SimulateProcessExit(t, firstTestProcessPID, 0)
+
+	select {
+	case runErr := <-runResult:
+		require.NoError(t, runErr)
+	case <-execCtx.Done():
+		require.FailNow(t, "Run did not return while the command output could not be forwarded")
+	}
+}
+
+// Verifies that CommandService makes the command wait when its output is written faster than it can be forwarded,
+// instead of buffering an unlimited amount of output in memory.
+func Test_CommandService_ThrottlesCommandWhenStderrForwardingFallsBehind(t *testing.T) {
+	execCtx, cancelExecCtx := testutil.GetTestContext(t, hostingTestTimeout)
+	defer cancelExecCtx()
+
+	executor := internal_testutil.NewTestProcessExecutor(execCtx)
+	defer executor.Dispose()
+
+	svc := newTestCommandService(t, executor, CommandServiceRunOptionShowStderr)
+	stderr := newBlockingWriter()
+	defer stderr.unblock()
+	svc.stderr = stderr
+	// Run must return only after all output has been forwarded, so that the output can be verified.
+	svc.outputDrainTimeout = hostingTestTimeout
+
+	runResult := runCommandServiceAsync(svc, execCtx)
+	waitForTestProcessStart(t, execCtx, executor)
+	pe, found := executor.FindByPid(firstTestProcessPID)
+	require.True(t, found)
+
+	// While the destination is blocked, the forwarder can hold at most one line buffer and one pipe buffer of output.
+	line := strings.Repeat("a", 1023) + "\n"
+	output := []byte(strings.Repeat(line, 3*maxForwardedOutputBufferSize/len(line)))
+	writeResult := make(chan error, 1)
+	go func() {
+		_, writeErr := pe.Cmd.Stderr.Write(output)
+		writeResult <- writeErr
+	}()
+
+	select {
+	case <-writeResult:
+		require.FailNow(t, "the command output was buffered without limit while it could not be forwarded")
+	case <-time.After(absenceObservationPeriod):
+	}
+
+	stderr.unblock()
+	select {
+	case writeErr := <-writeResult:
+		require.NoError(t, writeErr)
+	case <-execCtx.Done():
+		require.FailNow(t, "the command output was not forwarded after the destination accepted it")
+	}
+
+	executor.SimulateProcessExit(t, firstTestProcessPID, 0)
+	require.NoError(t, <-runResult)
+	require.Equal(t, len(output), len(stderr.String()))
 }
 
 // channelWriter reports every write as a separate string.
@@ -253,6 +376,44 @@ type channelWriter chan<- string
 func (w channelWriter) Write(p []byte) (int, error) {
 	w <- string(p)
 	return len(p), nil
+}
+
+// blockingWriter blocks all writes until unblock() is called, and records everything written to it.
+type blockingWriter struct {
+	// Closed when the first write starts.
+	writeStarted chan struct{}
+
+	unblocked   chan struct{}
+	startOnce   sync.Once
+	unblockOnce sync.Once
+	contentLock sync.Mutex
+	content     bytes.Buffer
+}
+
+func newBlockingWriter() *blockingWriter {
+	return &blockingWriter{
+		writeStarted: make(chan struct{}),
+		unblocked:    make(chan struct{}),
+	}
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	w.startOnce.Do(func() { close(w.writeStarted) })
+	<-w.unblocked
+
+	w.contentLock.Lock()
+	defer w.contentLock.Unlock()
+	return w.content.Write(p)
+}
+
+func (w *blockingWriter) unblock() {
+	w.unblockOnce.Do(func() { close(w.unblocked) })
+}
+
+func (w *blockingWriter) String() string {
+	w.contentLock.Lock()
+	defer w.contentLock.Unlock()
+	return w.content.String()
 }
 
 func requireForwarded(t *testing.T, ctx context.Context, writes <-chan string, expected string) {

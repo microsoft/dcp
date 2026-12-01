@@ -19,6 +19,7 @@ import (
 
 	"github.com/microsoft/dcp/internal/apiserver"
 	"github.com/microsoft/dcp/internal/appmgmt"
+	container_flags "github.com/microsoft/dcp/internal/containers/flags"
 	"github.com/microsoft/dcp/internal/dcppaths"
 	"github.com/microsoft/dcp/internal/hosting"
 	"github.com/microsoft/dcp/internal/notifications"
@@ -268,6 +269,9 @@ func newRunControllersService(appRootDir string, invocationFlags []string, log l
 	}
 	allArgs = append(allArgs, "--monitor-identity-time", monitorHandle.IdentityTime.Format(osutil.RFC3339MiliTimestampFormat))
 
+	// Only the built-in controller host supports the test container orchestrator.
+	allArgs = append(allArgs, container_flags.GetTestContainerOrchestratorSocketInvocationFlag()...)
+
 	dcpPath, dcpPathErr := dcppaths.GetDcpExePath()
 	if dcpPathErr != nil {
 		log.Error(dcpPathErr, "Could not determine DCP executable path for running built-in controllers")
@@ -277,6 +281,8 @@ func newRunControllersService(appRootDir string, invocationFlags []string, log l
 	cmd.Env = os.Environ()    // Use DCP CLI environment
 	logger.WithSessionId(cmd) // Ensure the session ID is passed to the command
 	cmd.Dir = appRootDir
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
 
 	// Do not share the process group with dcp CLI process.
 	// This allows us, upon reception of Ctrl-C, to delay the shutdown
@@ -284,6 +290,6 @@ func newRunControllersService(appRootDir string, invocationFlags []string, log l
 	// before terminating the API server.
 	process.ForkFromParent(cmd)
 
-	hostingOpts := hosting.CommandServiceRunOptionShowStdout | hosting.CommandServiceRunOptionShowStderr | hosting.CommandServiceRunOptionDontTerminate
+	hostingOpts := hosting.CommandServiceRunOptionShowStderr | hosting.CommandServiceRunOptionDontTerminate
 	return hosting.NewCommandService("DCP controller host", cmd, process.NewOSExecutor(log), hostingOpts, log), nil
 }

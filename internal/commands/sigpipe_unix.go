@@ -17,7 +17,38 @@ import (
 var (
 	sigpipeSignalHandlingOnce sync.Once
 	sigpipeCh                 chan os.Signal
+
+	startupSigpipeLock sync.Mutex
+	startupSigpipeCh   chan os.Signal
 )
+
+// HandleSigpipeSignalsDuringStartup handles SIGPIPE until ApplyCommandSigpipeSignalHandling() is called for the executing
+// command, so that writes to broken stdout or stderr pipes made before the command is known (for example, logger setup
+// diagnostics) return EPIPE instead of terminating the process.
+// Call it at the very beginning of main(), before anything is written to stdout or stderr.
+func HandleSigpipeSignalsDuringStartup() {
+	startupSigpipeLock.Lock()
+	defer startupSigpipeLock.Unlock()
+
+	if startupSigpipeCh != nil {
+		return
+	}
+
+	// As with the lifetime handling channel, this channel is never read.
+	startupSigpipeCh = make(chan os.Signal, 1)
+	signal.Notify(startupSigpipeCh, syscall.SIGPIPE)
+}
+
+// stopHandlingSigpipeSignalsDuringStartup ends the SIGPIPE handling started by HandleSigpipeSignalsDuringStartup().
+// Unless SIGPIPE is also handled for the process lifetime, this restores the default SIGPIPE behavior.
+func stopHandlingSigpipeSignalsDuringStartup() {
+	startupSigpipeLock.Lock()
+	defer startupSigpipeLock.Unlock()
+
+	if startupSigpipeCh != nil {
+		signal.Stop(startupSigpipeCh)
+	}
+}
 
 // handleSigpipeSignalsForProcessLifetime handles SIGPIPE for the rest of the process lifetime, converting
 // broken-pipe writes to EPIPE. A notification handler (rather than SIG_IGN) is used so that processes

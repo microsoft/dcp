@@ -57,10 +57,25 @@ func (sfv *TestContainerOrchestratorSocketFlagValue) Type() string {
 	return TestContainerOrchestratorSocketFlagName
 }
 
-func TryGetRemoteContainerOrchestrator(lifetimeCtx context.Context, log logr.Logger) containers.RemoteContainerOrchestrator {
-	if testContainerOrchestratorSocketFlagValue == nil || testContainerOrchestratorSocketFlagValue.SocketFilePath == "" {
+// TryGetRemoteContainerOrchestrator returns a container orchestrator connected to the test container orchestrator socket,
+// or nil if the socket was not specified. The socket serves only RemoteContainerOrchestrator operations;
+// other operations return an error that wraps errors.ErrUnsupported.
+func TryGetRemoteContainerOrchestrator(lifetimeCtx context.Context, log logr.Logger) containers.ContainerOrchestrator {
+	socketFilePath := testContainerOrchestratorSocketFlagValue.String()
+	if socketFilePath == "" {
 		return nil
 	}
 
-	return containers.NewTestContainerOrchestratorClient(lifetimeCtx, log, testContainerOrchestratorSocketFlagValue.SocketFilePath)
+	return containers.NewTestContainerOrchestratorClient(lifetimeCtx, log, socketFilePath)
+}
+
+// GetTestContainerOrchestratorSocketInvocationFlag returns the arguments that pass the test container orchestrator socket
+// to a child DCP command, or nil if the socket was not specified.
+func GetTestContainerOrchestratorSocketInvocationFlag() []string {
+	socketFilePath := testContainerOrchestratorSocketFlagValue.String()
+	if socketFilePath == "" {
+		return nil
+	}
+
+	return []string{"--" + TestContainerOrchestratorSocketFlagName, socketFilePath}
 }

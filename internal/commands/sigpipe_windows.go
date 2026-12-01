@@ -7,6 +7,14 @@
 
 package commands
 
+// HandleSigpipeSignalsDuringStartup is a no-op on Windows, which does not use SIGPIPE for broken pipes.
+func HandleSigpipeSignalsDuringStartup() {
+}
+
+// stopHandlingSigpipeSignalsDuringStartup is a no-op on Windows, which does not use SIGPIPE for broken pipes.
+func stopHandlingSigpipeSignalsDuringStartup() {
+}
+
 // handleSigpipeSignalsForProcessLifetime is a no-op on Windows, which does not use SIGPIPE for broken pipes.
 func handleSigpipeSignalsForProcessLifetime() {
 }
