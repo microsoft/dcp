@@ -1029,6 +1029,7 @@ func (r *LogicalContainerTunnelProxyReconciler) findPhysicalContainerImage(
 			data.failMissing(identityErr.Error())
 			return nil, identityErr
 		}
+
 		data.imageUID = owned.UID
 	}
 
@@ -1441,6 +1442,7 @@ func retireStaleLogicalTunnel(
 	}
 
 	record.status.TunnelID, record.server = 0, apiv2.ServiceAddress{}
+	record.status.ClientProxyAddresses, record.status.ClientProxyPort = nil, 0
 
 	return nil
 }

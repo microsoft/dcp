@@ -287,7 +287,7 @@ func (boundary *tunnelRetirementFailureClient) DeleteTunnel(
 }
 
 // Verifies that LogicalContainerTunnelProxy publishes a versioned availability change when retirement fails,
-// then retires the tunnel without waiting for the referenced service to return or preparing a replacement.
+// then retires the tunnel and clears its listener without waiting for the referenced service to return or preparing a replacement.
 func TestV2LogicalContainerTunnelProxyRetriesUnavailableTunnelRetirement(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -327,13 +327,16 @@ func TestV2LogicalContainerTunnelProxyRetriesUnavailableTunnelRetirement(t *test
 	})
 	require.Greater(t, unavailable.Status.TunnelConfigurationVersion, running.Status.TunnelConfigurationVersion)
 	require.True(t, unavailable.Status.TunnelStatuses[0].Timestamp.After(running.Status.TunnelStatuses[0].Timestamp.Time))
+	require.NotEmpty(t, unavailable.Status.TunnelStatuses[0].ClientProxyAddresses)
 	boundary.blocked.Store(false)
-	waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+	retired := waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
 		return current.Status.Phase == apiv2.LogicalContainerTunnelProxyPhaseRunning &&
 			len(current.Status.TunnelStatuses) == 1 && current.Status.TunnelStatuses[0].State == apiv2.LogicalContainerTunnelStateNotReady &&
 			current.Status.TunnelStatuses[0].TunnelID == 0 &&
 			environment.GetTunnelSpec(fingerprint).GetTunnelRef().GetTunnelId() == 0, nil
 	})
+	require.Empty(t, retired.Status.TunnelStatuses[0].ClientProxyAddresses, "a retired tunnel must not publish its deleted listener")
+	require.Zero(t, retired.Status.TunnelStatuses[0].ClientProxyPort)
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, endpoint)
 	require.True(t, apierrors.IsNotFound(server.Client.Get(ctx, host.NamespacedName(), &apiv2.LogicalService{})))
 	require.NoError(t, server.Client.Delete(ctx, proxy))
