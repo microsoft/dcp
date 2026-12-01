@@ -19,7 +19,6 @@ import (
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
-	"github.com/microsoft/dcp/internal/statestore"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
@@ -149,7 +148,8 @@ func TestV2LogicalContainerResolvesUncertainBackingCreate(t *testing.T) {
 				})
 				require.Contains(t, failed.Status.Conditions[0].Message, "different owner")
 				require.Equal(t, int32(1), decorated.attempts.Load())
-				require.ErrorIs(t, environment.StateStore.VerifyResourceLeaseHeld(ctx, logical, environment.ResourceLeaseOwner), statestore.ErrResourceLeaseNotHeld)
+				// The startup lease is released by the reconciliation after the one that projects the terminal phase.
+				waitResourceLeaseReleasedEx(t, ctx, environment.StateStore, environment.ResourceLeaseOwner, logical)
 				var foreign ctrl_client.Object = &apiv2.PhysicalContainer{}
 				if testCase.kind == "image" {
 					foreign = &apiv2.PhysicalContainerImage{}

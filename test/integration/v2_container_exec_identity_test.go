@@ -76,7 +76,10 @@ func TestV2PhysicalContainerExecRejectsReplacementAfterPreflightRetry(t *testing
 	var retryReader *containerExecRetryReader
 	serverInfo, _, startupErr := StartTestEnvironmentWithOptions(t, ctx, PhysicalContainerController|PhysicalContainerExecController,
 		t.Name(), t.TempDir(), TestEnvironmentOptions{
-			DecorateAPIReader: func(reader ctrl_client.Reader) ctrl_client.Reader {
+			DecorateAPIReader: func(controller IncludedController, reader ctrl_client.Reader) ctrl_client.Reader {
+				if controller != PhysicalContainerExecController {
+					return reader
+				}
 				launchReader = &containerExecLaunchReader{Reader: reader, entered: make(chan struct{}), release: make(chan struct{})}
 				return launchReader
 			},

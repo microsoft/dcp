@@ -168,22 +168,24 @@ func (recorder *serviceProxyRecorder) snapshot() []*recordedServiceProxy {
 
 type serviceReconciliationObserver struct {
 	ctrl_client.Client
+	// lastServiceRead holds the monotonicNow stamp of the latest LogicalService read.
 	lastServiceRead atomic.Int64
 }
 
 func (observer *serviceReconciliationObserver) Get(ctx context.Context, key ctrl_client.ObjectKey, object ctrl_client.Object, options ...ctrl_client.GetOption) error {
 	if _, isService := object.(*apiv2.LogicalService); isService {
-		observer.lastServiceRead.Store(time.Now().UnixNano())
+		observer.lastServiceRead.Store(monotonicNow())
 	}
 	return observer.Client.Get(ctx, key, object, options...)
 }
 
+// waitControllerIdle waits until the observation stamp (from monotonicNow) is at least 10 seconds old.
 func waitControllerIdle(t *testing.T, ctx context.Context, lastRead *atomic.Int64) {
 	t.Helper()
 	require.NotZero(t, lastRead.Load())
 	// Allow queued retries to drain, then require silence beyond the 5-7 second retry interval.
 	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, false, func(context.Context) (bool, error) {
-		return time.Since(time.Unix(0, lastRead.Load())) >= 10*time.Second, nil
+		return time.Duration(monotonicNow()-lastRead.Load()) >= 10*time.Second, nil
 	}))
 }
 

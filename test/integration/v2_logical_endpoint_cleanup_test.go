@@ -26,7 +26,6 @@ import (
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/controllers"
 	"github.com/microsoft/dcp/internal/containers"
-	"github.com/microsoft/dcp/internal/statestore"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/testutil"
@@ -45,6 +44,7 @@ type endpointStopFailureClient struct {
 	failLookup      atomic.Bool
 	failImageLookup atomic.Bool
 	lookupAttempts  atomic.Int32
+	// lastObservation holds the monotonicNow stamp of the latest physical resource lookup.
 	lastObservation atomic.Int64
 }
 
@@ -52,10 +52,10 @@ func (apiClient *endpointStopFailureClient) List(ctx context.Context, list ctrl_
 	fail := false
 	switch list.(type) {
 	case *apiv2.PhysicalProcessList, *apiv2.PhysicalContainerList, *apiv2.PhysicalContainerNetworkList, *apiv2.PhysicalContainerExecList:
-		apiClient.lastObservation.Store(time.Now().UnixNano())
+		apiClient.lastObservation.Store(monotonicNow())
 		fail = apiClient.failLookup.Load()
 	case *apiv2.PhysicalContainerImageList:
-		apiClient.lastObservation.Store(time.Now().UnixNano())
+		apiClient.lastObservation.Store(monotonicNow())
 		fail = apiClient.failImageLookup.Load()
 	}
 	if fail {
@@ -264,7 +264,10 @@ func TestV2LogicalContainerTerminalHandlerIgnoresLaterStop(t *testing.T) {
 						decorated = &endpointStopFailureClient{endpointDeletionFailureClient: &endpointDeletionFailureClient{Client: apiClient}}
 						return decorated
 					},
-					DecorateAPIReader: func(reader ctrl_client.Reader) ctrl_client.Reader {
+					DecorateAPIReader: func(controller IncludedController, reader ctrl_client.Reader) ctrl_client.Reader {
+						if controller != LogicalContainerController {
+							return reader
+						}
 						ownershipReader = &namespaceWorkloadFailureReader{Reader: reader, namespaceName: "terminal-handler-" + terminal}
 						return ownershipReader
 					},
@@ -331,7 +334,8 @@ func TestV2LogicalContainerTerminalHandlerIgnoresLaterStop(t *testing.T) {
 					current.Status.Conditions[0].ObservedGeneration == current.Generation, nil
 			})
 			if terminal == "startup-lease" {
-				require.ErrorIs(t, environment.StateStore.VerifyResourceLeaseHeld(ctx, logical, environment.ResourceLeaseOwner), statestore.ErrResourceLeaseNotHeld)
+				// The startup lease is released by the reconciliation after the one that projects the terminal phase.
+				waitResourceLeaseReleasedEx(t, ctx, environment.StateStore, environment.ResourceLeaseOwner, logical)
 			}
 			require.NotEqual(t, string(apiv2.LogicalContainerReasonStopped), observed.Status.Conditions[0].Reason)
 			require.Zero(t, decorated.stopAttempts.Load())
@@ -617,7 +621,10 @@ func TestV2LogicalEndpointsWithdrawOnTerminalState(t *testing.T) {
 					})
 				}
 				if terminal == "invalid" {
-					require.Positive(t, deletionClient.attempts.Load())
+					// Endpoints are withdrawn by the reconciliation after the one that projects the terminal phase.
+					require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(context.Context) (bool, error) {
+						return deletionClient.attempts.Load() > 0, nil
+					}))
 					deletionClient.fail.Store(false)
 				}
 				service := waitObjectAssumesStateEx(t, ctx, apiClient, workload.service.NamespacedName(), func(current *apiv2.LogicalService) (bool, error) {
