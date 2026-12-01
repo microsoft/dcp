@@ -74,6 +74,7 @@ type ProjectContainerStatus struct {
 	// StartedAt is the runtime container start time.
 	StartedAt metav1.MicroTime `json:"startedAt,omitempty"`
 	// PortMappings are the observed host bindings for container ports.
+	// They are published only while the runtime container is running or paused.
 	// +listType=atomic
 	PortMappings []PhysicalContainerPortMapping `json:"portMappings,omitempty"`
 	// StartupLogs describes image acquisition capture.

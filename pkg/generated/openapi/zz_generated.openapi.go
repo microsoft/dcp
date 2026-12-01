@@ -6372,7 +6372,7 @@ func schema_microsoft_dcp_api_v2_LogicalContainerStatus(ref common.ReferenceCall
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "PortMappings are the observed host bindings for runtime container ports.",
+							Description: "PortMappings are the observed host bindings for runtime container ports. They are published only while the runtime container is running or paused.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -8853,7 +8853,7 @@ func schema_microsoft_dcp_api_v2_PhysicalContainerStatus(ref common.ReferenceCal
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "PortMappings are the observed host bindings for runtime container ports.",
+							Description: "PortMappings are the observed host bindings for runtime container ports. They are published only while the runtime container is running or paused.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -10032,7 +10032,7 @@ func schema_microsoft_dcp_api_v2_ProjectContainerStatus(ref common.ReferenceCall
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "PortMappings are the observed host bindings for container ports.",
+							Description: "PortMappings are the observed host bindings for container ports. They are published only while the runtime container is running or paused.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{

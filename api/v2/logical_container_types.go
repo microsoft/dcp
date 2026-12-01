@@ -352,6 +352,7 @@ type LogicalContainerStatus struct {
 	ExitCode *int32 `json:"exitCode,omitempty"`
 
 	// PortMappings are the observed host bindings for runtime container ports.
+	// They are published only while the runtime container is running or paused.
 	// +listType=atomic
 	PortMappings []PhysicalContainerPortMapping `json:"portMappings,omitempty"`
 
