@@ -1716,6 +1716,8 @@ func (r *LogicalContainerTunnelProxyReconciler) handleLogicalTunnelProxyDeletion
 	if workloadsComplete && data.state == logicalTunnelProxyStopping {
 		data.state, data.reason, data.message = logicalTunnelProxyExited, apiv2.LogicalContainerTunnelProxyReasonStopped,
 			"DCP stopped the tunnel proxy pair for deletion."
+		// Project the final outcome before a later pass releases the finalizer.
+		waiting = true
 	}
 
 	if waiting {
