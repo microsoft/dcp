@@ -374,7 +374,7 @@ func (r *LogicalContainerTunnelProxyReconciler) ensurePhysicalContainerImage(
 		plan := data.imageBuildPlan
 		desiredImage := &apiv2.PhysicalContainerImage{
 			ObjectMeta: metav1.ObjectMeta{Name: "logical-" + string(proxy.UID), Namespace: proxy.Namespace},
-			Spec: apiv2.PhysicalContainerImageSpec{RemoveBuildContextArchive: true, Image: &apiv2.PhysicalContainerImageConfig{
+			Spec: apiv2.PhysicalContainerImageSpec{Image: &apiv2.PhysicalContainerImageConfig{
 				Image: plan.Image, PullPolicy: apiv2.PullPolicyBestEffort, BuildPolicy: apiv2.BuildPolicyIfNeeded,
 				Build: &apiv2.ContainerBuildContext{Digest: plan.BuildContextDigest, Dockerfile: plan.Dockerfile, BaseImages: []string{baseImage},
 					ContextArchive: &apiv2.ContainerBuildContextArchive{Source: plan.BuildContextArchive.Source, SHA256: plan.BuildContextArchive.SHA256}},
@@ -412,19 +412,36 @@ func (r *LogicalContainerTunnelProxyReconciler) ensurePhysicalContainerImage(
 		return nil, change | additionalReconciliationNeeded
 	}
 
-	if data.imageBuildPlan != nil {
-		archive := image.Spec.Image.Build.ContextArchive
-		if archive != nil && archive.Source == data.imageBuildPlan.BuildContextArchive.Source {
-			if image.Spec.RemoveBuildContextArchive {
-				data.imageBuildPlan = nil
-			}
-		} else if cleanupErr := removeLogicalTunnelProxyBuildContext(data); cleanupErr != nil {
-			log.Error(cleanupErr, "Failed to remove unused tunnel image build context")
-			return nil, change | additionalReconciliationNeeded
-		}
-	}
+	change |= releaseLogicalTunnelProxyBuildContext(image, data, log)
 
 	return image, change
+}
+
+// releaseLogicalTunnelProxyBuildContext removes the generated image build archive once the owned image no longer reads it:
+// after the image reports settled acquisition, or when the image does not reference the archive.
+// Removal depends on the image's reported outcome, not the proxy lifecycle, because the image may still be building
+// after the proxy has failed or stopped.
+func releaseLogicalTunnelProxyBuildContext(image *apiv2.PhysicalContainerImage, data *logicalTunnelProxyData, log logr.Logger) objectChange {
+	if data.imageBuildPlan == nil {
+		return noChange
+	}
+
+	var archive *apiv2.ContainerBuildContextArchive
+	if image.Spec.Image != nil && image.Spec.Image.Build != nil {
+		archive = image.Spec.Image.Build.ContextArchive
+	}
+
+	referenced := archive != nil && archive.Source == data.imageBuildPlan.BuildContextArchive.Source
+	if referenced && !image.Status.LogsComplete {
+		return noChange
+	}
+
+	if cleanupErr := removeLogicalTunnelProxyBuildContext(data); cleanupErr != nil {
+		log.Error(cleanupErr, "Failed to remove tunnel image build context")
+		return additionalReconciliationNeeded
+	}
+
+	return noChange
 }
 
 func removeLogicalTunnelProxyBuildContext(data *logicalTunnelProxyData) error {
@@ -1060,6 +1077,9 @@ func handleLogicalTunnelProxyStarting(
 	}
 
 	change |= applyLogicalTunnelProxyImageStatus(proxy, image)
+	if image != nil {
+		change |= releaseLogicalTunnelProxyBuildContext(image, data, log)
+	}
 
 	if !observeTunnelContainer(container, data) {
 		if data.state != logicalTunnelProxyStarting {
@@ -1144,6 +1164,9 @@ func (r *LogicalContainerTunnelProxyReconciler) observeTunnelPair(
 
 	change := applyLogicalTunnelProxyContainerStatus(proxy, container)
 	change |= applyLogicalTunnelProxyImageStatus(proxy, image)
+	if image != nil {
+		change |= releaseLogicalTunnelProxyBuildContext(image, data, log)
+	}
 
 	var missing []string
 	if container == nil {
@@ -1234,6 +1257,18 @@ func handleLogicalTunnelProxyTerminal(
 	change := noChange
 	if !r.releaseLogicalTunnelServer(proxy, data, log) {
 		change |= additionalReconciliationNeeded
+	}
+
+	if data.imageBuildPlan != nil {
+		// The image may still be building after the proxy stopped; its watch reconciles the proxy once acquisition settles.
+		imageLookupData := *data
+		image, imageErr := r.findPhysicalContainerImage(ctx, proxy, &imageLookupData)
+		if imageErr != nil {
+			log.Error(imageErr, "Failed to get terminal tunnel image")
+			change |= additionalReconciliationNeeded
+		} else if image != nil {
+			change |= releaseLogicalTunnelProxyBuildContext(image, data, log)
+		}
 	}
 
 	for name, record := range data.tunnels {

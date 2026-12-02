@@ -206,7 +206,6 @@ func TestV2LogicalContainerTunnelProxyLifecycle(t *testing.T) {
 		require.Contains(t, child.GetFinalizers(), controllers.LogicalBackingFinalizer)
 	}
 	require.Equal(t, []string{proxy.Spec.BaseImage}, image.Spec.Image.Build.BaseImages)
-	require.True(t, image.Spec.RemoveBuildContextArchive)
 	require.Equal(t, environment.SessionFolder, filepath.Dir(image.Spec.Image.Build.ContextArchive.Source))
 	require.Equal(t, proxy.Spec.Aliases, container.Spec.Container.Networks[0].Aliases)
 	serverPID, pidErr := process.Int64_ToPidT(*running.Status.PID)
@@ -793,6 +792,26 @@ func (boundary *tunnelCreateResponseLoss) Create(ctx context.Context, object ctr
 	return createErr
 }
 
+// archiveBuildOrchestrator holds image builds until released, recording when a build starts and when it is cancelled.
+type archiveBuildOrchestrator struct {
+	containers.ContainerOrchestrator
+	started   chan struct{}
+	cancelled chan struct{}
+	release   <-chan struct{}
+}
+
+func (orchestrator *archiveBuildOrchestrator) BuildImage(ctx context.Context, options containers.BuildImageOptions) error {
+	close(orchestrator.started)
+	select {
+	case <-ctx.Done():
+		close(orchestrator.cancelled)
+		<-orchestrator.release
+		return ctx.Err()
+	case <-orchestrator.release:
+	}
+	return orchestrator.ContainerOrchestrator.BuildImage(ctx, options)
+}
+
 type tunnelImageCreateRetryClient struct {
 	ctrl_client.Client
 	commitFirst bool
@@ -832,7 +851,7 @@ func (boundary *tunnelImageCreateRetryClient) List(ctx context.Context, objects 
 }
 
 // Verifies that LogicalContainerTunnelProxy reuses one test-session archive across uncertain image creates,
-// preserves it during image acquisition, and delegates cleanup to the physical image after handoff.
+// preserves it during image acquisition, and removes it once the owned image settles or is deleted.
 func TestV2LogicalContainerTunnelProxyBuildArchiveLifecycle(t *testing.T) {
 	for _, scenario := range []struct {
 		name        string
@@ -1049,6 +1068,69 @@ func TestV2LogicalContainerTunnelProxyServerLaunchFailure(t *testing.T) {
 			ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, proxy)
 		})
 	}
+}
+
+// Verifies that a LogicalContainerTunnelProxy that fails while its owned image is still building keeps the build archive
+// until the image settles, then removes it without waiting for the proxy to be deleted.
+func TestV2LogicalContainerTunnelProxyRemovesArchiveAfterImageSettles(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	buildRelease := make(chan struct{})
+	releaseBuild := sync.OnceFunc(func() { close(buildRelease) })
+	defer releaseBuild()
+	var orchestrator *archiveBuildOrchestrator
+	server, _, proxy := startLogicalTunnelApplication(t, ctx, TestEnvironmentOptions{
+		DecorateContainerOrchestrator: func(inner containers.ContainerOrchestrator, _ *statestore.Store) containers.ContainerOrchestrator {
+			orchestrator = &archiveBuildOrchestrator{ContainerOrchestrator: inner, started: make(chan struct{}),
+				cancelled: make(chan struct{}), release: buildRelease}
+			return orchestrator
+		},
+	})
+	_, runtimeErr := server.ContainerOrchestrator.CreateNetwork(ctx, containers.CreateNetworkOptions{Name: "colliding-network"})
+	require.NoError(t, runtimeErr)
+	network := &apiv2.LogicalContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: "failed-network", Namespace: proxy.Namespace},
+		Spec: apiv2.LogicalContainerNetworkSpec{NetworkName: "colliding-network", Network: &apiv2.LogicalContainerNetworkConfig{}}}
+	require.NoError(t, server.Client.Create(ctx, network))
+	waitObjectAssumesStateEx(t, ctx, server.Client, network.NamespacedName(), func(current *apiv2.LogicalContainerNetwork) (bool, error) {
+		return current.Status.Phase == apiv2.LogicalContainerNetworkPhaseFailed, nil
+	})
+	proxy.Spec.NetworkRef = network.Name
+	require.NoError(t, server.Client.Create(ctx, proxy))
+	select {
+	case <-orchestrator.started:
+	case <-ctx.Done():
+		t.Fatal("tunnel image build did not start")
+	}
+	waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+		return current.Status.Phase == apiv2.LogicalContainerTunnelProxyPhaseFailed &&
+			tunnelProxyReadyReason(current) == apiv2.LogicalContainerTunnelProxyReasonFailedToStart, nil
+	})
+	imageName := types.NamespacedName{Namespace: proxy.Namespace, Name: "logical-" + string(proxy.UID)}
+	image := &apiv2.PhysicalContainerImage{}
+	require.NoError(t, server.Client.Get(ctx, imageName, image))
+	require.False(t, image.Status.LogsComplete)
+	archive := image.Spec.Image.Build.ContextArchive.Source
+	require.FileExists(t, archive, "a failed proxy must keep the archive while its image is still building")
+
+	releaseBuild()
+	require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, true, func(context.Context) (bool, error) {
+		_, statErr := os.Stat(archive)
+		if statErr != nil && !os.IsNotExist(statErr) {
+			return false, statErr
+		}
+		return os.IsNotExist(statErr), nil
+	}), "the archive must be removed once the image settles")
+	settled := &apiv2.PhysicalContainerImage{}
+	require.NoError(t, server.Client.Get(ctx, imageName, settled))
+	require.True(t, settled.Status.LogsComplete)
+	failed := &apiv2.LogicalContainerTunnelProxy{}
+	require.NoError(t, server.Client.Get(ctx, proxy.NamespacedName(), failed))
+	require.True(t, failed.DeletionTimestamp.IsZero())
+	require.Equal(t, apiv2.LogicalContainerTunnelProxyPhaseFailed, failed.Status.Phase)
+
+	require.NoError(t, server.Client.Delete(ctx, proxy))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, proxy)
 }
 
 // Verifies that a failed logical network reports FailedToStart without declaring its physical container.

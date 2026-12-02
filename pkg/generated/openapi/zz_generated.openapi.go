@@ -8076,13 +8076,6 @@ func schema_microsoft_dcp_api_v2_PhysicalContainerImageSpec(ref common.Reference
 							Ref:         ref(v2.PhysicalContainerImageConfig{}.OpenAPIModelName()),
 						},
 					},
-					"removeBuildContextArchive": {
-						SchemaProps: spec.SchemaProps{
-							Description: "RemoveBuildContextArchive transfers ownership of image.build.contextArchive.source to this resource. The file is removed after acquisition completes or fails terminally, or after in-flight work settles during deletion. Defaults to false; an owned archive must not be shared with other resources.",
-							Type:        []string{"boolean"},
-							Format:      "",
-						},
-					},
 				},
 			},
 		},
@@ -8114,7 +8107,7 @@ func schema_microsoft_dcp_api_v2_PhysicalContainerImageStatus(ref common.Referen
 					},
 					"logsComplete": {
 						SchemaProps: spec.SchemaProps{
-							Description: "LogsComplete indicates that no further pull or build output is expected.",
+							Description: "LogsComplete indicates that acquisition has settled: no further pull or build output is expected, and the image no longer reads its build context. It is not reset once set.",
 							Type:        []string{"boolean"},
 							Format:      "",
 						},
