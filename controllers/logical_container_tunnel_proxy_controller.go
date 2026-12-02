@@ -1320,7 +1320,16 @@ func handleLogicalTunnelProxyStopping(
 
 	change |= applyLogicalTunnelProxyContainerStatus(proxy, container)
 
-	containerStopped := container == nil || container.Status.Phase == apiv2.PhysicalContainerPhaseExited || container.Status.Phase == apiv2.PhysicalContainerPhaseFailed
+	switch {
+	case container == nil:
+		data.failMissing("The owned PhysicalContainer is no longer available.")
+		return change | additionalReconciliationNeeded
+	case container.Status.Phase == apiv2.PhysicalContainerPhaseFailed:
+		data.failMissing("Client container is unavailable: " + physicalResourceStatusMessage(container.Status.Conditions))
+		return change | additionalReconciliationNeeded
+	}
+
+	containerStopped := container.Status.Phase == apiv2.PhysicalContainerPhaseExited
 	serverStopped := data.server.operation == nil && (data.server.run == nil || data.server.exited)
 	if containerStopped && serverStopped {
 		data.state, data.reason = logicalTunnelProxyExited, apiv2.LogicalContainerTunnelProxyReasonCompleted
