@@ -1371,90 +1371,74 @@ func (r *LogicalContainerTunnelProxyReconciler) manageLogicalTunnels(
 	return change
 }
 
-// reconcileLogicalTunnel withdraws a ready tunnel whose host service is gone or changed, retires any stale runtime tunnel,
-// and prepares the tunnel once its retry delay has elapsed. It must not be called for a Failed tunnel.
+// reconcileLogicalTunnel prepares the tunnel, then keeps its published listener for the lifetime of the proxy pair so the
+// address stays valid for containers that captured it: the runtime tunnel rejects new streams while the tunnel services are
+// unavailable, and forwards them to the current server endpoint otherwise. It must not be called for a Failed tunnel.
 func (r *LogicalContainerTunnelProxyReconciler) reconcileLogicalTunnel(
 	ctx context.Context, client dcptunproto.TunnelControlClient, proxy *apiv2.LogicalContainerTunnelProxy,
 	tunnel apiv2.LogicalContainerTunnel, record *logicalTunnelRecord, log logr.Logger,
 ) objectChange {
-	change := noChange
-
 	server, serverErr := r.tunnelServices(ctx, proxy, tunnel)
 	if serverErr != nil {
 		log.V(1).Info("Tunnel services are unavailable", "Tunnel", tunnel.Name, "Error", serverErr)
-		change |= additionalReconciliationNeeded
 	}
 
-	if record.status.State == apiv2.LogicalContainerTunnelStateReady && (serverErr != nil || record.server != server) {
-		if withdrawErr := withdrawLogicalTunnel(ctx, client, tunnel.Name, record); withdrawErr != nil {
-			log.Error(withdrawErr, "Failed to delete unavailable tunnel", "Tunnel", tunnel.Name)
-			return change | additionalReconciliationNeeded
-		}
-	}
-
-	if record.status.State == apiv2.LogicalContainerTunnelStateNotReady && !time.Now().Before(record.retryAfter) {
+	if record.status.TunnelID == 0 {
 		if retireErr := retireStaleLogicalTunnel(ctx, client, tunnel.Name, record, server); retireErr != nil {
 			log.Error(retireErr, "Failed to retire previous tunnel", "Tunnel", tunnel.Name)
-			return change | additionalReconciliationNeeded
+			return additionalReconciliationNeeded
 		}
 
 		if serverErr == nil {
 			r.attemptLogicalTunnelPreparation(ctx, client, tunnel.Name, record, server, log)
 		}
+
+		if record.status.State == apiv2.LogicalContainerTunnelStateFailed {
+			return noChange
+		}
+	} else if record.server != server {
+		if updateErr := updateLogicalTunnel(ctx, client, record.status.TunnelID, server); updateErr != nil {
+			log.Error(updateErr, "Failed to update tunnel server endpoint", "Tunnel", tunnel.Name)
+		} else {
+			record.server = server
+		}
 	}
 
-	if record.status.State == apiv2.LogicalContainerTunnelStateNotReady {
-		change |= additionalReconciliationNeeded
+	if record.status.TunnelID != 0 && serverErr == nil && record.server == server {
+		record.status.State = apiv2.LogicalContainerTunnelStateReady
+		return noChange
 	}
 
-	return change
-}
-
-// withdrawLogicalTunnel marks a ready tunnel NotReady and deletes its runtime tunnel.
-// A failed deletion keeps the tunnel ID so a later reconciliation retires it before the tunnel is prepared again.
-func withdrawLogicalTunnel(
-	ctx context.Context, client dcptunproto.TunnelControlClient, name string, record *logicalTunnelRecord,
-) error {
 	record.status.State = apiv2.LogicalContainerTunnelStateNotReady
 
-	if deleteErr := deleteLogicalTunnel(ctx, client, record.status.TunnelID, name); deleteErr != nil {
-		return deleteErr
-	}
-
-	record.status = apiv2.LogicalContainerTunnelStatus{Name: name, State: apiv2.LogicalContainerTunnelStateNotReady, Timestamp: metav1.NowMicro()}
-	record.server, record.attempts = apiv2.ServiceAddress{}, 0
-
-	return nil
+	return additionalReconciliationNeeded
 }
 
-// retireStaleLogicalTunnel deletes a runtime tunnel left by an earlier preparation that could block preparing server.
-// A lost preparation response leaves no ID, but its named runtime tunnel blocks a changed request.
+// retireStaleLogicalTunnel deletes the named runtime tunnel left by a preparation whose response was lost,
+// because it would reject a request for a different server.
 func retireStaleLogicalTunnel(
 	ctx context.Context, client dcptunproto.TunnelControlClient, name string, record *logicalTunnelRecord, server apiv2.ServiceAddress,
 ) error {
-	stale := record.status.TunnelID != 0 || (record.server != (apiv2.ServiceAddress{}) && record.server != server)
-	if !stale {
+	if record.server == (apiv2.ServiceAddress{}) || record.server == server {
 		return nil
 	}
 
-	if deleteErr := deleteLogicalTunnel(ctx, client, record.status.TunnelID, name); deleteErr != nil {
+	if deleteErr := deleteLogicalTunnel(ctx, client, 0, name); deleteErr != nil {
 		return deleteErr
 	}
 
-	record.status.TunnelID, record.server = 0, apiv2.ServiceAddress{}
-	record.status.ClientProxyAddresses, record.status.ClientProxyPort = nil, 0
+	record.server = apiv2.ServiceAddress{}
 
 	return nil
 }
 
 // attemptLogicalTunnelPreparation counts a preparation attempt and either fails the tunnel after too many attempts,
-// or prepares the runtime tunnel for server and records it as Ready.
+// or prepares the runtime tunnel for server and records its identity and published listener.
 func (r *LogicalContainerTunnelProxyReconciler) attemptLogicalTunnelPreparation(
 	ctx context.Context, client dcptunproto.TunnelControlClient, name string, record *logicalTunnelRecord,
 	server apiv2.ServiceAddress, log logr.Logger,
 ) {
 	record.attempts++
-	record.retryAfter = time.Now().Add(r.ReconciliationDelay(StandardDelay))
 
 	if record.attempts > r.config.MaxTunnelPreparationAttempts {
 		record.status.State, record.status.ErrorMessage = apiv2.LogicalContainerTunnelStateFailed, "Maximum tunnel preparation attempts reached."
@@ -1473,7 +1457,7 @@ func (r *LogicalContainerTunnelProxyReconciler) attemptLogicalTunnelPreparation(
 	addresses := slices.Clone(prepared.GetClientProxyAddresses())
 	slices.Sort(addresses)
 
-	record.status.State, record.status.TunnelID = apiv2.LogicalContainerTunnelStateReady, prepared.GetTunnelRef().GetTunnelId()
+	record.status.TunnelID = prepared.GetTunnelRef().GetTunnelId()
 	record.status.ClientProxyAddresses, record.status.ClientProxyPort = slices.Compact(addresses), prepared.GetClientProxyPort()
 	record.attempts = 0
 }
@@ -1498,6 +1482,26 @@ func prepareLogicalTunnel(
 	}
 
 	return prepared, nil
+}
+
+// updateLogicalTunnel makes the runtime tunnel forward new streams to server, or reject new streams when server is zero.
+// Existing streams are preserved either way.
+func updateLogicalTunnel(ctx context.Context, client dcptunproto.TunnelControlClient, id uint32, server apiv2.ServiceAddress) error {
+	operationCtx, cancel := context.WithTimeout(ctx, tunnelOperationTimeout)
+	defer cancel()
+
+	accept := server != (apiv2.ServiceAddress{})
+	update := &dcptunproto.TunnelUpdate{
+		TunnelRef:        &dcptunproto.TunnelRef{TunnelId: stdproto.Uint32(id)},
+		AcceptNewStreams: stdproto.Bool(accept),
+	}
+	if accept {
+		update.ServerAddress, update.ServerPort = stdproto.String(server.Address), stdproto.Int32(server.Port)
+	}
+
+	_, updateErr := client.UpdateTunnel(operationCtx, update)
+
+	return updateErr
 }
 
 func deleteLogicalTunnel(ctx context.Context, client dcptunproto.TunnelControlClient, id uint32, name string) error {

@@ -270,32 +270,33 @@ func TestV2LogicalContainerTunnelProxyLifecycle(t *testing.T) {
 	require.NoError(t, server.Client.Get(ctx, clientService.NamespacedName(), &apiv2.LogicalService{}))
 }
 
-type tunnelRetirementFailureClient struct {
+type tunnelUpdateFailureClient struct {
 	dcptunproto.TunnelControlClient
 	blocked atomic.Bool
 	failed  atomic.Bool
 }
 
-func (boundary *tunnelRetirementFailureClient) DeleteTunnel(
-	ctx context.Context, reference *dcptunproto.TunnelRef, options ...grpc.CallOption,
+func (boundary *tunnelUpdateFailureClient) UpdateTunnel(
+	ctx context.Context, update *dcptunproto.TunnelUpdate, options ...grpc.CallOption,
 ) (*emptypb.Empty, error) {
 	if boundary.blocked.Load() {
 		boundary.failed.Store(true)
-		return nil, errors.New("injected tunnel retirement failure")
+		return nil, errors.New("injected tunnel update failure")
 	}
-	return boundary.TunnelControlClient.DeleteTunnel(ctx, reference, options...)
+	return boundary.TunnelControlClient.UpdateTunnel(ctx, update, options...)
 }
 
-// Verifies that LogicalContainerTunnelProxy publishes a versioned availability change when retirement fails,
-// then retires the tunnel and clears its listener without waiting for the referenced service to return or preparing a replacement.
-func TestV2LogicalContainerTunnelProxyRetriesUnavailableTunnelRetirement(t *testing.T) {
+// Verifies that LogicalContainerTunnelProxy keeps the runtime tunnel and its published listener when the server service
+// disappears, retrying a failed suspension of new streams, and that the same listener resumes forwarding to a replacement
+// server service on a different port and republishes its endpoint.
+func TestV2LogicalContainerTunnelProxySuspendsAndResumesUnavailableTunnel(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	var boundary *tunnelRetirementFailureClient
+	var boundary *tunnelUpdateFailureClient
 	server, environment, proxy := startLogicalTunnelApplication(t, ctx, TestEnvironmentOptions{
 		DecorateTunnelControlClient: func(client dcptunproto.TunnelControlClient) dcptunproto.TunnelControlClient {
-			boundary = &tunnelRetirementFailureClient{TunnelControlClient: client}
+			boundary = &tunnelUpdateFailureClient{TunnelControlClient: client}
 			boundary.blocked.Store(true)
 			return boundary
 		},
@@ -306,39 +307,65 @@ func TestV2LogicalContainerTunnelProxyRetriesUnavailableTunnelRetirement(t *test
 		return current.Status.Phase == apiv2.LogicalContainerTunnelProxyPhaseRunning &&
 			len(current.Status.TunnelStatuses) == 1 && current.Status.TunnelStatuses[0].State == apiv2.LogicalContainerTunnelStateReady, nil
 	})
-	endpoint := waitObjectAssumesStateEx(t, ctx, server.Client,
-		types.NamespacedName{Namespace: proxy.Namespace, Name: "logical-" + string(proxy.UID) + "-http"},
+	published := running.Status.TunnelStatuses[0]
+	endpointName := types.NamespacedName{Namespace: proxy.Namespace, Name: "logical-" + string(proxy.UID) + "-http"}
+	endpoint := waitObjectAssumesStateEx(t, ctx, server.Client, endpointName,
 		func(current *apiv2.ServiceEndpoint) (bool, error) { return len(current.Spec.Addresses) > 0, nil })
+	publishedAddresses := endpoint.Spec.Addresses
+
 	host := &apiv2.LogicalService{}
 	require.NoError(t, server.Client.Get(ctx, types.NamespacedName{Namespace: proxy.Namespace, Name: "host"}, host))
-	address, found, selectionErr := networking.SelectServiceAddress(host.Status.EffectiveAddresses,
-		networking.IpVersionPreferenceNone, networking.GetIpVersionPreference())
-	require.NoError(t, selectionErr)
-	require.True(t, found)
-	fingerprint := dcptunproto.TunnelRequestFingerprint{
-		ServerAddress: address.Address, ServerPort: address.Port, ClientProxyPort: address.Port,
-	}
 	require.NoError(t, server.Client.Delete(ctx, host))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, host)
 	unavailable := waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
 		return boundary.failed.Load() && len(current.Status.TunnelStatuses) == 1 &&
-			current.Status.TunnelStatuses[0].State == apiv2.LogicalContainerTunnelStateNotReady &&
-			current.Status.TunnelStatuses[0].TunnelID == running.Status.TunnelStatuses[0].TunnelID, nil
+			current.Status.TunnelStatuses[0].State == apiv2.LogicalContainerTunnelStateNotReady, nil
 	})
 	require.Greater(t, unavailable.Status.TunnelConfigurationVersion, running.Status.TunnelConfigurationVersion)
-	require.True(t, unavailable.Status.TunnelStatuses[0].Timestamp.After(running.Status.TunnelStatuses[0].Timestamp.Time))
-	require.NotEmpty(t, unavailable.Status.TunnelStatuses[0].ClientProxyAddresses)
-	boundary.blocked.Store(false)
-	retired := waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalContainerTunnelProxyPhaseRunning &&
-			len(current.Status.TunnelStatuses) == 1 && current.Status.TunnelStatuses[0].State == apiv2.LogicalContainerTunnelStateNotReady &&
-			current.Status.TunnelStatuses[0].TunnelID == 0 &&
-			environment.GetTunnelSpec(fingerprint).GetTunnelRef().GetTunnelId() == 0, nil
-	})
-	require.Empty(t, retired.Status.TunnelStatuses[0].ClientProxyAddresses, "a retired tunnel must not publish its deleted listener")
-	require.Zero(t, retired.Status.TunnelStatuses[0].ClientProxyPort)
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, endpoint)
-	require.True(t, apierrors.IsNotFound(server.Client.Get(ctx, host.NamespacedName(), &apiv2.LogicalService{})))
+	accepting, found := environment.TunnelAccepting(published.TunnelID)
+	require.True(t, found)
+	require.True(t, accepting, "a failed suspension must leave the runtime tunnel unchanged")
+
+	boundary.blocked.Store(false)
+	require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, true, func(context.Context) (bool, error) {
+		suspendedAccepting, suspendedFound := environment.TunnelAccepting(published.TunnelID)
+		return suspendedFound && !suspendedAccepting, nil
+	}), "the runtime tunnel must stop accepting new streams while its server service is unavailable")
+	suspended := &apiv2.LogicalContainerTunnelProxy{}
+	require.NoError(t, server.Client.Get(ctx, proxy.NamespacedName(), suspended))
+	require.Equal(t, apiv2.LogicalContainerTunnelStateNotReady, suspended.Status.TunnelStatuses[0].State)
+	require.Equal(t, published.TunnelID, suspended.Status.TunnelStatuses[0].TunnelID)
+	require.Equal(t, published.ClientProxyPort, suspended.Status.TunnelStatuses[0].ClientProxyPort)
+	require.Equal(t, published.ClientProxyAddresses, suspended.Status.TunnelStatuses[0].ClientProxyAddresses)
+
+	port, portErr := networking.GetFreePort(commonapi.PortProtocolTCP, networking.IPv4LocalhostDefaultAddress, environment.Log)
+	require.NoError(t, portErr)
+	replacement := &apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: host.Name, Namespace: host.Namespace},
+		Spec: apiv2.LogicalServiceSpec{Port: port}}
+	require.NoError(t, server.Client.Create(ctx, replacement))
+	resumed := waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+		return len(current.Status.TunnelStatuses) == 1 && current.Status.TunnelStatuses[0].State == apiv2.LogicalContainerTunnelStateReady, nil
+	})
+	require.Equal(t, published.TunnelID, resumed.Status.TunnelStatuses[0].TunnelID)
+	require.Equal(t, published.ClientProxyPort, resumed.Status.TunnelStatuses[0].ClientProxyPort, "the published listener must not change")
+	accepting, found = environment.TunnelAccepting(published.TunnelID)
+	require.True(t, found)
+	require.True(t, accepting)
+	allocated := &apiv2.LogicalService{}
+	require.NoError(t, server.Client.Get(ctx, replacement.NamespacedName(), allocated))
+	address, addressFound, selectionErr := networking.SelectServiceAddress(allocated.Status.EffectiveAddresses,
+		networking.IpVersionPreferenceNone, networking.GetIpVersionPreference())
+	require.NoError(t, selectionErr)
+	require.True(t, addressFound)
+	retargeted := environment.GetTunnelSpec(dcptunproto.TunnelRequestFingerprint{
+		ServerAddress: address.Address, ServerPort: port, ClientProxyPort: published.ClientProxyPort,
+	})
+	require.Equal(t, published.TunnelID, retargeted.GetTunnelRef().GetTunnelId(), "the runtime tunnel must forward to the replacement server")
+	republished := waitObjectAssumesStateEx(t, ctx, server.Client, endpointName,
+		func(current *apiv2.ServiceEndpoint) (bool, error) { return len(current.Spec.Addresses) > 0, nil })
+	require.Equal(t, publishedAddresses, republished.Spec.Addresses)
+
 	require.NoError(t, server.Client.Delete(ctx, proxy))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, proxy)
 }

@@ -36,10 +36,10 @@ const (
 
 type logicalTunnelRecord struct {
 	status apiv2.LogicalContainerTunnelStatus
-	// server is the backend of the latest preparation that may still exist in the runtime; zero when none can.
-	server     apiv2.ServiceAddress
-	attempts   uint32
-	retryAfter time.Time
+	// server is the backend the runtime tunnel may forward new streams to, including a preparation whose response was lost;
+	// zero when no runtime tunnel can accept new streams.
+	server   apiv2.ServiceAddress
+	attempts uint32
 }
 
 // logicalTunnelServerOperation is an in-flight launch or stop of the host tunnel server.
