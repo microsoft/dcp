@@ -121,7 +121,7 @@ func (r *PhysicalContainerExecReconciler) Reconcile(ctx context.Context, req ctr
 		if apierrors.IsNotFound(getErr) {
 			missing := &apiv2.PhysicalContainerExec{ObjectMeta: metav1.ObjectMeta{Name: req.Name, Namespace: req.Namespace}}
 			r.executions.RunDeferredOps(req.NamespacedName, missing)
-			r.discardDeletedExecution(req.NamespacedName, log)
+			r.discardExecution(req.NamespacedName)
 			getNotFoundCounter.Add(ctx, 1)
 			return ctrl.Result{}, nil
 		}
@@ -142,11 +142,9 @@ func (r *PhysicalContainerExecReconciler) Reconcile(ctx context.Context, req ctr
 		}
 	}
 	r.executions.RunDeferredOps(req.NamespacedName, &resource)
-	if stateKey, previous := r.executions.BorrowByNamespacedName(req.NamespacedName); previous != nil && stateKey != resource.UID {
-		// The state belongs to a deleted execution with the same name.
-		if !r.discardDeletedExecution(req.NamespacedName, log) {
-			return ctrl.Result{}, nil
-		}
+	stateKey, previous := r.executions.BorrowByNamespacedName(req.NamespacedName)
+	if previous != nil && stateKey != resource.UID {
+		r.discardExecution(req.NamespacedName)
 	}
 	_, data := r.executions.BorrowByNamespacedName(req.NamespacedName)
 	patch := ctrl_client.MergeFromWithOptions(resource.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
@@ -522,23 +520,19 @@ func (r *PhysicalContainerExecReconciler) queueExecutionResult(resource *apiv2.P
 	return queued
 }
 
-// Discards state of a PhysicalContainerExec that no longer exists. A launch or attached execution may still be
-// writing its output, so its session is cancelled instead and the state is retained until the session's final
-// result is applied by the reconciliation it schedules. Returns true if no state remains.
-func (r *PhysicalContainerExecReconciler) discardDeletedExecution(name types.NamespacedName, log logr.Logger) bool {
+// Discards state of an execution that disappeared without deletion processing. Callers apply queued results first,
+// so captures of a finished execution are removed here. The state is deleted before a running session is cancelled:
+// the session can then no longer queue its final result and removes its captures itself.
+func (r *PhysicalContainerExecReconciler) discardExecution(name types.NamespacedName) {
 	uid, data := r.executions.BorrowByNamespacedName(name)
-	if data == nil {
-		return true
-	}
-	if data.session != nil {
-		log.V(1).Info("Cancelling execution of deleted PhysicalContainerExec", "UID", uid)
-		data.session.cancel()
-		return false
-	}
-
-	enqueueCaptureFileCleanup(r.outputCleanupQueue,
-		r.Log.WithValues("PhysicalContainerExec", name, "UID", uid), data.stdout, data.stderr)
-	logger.ReleaseResourceLog((&apiv2.PhysicalContainerExec{ObjectMeta: metav1.ObjectMeta{UID: uid}}).GetResourceId())
 	r.executions.DeleteByNamespacedName(name)
-	return true
+	if data != nil {
+		if data.session != nil {
+			data.session.cancel()
+		} else {
+			enqueueCaptureFileCleanup(r.outputCleanupQueue,
+				r.Log.WithValues("PhysicalContainerExec", name, "UID", uid), data.stdout, data.stderr)
+		}
+		logger.ReleaseResourceLog((&apiv2.PhysicalContainerExec{ObjectMeta: metav1.ObjectMeta{UID: uid}}).GetResourceId())
+	}
 }

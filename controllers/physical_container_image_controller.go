@@ -198,10 +198,11 @@ func (r *PhysicalContainerImageReconciler) Reconcile(ctx context.Context, req ct
 			log.V(1).Info("PhysicalContainerImage not found, nothing to do...")
 			// The finalizer normally guarantees the deletion is observed, but drop any lingering
 			// state in case the object disappeared without it (for example a forced deletion).
-			missing := &apiv2.PhysicalContainerImage{ObjectMeta: metav1.ObjectMeta{Name: req.Name, Namespace: req.Namespace}}
-			r.imageData.RunDeferredOps(req.NamespacedName, missing)
-			if missingKey, missingData := r.imageData.BorrowByNamespacedName(req.NamespacedName); missingData != nil {
-				r.discardDeletedPhysicalContainerImageData(req.NamespacedName, missingKey, missingData, log)
+			missingKey, missingData := r.imageData.BorrowByNamespacedName(req.NamespacedName)
+			if missingData != nil {
+				missing := &apiv2.PhysicalContainerImage{ObjectMeta: metav1.ObjectMeta{UID: types.UID(missingKey)}}
+				defer logger.ReleaseResourceLog(missing.GetResourceId())
+				r.discardPhysicalContainerImageData(req.NamespacedName, missingData, log)
 			}
 			getNotFoundCounter.Add(ctx, 1)
 			return ctrl.Result{}, nil
@@ -227,10 +228,10 @@ func (r *PhysicalContainerImageReconciler) Reconcile(ctx context.Context, req ct
 	r.imageData.RunDeferredOps(req.NamespacedName, &image)
 	stateKey, data := r.imageData.BorrowByNamespacedName(image.NamespacedName())
 	if data != nil && stateKey != physicalContainerImageDataKey(&image) {
-		// The state belongs to a deleted image with the same name.
-		if !r.discardDeletedPhysicalContainerImageData(image.NamespacedName(), stateKey, data, log) {
-			return ctrl.Result{}, nil
-		}
+		// The state belongs to a same-name image that disappeared without deletion processing.
+		r.discardPhysicalContainerImageData(image.NamespacedName(), data, log)
+		deleted := &apiv2.PhysicalContainerImage{ObjectMeta: metav1.ObjectMeta{UID: types.UID(stateKey)}}
+		logger.ReleaseResourceLog(deleted.GetResourceId())
 		data = nil
 	}
 	if !image.DeletionTimestamp.IsZero() && data != nil && data.operation != nil {
@@ -258,7 +259,7 @@ func (r *PhysicalContainerImageReconciler) Reconcile(ctx context.Context, req ct
 		if change&statusChanged == 0 {
 			change = deleteFinalizer(&image, physicalContainerImageFinalizer, log)
 			if !hasFinalizer(&image, LogicalBackingFinalizer) {
-				r.discardPhysicalContainerImageData(image.NamespacedName(), data)
+				r.discardPhysicalContainerImageData(image.NamespacedName(), data, log)
 				defer logger.ReleaseResourceLog(image.GetResourceId())
 			}
 		}
@@ -275,10 +276,11 @@ func (r *PhysicalContainerImageReconciler) Reconcile(ctx context.Context, req ct
 	return r.SaveChangesWithDelay(ctx, &image, patch, change, reconciliationDelay, nil, log)
 }
 
-// Removes in-memory state for an image with no pull or build in flight and queues removal of its startup output.
+// Removes in-memory state for the image, cancelling the pull or build operation if one may still be running.
 func (r *PhysicalContainerImageReconciler) discardPhysicalContainerImageData(
 	name types.NamespacedName,
 	data *physicalContainerImageData,
+	log logr.Logger,
 ) {
 	if data == nil {
 		_, data = r.imageData.BorrowByNamespacedName(name)
@@ -287,38 +289,16 @@ func (r *PhysicalContainerImageReconciler) discardPhysicalContainerImageData(
 		}
 	}
 
+	if data.operationInProgress() && data.operation != nil {
+		log.V(1).Info("Cancelling in-flight PhysicalContainerImage operation", "State", data.state)
+		data.operation.cancel()
+	}
+
 	r.imageData.DeleteByNamespacedName(name)
 	if data.startupStdout != nil {
 		enqueueCaptureFileCleanup(r.outputCleanupQueue,
 			r.Log.WithValues("PhysicalContainerImage", name), data.startupStdout, data.startupStderr)
 	}
-}
-
-// Discards state of a PhysicalContainerImage that no longer exists. A pull or build of that image that has not started
-// is abandoned so the state can be discarded at once. One that has started may still be writing its startup output,
-// so it is cancelled instead and the state is retained until the operation result is applied by the reconciliation
-// it schedules. Returns true if the state was discarded.
-func (r *PhysicalContainerImageReconciler) discardDeletedPhysicalContainerImageData(
-	name types.NamespacedName,
-	stateKey physicalContainerImageDataStateKey,
-	data *physicalContainerImageData,
-	log logr.Logger,
-) bool {
-	if data.operationInProgress() {
-		if data.operation == nil {
-			return false
-		}
-		if !data.operation.abandon() {
-			log.V(1).Info("Cancelling in-flight operation of deleted PhysicalContainerImage", "State", data.state)
-			return false
-		}
-		log.V(1).Info("Abandoned queued operation of deleted PhysicalContainerImage", "State", data.state)
-	}
-
-	r.discardPhysicalContainerImageData(name, data)
-	deleted := &apiv2.PhysicalContainerImage{ObjectMeta: metav1.ObjectMeta{UID: types.UID(stateKey)}}
-	logger.ReleaseResourceLog(deleted.GetResourceId())
-	return true
 }
 
 func (r *PhysicalContainerImageReconciler) managePhysicalContainerImage(
@@ -721,6 +701,16 @@ func physicalContainerImageEnvironmentInput(name string) physicalContainerImageE
 }
 
 func physicalContainerImageFileInput(path string) (physicalContainerImageFileInputIdentity, error) {
+	// Opening or reading a named pipe or device can block indefinitely, so only files that hold their content are read.
+	// Other irregular files are accepted: Windows reports files under cloud sync roots (such as OneDrive) as irregular.
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		return physicalContainerImageFileInputIdentity{}, fmt.Errorf("stat file %q: %w", path, statErr)
+	}
+	if info.Mode()&(os.ModeNamedPipe|os.ModeSocket|os.ModeDevice) != 0 {
+		return physicalContainerImageFileInputIdentity{}, fmt.Errorf("file %q is not a regular file", path)
+	}
+
 	file, openErr := usvc_io.OpenFileReadOnly(path)
 	if openErr != nil {
 		return physicalContainerImageFileInputIdentity{}, fmt.Errorf("open file %q: %w", path, openErr)
@@ -764,11 +754,10 @@ func (r *PhysicalContainerImageReconciler) schedulePhysicalContainerImagePull(
 		return noChange, LongDelay
 	}
 	operationCtx, cancelOperation := context.WithCancel(r.LifetimeCtx)
-	operation := &physicalContainerImageOperation{cancel: cancelOperation}
 	data := &physicalContainerImageData{
 		state: physicalContainerImageStatePull,
 
-		operation:     operation,
+		operation:     &physicalContainerImageOperation{cancel: cancelOperation},
 		startupStdout: currentData.startupStdout, startupStderr: currentData.startupStderr, workInProgress: true,
 	}
 	if !r.imageData.Update(image.NamespacedName(), stateKey, data) {
@@ -782,10 +771,6 @@ func (r *PhysicalContainerImageReconciler) schedulePhysicalContainerImagePull(
 	// additionally lets deletion of the image cancel the pull.
 	enqueueErr := r.operationQueue.Enqueue(func(context.Context) {
 		defer cancelOperation()
-		if !operation.start() {
-			// The deleted image's state and startup output were discarded before the pull started.
-			return
-		}
 		r.pullPhysicalContainerImage(operationCtx, imageSnapshot, stateKey, dataSnapshot, outputImage, log)
 	})
 	if enqueueErr != nil {
@@ -820,11 +805,10 @@ func (r *PhysicalContainerImageReconciler) schedulePhysicalContainerImageBuild(
 		return noChange, LongDelay
 	}
 	operationCtx, cancelOperation := context.WithCancel(r.LifetimeCtx)
-	operation := &physicalContainerImageOperation{cancel: cancelOperation}
 	data := &physicalContainerImageData{
 		state: physicalContainerImageStateBuild,
 
-		operation:     operation,
+		operation:     &physicalContainerImageOperation{cancel: cancelOperation},
 		startupStdout: currentData.startupStdout, startupStderr: currentData.startupStderr, workInProgress: true,
 	}
 	if !r.imageData.Update(image.NamespacedName(), stateKey, data) {
@@ -839,10 +823,6 @@ func (r *PhysicalContainerImageReconciler) schedulePhysicalContainerImageBuild(
 	// additionally lets deletion of the image cancel the build.
 	enqueueErr := r.operationQueue.Enqueue(func(context.Context) {
 		defer cancelOperation()
-		if !operation.start() {
-			// The deleted image's state and startup output were discarded before the build started.
-			return
-		}
 		r.buildPhysicalContainerImage(operationCtx, imageSnapshot, stateKey, dataSnapshot, outputImage, &buildContextSnapshot, log)
 	})
 	if enqueueErr != nil {
@@ -1208,12 +1188,6 @@ func (r *PhysicalContainerImageReconciler) queuePhysicalContainerImageDataResult
 	})
 	if queued {
 		r.ScheduleReconciliation(image.NamespacedName())
-		return
-	}
-	// No stored state owns the captures; they are per image UID, so no other state shares them.
-	if result.startupStdout != nil {
-		enqueueCaptureFileCleanup(r.outputCleanupQueue,
-			r.Log.WithValues("PhysicalContainerImage", image.NamespacedName()), result.startupStdout, result.startupStderr)
 	}
 }
 
