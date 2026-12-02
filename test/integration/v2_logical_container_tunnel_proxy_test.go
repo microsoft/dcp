@@ -60,6 +60,16 @@ type logicalTunnelServerBehavior struct {
 	stderr string
 	// stopError overrides process stop handling, as AutoExecution.StopError does.
 	stopError func(*internal_testutil.ProcessExecution) error
+	// delegateControl serves control RPCs with the environment's TestTunnelControlClient instead of leaving them unimplemented.
+	delegateControl bool
+	// controlEndpoint, if set, receives the server credentials and control port once the server is listening.
+	controlEndpoint *concurrency.ValuePromise[logicalTunnelControlEndpoint]
+}
+
+// logicalTunnelControlEndpoint identifies the authenticated control endpoint of a simulated tunnel-server.
+type logicalTunnelControlEndpoint struct {
+	security dcptun.TunnelControlSecurityConfig
+	port     int32
 }
 
 // installLogicalTunnelServer simulates tunnel-server: it reads credentials from stdin, serves authenticated control
@@ -77,7 +87,11 @@ func installLogicalTunnelServer(t *testing.T, ctx context.Context, environment *
 				t.Error(decodeErr)
 				return 1
 			}
-			server, serverErr := dcptun.NewControlServer(security, &dcptunproto.UnimplementedTunnelControlServer{})
+			var handler dcptunproto.TunnelControlServer = &dcptunproto.UnimplementedTunnelControlServer{}
+			if behavior.delegateControl {
+				handler = &testDelegatingTunnelControlServer{client: environment.TestTunnelControlClient}
+			}
+			server, serverErr := dcptun.NewControlServer(security, handler)
 			if serverErr != nil {
 				t.Error(serverErr)
 				return 1
@@ -96,6 +110,9 @@ func installLogicalTunnelServer(t *testing.T, ctx context.Context, environment *
 				}
 			}
 			port := int32(listener.Addr().(*net.TCPAddr).Port)
+			if behavior.controlEndpoint != nil {
+				behavior.controlEndpoint.Set(logicalTunnelControlEndpoint{security: security, port: port})
+			}
 			lines := []any{dcptun.TunnelProxyConfig{ServerControlPort: port}}
 			if !behavior.withholdReadiness {
 				lines = append(lines, dcptun.TunnelProxyReadiness{ControlReady: true})
@@ -267,6 +284,51 @@ func TestV2LogicalContainerTunnelProxyLifecycle(t *testing.T) {
 	require.NoFileExists(t, clientSecurityPath)
 	require.NoDirExists(t, filepath.Dir(clientSecurityPath))
 	require.NoError(t, server.Client.Get(ctx, clientService.NamespacedName(), &apiv2.LogicalService{}))
+}
+
+// Verifies that LogicalContainerTunnelProxyReconciler prepares and deletes tunnels with its real gRPC control client over the
+// authenticated host server connection, while a client presenting the server's outgoing (wrong-role) token is rejected.
+func TestV2LogicalContainerTunnelProxyAuthenticatesWithRealControlServer(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	server, environment, proxy := startLogicalTunnelApplication(t, ctx, TestEnvironmentOptions{
+		ConfigureLogicalTunnelProxy: func(config *controllers.LogicalContainerTunnelProxyReconcilerConfig) {
+			config.MakeTunnelControlClient = dcptunproto.NewTunnelControlClient
+		},
+	})
+	controlEndpoint := concurrency.NewValuePromise[logicalTunnelControlEndpoint]()
+	installLogicalTunnelServer(t, ctx, environment, logicalTunnelServerBehavior{delegateControl: true, controlEndpoint: controlEndpoint})
+	require.NoError(t, server.Client.Create(ctx, proxy))
+	waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+		return current.Status.Phase == apiv2.LogicalContainerTunnelProxyPhaseRunning &&
+			len(current.Status.TunnelStatuses) == 1 && current.Status.TunnelStatuses[0].State == apiv2.LogicalContainerTunnelStateReady, nil
+	})
+	require.True(t, environment.TestTunnelControlClient.HasPreparedTunnel("http"))
+
+	endpoint := controlEndpoint.Get()
+	wrongHopSecurity := dcptun.TunnelControlSecurityConfig{
+		// Trusting the server's leaf certificate directly lets the TLS handshake succeed,
+		// so the request reaches bearer-token verification.
+		PeerCACertBase64: endpoint.security.ServerCertBase64,
+		OutgoingToken:    endpoint.security.OutgoingToken,
+	}
+	wrongDialOptions, wrongOptionsErr := wrongHopSecurity.ClientDialOptions()
+	require.NoError(t, wrongOptionsErr)
+	wrongConnection, wrongConnectionErr := grpc.NewClient(
+		networking.AddressAndPort(networking.IPv4LocalhostDefaultAddress, endpoint.port), wrongDialOptions...)
+	require.NoError(t, wrongConnectionErr)
+	defer func() { _ = wrongConnection.Close() }()
+	_, wrongAuthErr := dcptunproto.NewTunnelControlClient(wrongConnection).DeleteTunnel(ctx, &dcptunproto.TunnelRef{TunnelId: stdproto.Uint32(1)})
+	require.Equal(t, codes.Unauthenticated, status.Code(wrongAuthErr))
+
+	require.NoError(t, retryOnConflictEx(ctx, server.Client, proxy.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalContainerTunnelProxy) error {
+		current.Spec.Tunnels = nil
+		return server.Client.Update(updateCtx, current)
+	}))
+	waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+		return len(current.Status.TunnelStatuses) == 0 && !environment.TestTunnelControlClient.HasPreparedTunnel("http"), nil
+	})
 }
 
 type tunnelUpdateFailureClient struct {
