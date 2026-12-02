@@ -134,9 +134,11 @@ func StartAdvancedTestEnvironmentWithOptions(
 		// This avoids a bunch of shutdown errors from the manager.
 		<-managerDone.Wait()
 
-		serverInfo.Dispose()
-		stateStoreCleanup()
+		// Test resources are released before the API server disposal completes, so a completed
+		// shutdown guarantees that they are released, but never while the manager is still running.
 		pe.Dispose()
+		stateStoreCleanup()
+		serverInfo.Dispose()
 	})
 
 	opts := controllers.NewControllerManagerOptions(ctx, serverInfo.Client.Scheme(), log)
