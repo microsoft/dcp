@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -468,7 +469,7 @@ func TestV2LogicalContainerPendingAcquiresOwnedImage(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-			defer cancel()
+			t.Cleanup(cancel)
 			observe := make(chan struct{})
 			var observeOnce sync.Once
 			allowObservation := func() { observeOnce.Do(func() { close(observe) }) }
@@ -486,8 +487,8 @@ func TestV2LogicalContainerPendingAcquiresOwnedImage(t *testing.T) {
 					},
 				})
 			require.NoError(t, startErr)
-			namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "creating-image"}}
-			require.NoError(t, server.Client.Create(ctx, namespace))
+			// An inactive namespace also reports Pending/Starting, which must not satisfy the wait below.
+			namespace := createV2ExecNamespace(t, ctx, server.Client, "creating-image")
 			logical := &apiv2.LogicalContainer{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "logical", Namespace: namespace.Name,
@@ -545,9 +546,10 @@ func TestV2LogicalContainerPendingAcquiresOwnedImage(t *testing.T) {
 				ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
 				pending := current.Status.Phase == expectedPhase && ready != nil && ready.Reason == string(expectedReason)
 				if !testCase.existingContainer {
-					// Pending projections made before the owned image exists, such as while the namespace becomes
-					// active, have no startup logs; container declaration is only retried after the image is created.
-					pending = pending && current.Status.StartupLogs != nil
+					// Earlier preparation steps also report Pending/Starting. The retry is observed only after the owned
+					// image projects startup logs and the rejected container declaration reports the injected failure.
+					pending = pending && current.Status.StartupLogs != nil &&
+						strings.Contains(ready.Message, "injected physical container creation failure")
 				}
 				return current.Status.Phase == apiv2.LogicalContainerPhaseRunning || pending, nil
 			})

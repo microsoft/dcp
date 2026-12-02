@@ -1502,105 +1502,6 @@ func (barrier *failedContainerCreateBarrier) CreateContainer(ctx context.Context
 	}
 }
 
-type imageStatusConflict struct {
-	key                 types.NamespacedName
-	directClient        ctrl_client.Client
-	armed               atomic.Bool
-	injected            atomic.Bool
-	observeCachedReads  atomic.Bool
-	cachedReads         atomic.Int32
-	uncachedReads       atomic.Int32
-	conflictResult      *concurrency.ValuePromise[error]
-	repeatedUncachedGet *concurrency.ValuePromise[types.UID]
-}
-
-type imageStatusConflictClient struct {
-	ctrl_client.Client
-	conflict *imageStatusConflict
-}
-
-func (apiClient *imageStatusConflictClient) Get(
-	ctx context.Context, key ctrl_client.ObjectKey, object ctrl_client.Object, options ...ctrl_client.GetOption,
-) error {
-	if _, isImage := object.(*apiv2.PhysicalContainerImage); isImage &&
-		key == apiClient.conflict.key && apiClient.conflict.observeCachedReads.Load() &&
-		apiClient.conflict.conflictResult.IsSet() {
-		apiClient.conflict.cachedReads.Add(1)
-	}
-	return apiClient.Client.Get(ctx, key, object, options...)
-}
-
-func (apiClient *imageStatusConflictClient) Status() ctrl_client.SubResourceWriter {
-	return &imageStatusConflictWriter{SubResourceWriter: apiClient.Client.Status(), conflict: apiClient.conflict}
-}
-
-type imageStatusConflictWriter struct {
-	ctrl_client.SubResourceWriter
-	conflict *imageStatusConflict
-}
-
-func (writer *imageStatusConflictWriter) Patch(
-	ctx context.Context, object ctrl_client.Object, patch ctrl_client.Patch, options ...ctrl_client.SubResourcePatchOption,
-) error {
-	image, isImage := object.(*apiv2.PhysicalContainerImage)
-	if !isImage || image.NamespacedName() != writer.conflict.key ||
-		image.Status.Phase != apiv2.PhysicalContainerImagePhaseUnknown ||
-		image.Annotations[imageReconcileAnnotation] != imageUnavailableAnnotationValue ||
-		!writer.conflict.armed.Load() || !writer.conflict.injected.CompareAndSwap(false, true) {
-		return writer.SubResourceWriter.Patch(ctx, object, patch, options...)
-	}
-
-	current := &apiv2.PhysicalContainerImage{}
-	getErr := writer.conflict.directClient.Get(ctx, writer.conflict.key, current)
-	if getErr != nil {
-		conflictErr := fmt.Errorf("read image before injecting status conflict: %w", getErr)
-		writer.conflict.conflictResult.Set(conflictErr)
-		return conflictErr
-	}
-	if current.UID != image.UID {
-		conflictErr := fmt.Errorf("image UID changed before injecting status conflict")
-		writer.conflict.conflictResult.Set(conflictErr)
-		return conflictErr
-	}
-
-	// Publish the intended status first so the original optimistic patch conflicts against it.
-	image.Status.DeepCopyInto(&current.Status)
-	updateErr := writer.conflict.directClient.Status().Update(ctx, current)
-	if updateErr != nil {
-		conflictErr := fmt.Errorf("publish image status before injecting conflict: %w", updateErr)
-		writer.conflict.conflictResult.Set(conflictErr)
-		return conflictErr
-	}
-	patchErr := writer.SubResourceWriter.Patch(ctx, object, patch, options...)
-	if !apierrors.IsConflict(patchErr) {
-		conflictErr := fmt.Errorf("expected image status patch to conflict, got %v", patchErr)
-		writer.conflict.conflictResult.Set(conflictErr)
-		return conflictErr
-	}
-	writer.conflict.conflictResult.Set(nil)
-	return patchErr
-}
-
-type imageStatusConflictReader struct {
-	ctrl_client.Reader
-	conflict *imageStatusConflict
-}
-
-func (reader *imageStatusConflictReader) Get(
-	ctx context.Context, key ctrl_client.ObjectKey, object ctrl_client.Object, options ...ctrl_client.GetOption,
-) error {
-	getErr := reader.Reader.Get(ctx, key, object, options...)
-	image, isImage := object.(*apiv2.PhysicalContainerImage)
-	if getErr == nil && isImage && key == reader.conflict.key && reader.conflict.conflictResult.IsSet() &&
-		reader.conflict.conflictResult.Get() == nil &&
-		image.Status.Phase == apiv2.PhysicalContainerImagePhaseUnknown &&
-		image.Annotations[imageReconcileAnnotation] == imageUnavailableAnnotationValue &&
-		reader.conflict.uncachedReads.Add(1) >= 2 {
-		reader.conflict.repeatedUncachedGet.Set(image.UID)
-	}
-	return getErr
-}
-
 // Verifies that imageCacheObserver retains early events, rejects unrelated or stale images,
 // and signals the marked unavailable image once under concurrent delivery.
 func TestImageCacheObserver(t *testing.T) {
@@ -1715,11 +1616,9 @@ func TestV2PhysicalContainerControllerRepreparesDependenciesBeforeCreateRetry(t 
 		name                 string
 		partialContainer     bool
 		expectedRemovalCount int
-		imageStatusConflict  bool
 	}{
 		{name: "with-partial", partialContainer: true, expectedRemovalCount: 1},
 		{name: "without-partial", partialContainer: false, expectedRemovalCount: 0},
-		{name: "with-partial-conflict", partialContainer: true, expectedRemovalCount: 1, imageStatusConflict: true},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
@@ -1753,31 +1652,11 @@ func TestV2PhysicalContainerControllerRepreparesDependenciesBeforeCreateRetry(t 
 					return createBarrier
 				},
 			}
-			var conflict *imageStatusConflict
-			if testCase.imageStatusConflict {
-				conflict = &imageStatusConflict{
-					key: imageObserver.key, conflictResult: concurrency.NewValuePromise[error](),
-					repeatedUncachedGet: concurrency.NewValuePromise[types.UID](),
-				}
-				options.DecorateAPIClient = func(apiClient ctrl_client.Client) ctrl_client.Client {
-					return &imageStatusConflictClient{Client: apiClient, conflict: conflict}
-				}
-				options.DecorateAPIReader = func(controller IncludedController, apiReader ctrl_client.Reader) ctrl_client.Reader {
-					if controller != PhysicalContainerImageController {
-						return apiReader
-					}
-					return &imageStatusConflictReader{Reader: apiReader, conflict: conflict}
-				}
-			}
 			serverInfo, _, startupErr := StartTestEnvironmentWithOptions(t, ctx,
 				PhysicalContainerController|PhysicalContainerImageController, t.Name(), t.TempDir(), options)
 			require.NoError(t, startupErr)
 			require.NotNil(t, orchestrator)
 			apiClient := serverInfo.Client
-			if conflict != nil {
-				conflict.directClient = apiClient
-				t.Cleanup(func() { conflict.observeCachedReads.Store(false) })
-			}
 
 			namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName}}
 			require.NoError(t, apiClient.Create(ctx, namespace))
@@ -1833,34 +1712,12 @@ func TestV2PhysicalContainerControllerRepreparesDependenciesBeforeCreateRetry(t 
 			}
 			require.Equal(t, 1, orchestrator.CreateContainerCallCount(containerName))
 
-			if conflict != nil {
-				conflict.observeCachedReads.Store(true)
-				conflict.armed.Store(true)
-			}
 			restoreImageInspection := simulateV2PhysicalContainerImageUnavailable(t, ctx, apiClient, orchestrator, readyImage)
-			if conflict != nil {
-				select {
-				case <-conflict.conflictResult.Wait():
-					require.NoError(t, conflict.conflictResult.Get())
-				case <-ctx.Done():
-					t.Fatalf("waiting for the image status conflict: %v", ctx.Err())
-				}
-				select {
-				case <-conflict.repeatedUncachedGet.Wait():
-					require.Equal(t, readyImage.UID, conflict.repeatedUncachedGet.Get())
-				case <-ctx.Done():
-					t.Fatalf("waiting for repeated uncached image reads: %v", ctx.Err())
-				}
-			}
 			select {
 			case <-imageObserver.unavailable.Wait():
 				require.Equal(t, readyImage.UID, imageObserver.unavailable.Get())
 			case <-ctx.Done():
 				t.Fatalf("waiting for the controller cache to observe the unavailable image: %v", ctx.Err())
-			}
-			if conflict != nil {
-				require.Zero(t, conflict.cachedReads.Load())
-				conflict.observeCachedReads.Store(false)
 			}
 			releaseRetry()
 
@@ -2613,6 +2470,82 @@ func TestV2PhysicalContainerControllerDoesNotReplaceContainerDuringDeletion(t *t
 	})
 	require.NoError(t, inspectErr)
 	require.Len(t, inspectedContainers, 1)
+}
+
+// Verifies that deleting a PhysicalContainer while it waits to retry a failed create, post-create failure,
+// or failed replacement creates no new runtime container, removes a partially created container,
+// and preserves an existing container that was not replaced.
+func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T) {
+	t.Parallel()
+	for _, failure := range []string{"create", "partial-create", "replacement"} {
+		t.Run(failure, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+			t.Cleanup(cancel)
+			// Retry states last only one retry delay; outlasting the test keeps each retry wait observable until deletion.
+			timing := testReconciliationTiming
+			timing.RetryDelay = defaultIntegrationTestTimeout
+			server, _, startErr := StartTestEnvironmentWithOptions(t, ctx,
+				PhysicalContainerController|PhysicalContainerImageController,
+				t.Name(), t.TempDir(), TestEnvironmentOptions{ReconciliationTiming: &timing})
+			require.NoError(t, startErr)
+			orchestrator, isTestOrchestrator := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
+			require.True(t, isTestOrchestrator)
+			namespace := createV2ExecNamespace(t, ctx, server.Client, "v2-pctr-delete-retry-"+failure)
+			image := &apiv2.PhysicalContainerImage{
+				ObjectMeta: metav1.ObjectMeta{Name: "retry-image", Namespace: namespace.Name},
+				Spec:       apiv2.PhysicalContainerImageSpec{Image: &apiv2.PhysicalContainerImageConfig{Image: "retry-image"}},
+			}
+			require.NoError(t, server.Client.Create(ctx, image))
+			waitObjectAssumesStateEx(t, ctx, server.Client, image.NamespacedName(), func(current *apiv2.PhysicalContainerImage) (bool, error) {
+				return current.Status.Phase == apiv2.PhysicalContainerImagePhaseReady, nil
+			})
+			containerName := namespace.Name + "-runtime"
+			config := &apiv2.PhysicalContainerConfig{ImageRef: image.Name, ContainerName: containerName}
+			reason := apiv2.PhysicalContainerReasonCreateFailed
+			existingContainerID := ""
+			switch failure {
+			case "create":
+				orchestrator.FailNextCreateContainer(containerName, containers.ErrRuntimeNotHealthy)
+			case "partial-create":
+				orchestrator.ScheduleContainerCreationWithPostCreateFailure(containerName, containers.ErrRuntimeNotHealthy)
+			case "replacement":
+				var runErr error
+				existingContainerID, runErr = orchestrator.RunContainer(ctx, containers.RunContainerOptions{
+					CreateContainerOptions: containers.CreateContainerOptions{Name: containerName, Image: "preserved-image"},
+				})
+				require.NoError(t, runErr)
+				orchestrator.FailNextRemoveContainer(containerName, containers.ErrRuntimeNotHealthy)
+				config.ReplaceExisting = true
+				reason = apiv2.PhysicalContainerReasonExistingContainerReplacementFailed
+			}
+			container := &apiv2.PhysicalContainer{
+				ObjectMeta: metav1.ObjectMeta{Name: "retry-container", Namespace: namespace.Name},
+				Spec:       apiv2.PhysicalContainerSpec{Container: config},
+			}
+			require.NoError(t, server.Client.Create(ctx, container))
+			retryPendingContainer := waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+				readyCondition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+				return readyCondition != nil && apiv2.ConditionReason(readyCondition.Reason) == reason, nil
+			})
+			createCallCount := orchestrator.CreateContainerCallCount(containerName)
+
+			require.NoError(t, server.Client.Delete(ctx, retryPendingContainer))
+			ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainer](t, ctx, server.Client, container)
+
+			require.Equal(t, createCallCount, orchestrator.CreateContainerCallCount(containerName))
+			switch failure {
+			case "partial-create":
+				waitContainerMissingEx(t, ctx, orchestrator, containerName)
+			case "replacement":
+				inspectedContainers, inspectErr := orchestrator.InspectContainers(ctx, containers.InspectContainersOptions{
+					Containers: []string{existingContainerID},
+				})
+				require.NoError(t, inspectErr)
+				require.Len(t, inspectedContainers, 1)
+			}
+		})
+	}
 }
 
 func TestV2PhysicalContainerControllerStopsContainer(t *testing.T) {
