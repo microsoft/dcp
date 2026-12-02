@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -75,8 +76,36 @@ func (state physicalContainerImageState) String() string {
 	}
 }
 
+// imageOperationProgress records whether a queued image operation has started or was abandoned.
+type imageOperationProgress uint32
+
+const (
+	imageOperationProgressPending imageOperationProgress = iota
+	imageOperationProgressStarted
+	imageOperationProgressAbandoned
+)
+
+// physicalContainerImageOperation is a queued pull or build, shared by all copies of the image state.
 type physicalContainerImageOperation struct {
 	cancel context.CancelFunc
+	// Pending until the work queue starts the operation or the operation is abandoned; both outcomes are final.
+	// Accessed only atomically.
+	progress imageOperationProgress
+}
+
+// Claims the operation for the work queue item that runs it. Returns false if the operation was abandoned.
+func (operation *physicalContainerImageOperation) start() bool {
+	return atomic.CompareAndSwapUint32((*uint32)(&operation.progress),
+		uint32(imageOperationProgressPending), uint32(imageOperationProgressStarted))
+}
+
+// Prevents the operation from starting and cancels it. Returns true if the operation will never run; false if it has
+// already started, in which case it still reports its result.
+func (operation *physicalContainerImageOperation) abandon() bool {
+	atomic.CompareAndSwapUint32((*uint32)(&operation.progress),
+		uint32(imageOperationProgressPending), uint32(imageOperationProgressAbandoned))
+	operation.cancel()
+	return imageOperationProgress(atomic.LoadUint32((*uint32)(&operation.progress))) == imageOperationProgressAbandoned
 }
 
 type physicalContainerImageData struct {
@@ -91,7 +120,7 @@ type physicalContainerImageData struct {
 	inspectionFailures      int
 	inspectionFailureReason apiv2.ConditionReason
 
-	// Cancels the queued pull or build operation. Set for as long as the operation may still be running.
+	// Cancels or abandons the queued pull or build operation. Set for as long as the operation may still be running.
 	operation     *physicalContainerImageOperation
 	startupStdout *logs.CaptureFile
 	startupStderr *logs.CaptureFile

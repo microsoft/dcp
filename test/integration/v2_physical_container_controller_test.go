@@ -1870,6 +1870,7 @@ func TestV2PhysicalContainerControllerRetriesPartialContainerCleanupAfterFailure
 			current.Status.ContainerID == "", nil
 	})
 	require.Equal(t, apiv2.PhysicalContainerPhaseFailed, failedContainer.Status.Phase)
+	requireReadyCondition(t, failedContainer.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonCreateFailed)
 	require.Contains(t, apimeta.FindStatusCondition(failedContainer.Status.Conditions, string(apiv2.ConditionReady)).Message,
 		"Failed to create physical container:")
 	require.Equal(t, 1, containerOrchestrator.CreateContainerCallCount(containerName))
@@ -2379,9 +2380,9 @@ func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T)
 			t.Parallel()
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 			t.Cleanup(cancel)
-			// Retry states last only one retry delay; outlasting the test keeps each retry wait observable until deletion.
-			timing := testReconciliationTiming
-			timing.RetryDelay = defaultIntegrationTestTimeout
+			// Retry states last only one retry delay; deferring retries past the test deadline keeps each retry wait
+			// observable until deletion.
+			timing := testReconciliationTimingDeferringRetries(t, ctx)
 			server, _, startErr := StartTestEnvironmentWithOptions(t, ctx,
 				PhysicalContainerController|PhysicalContainerImageController,
 				t.Name(), t.TempDir(), TestEnvironmentOptions{ReconciliationTiming: &timing})
@@ -2433,6 +2434,7 @@ func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T)
 				return readyCondition != nil && apiv2.ConditionReason(readyCondition.Reason) == reason, nil
 			})
 			require.Equal(t, phase, retryPendingContainer.Status.Phase)
+			requireReadyCondition(t, retryPendingContainer.Status.Conditions, metav1.ConditionFalse, reason)
 			if failure == "partial-cleanup" {
 				require.NotEmpty(t, retryPendingContainer.Status.ContainerID)
 				require.Contains(t, apimeta.FindStatusCondition(retryPendingContainer.Status.Conditions, string(apiv2.ConditionReady)).Message,

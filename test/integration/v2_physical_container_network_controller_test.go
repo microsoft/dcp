@@ -652,9 +652,9 @@ func TestV2PhysicalContainerNetworkControllerReportsUncertainCreateFailure(t *te
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
 
-	// Outcome verification is due only after the retry delay; outlasting the test keeps the reported failure observable.
-	timing := testReconciliationTiming
-	timing.RetryDelay = defaultIntegrationTestTimeout
+	// Outcome verification is due only after the retry delay; deferring it past the test deadline keeps the reported
+	// failure observable.
+	timing := testReconciliationTimingDeferringRetries(t, ctx)
 	server, _, startErr := StartTestEnvironmentWithOptions(t, ctx, PhysicalContainerNetworkController, t.Name(), t.TempDir(),
 		TestEnvironmentOptions{ReconciliationTiming: &timing})
 	require.NoError(t, startErr)
@@ -680,6 +680,7 @@ func TestV2PhysicalContainerNetworkControllerReportsUncertainCreateFailure(t *te
 		return current.Status.Phase == apiv2.PhysicalContainerNetworkPhasePending &&
 			ready != nil && ready.Reason == string(apiv2.PhysicalContainerNetworkReasonCreateFailed), nil
 	})
+	requireReadyCondition(t, failedAttempt.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerNetworkReasonCreateFailed)
 	require.Contains(t, apimeta.FindStatusCondition(failedAttempt.Status.Conditions, string(apiv2.ConditionReady)).Message,
 		"simulated lost create response")
 	require.Empty(t, failedAttempt.Status.NetworkID)

@@ -7,6 +7,7 @@ package integration_test
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"sync"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
+	"github.com/microsoft/dcp/controllers"
 	"github.com/microsoft/dcp/internal/containers"
 	"github.com/microsoft/dcp/internal/statestore"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
@@ -99,6 +101,8 @@ func (gate *deletionObservationGate) waitHeld(t *testing.T, ctx context.Context)
 }
 
 // waitServed waits until a read that was not held has returned the given resource version of the object.
+// The read is recorded before the reconciliation that made it applies queued operation results, so a served read
+// does not establish that this reconciliation has finished.
 func (gate *deletionObservationGate) waitServed(t *testing.T, ctx context.Context, resourceVersion string) {
 	t.Helper()
 	require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(context.Context) (bool, error) {
@@ -228,6 +232,9 @@ func TestV2PhysicalContainerImageReleasesCapturesAfterForcedDeletion(t *testing.
 			if pullCompleted {
 				// A running pull is not reconciled again on its own, so after the controller has read the Pulling
 				// status, the next held read comes from the reconciliation scheduled by the queued pull result.
+				// This relies on the result being queued after the reconciliation that read the Pulling status has
+				// applied queued results. In the rare opposite order, that reconciliation applies the result itself,
+				// and this case exercises deletion of an image whose pull has settled instead of failing.
 				gate.waitServed(t, ctx, pulling.ResourceVersion)
 				gate.arm(pulling.UID, false)
 				releasePull()
@@ -241,6 +248,104 @@ func TestV2PhysicalContainerImageReleasesCapturesAfterForcedDeletion(t *testing.
 
 			waitOutputFilesRemoved(t, ctx, pulling.Status.StdoutFile, pulling.Status.StderrFile)
 			require.Equal(t, pullCompleted, orchestrator.HasImage(image.Spec.Image.Image))
+		})
+	}
+}
+
+// Verifies that PhysicalContainerImageReconciler abandons a pull still waiting for a free operation worker when its
+// image is deleted without deletion processing or replaced by a same-name image: the startup output captures are
+// removed and the replacement becomes ready while all workers stay busy, and the abandoned image is never pulled.
+func TestV2PhysicalContainerImageAbandonsQueuedPullAfterForcedDeletion(t *testing.T) {
+	t.Parallel()
+	for _, replaced := range []bool{false, true} {
+		name := "deleted"
+		if replaced {
+			name = "replaced"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+			t.Cleanup(cancel)
+			namespaceName := "v2-pci-queued-forced-deletion-" + name
+			newImage := func(imageName string, source string) *apiv2.PhysicalContainerImage {
+				return &apiv2.PhysicalContainerImage{
+					ObjectMeta: metav1.ObjectMeta{Name: imageName, Namespace: namespaceName},
+					Spec: apiv2.PhysicalContainerImageSpec{Image: &apiv2.PhysicalContainerImageConfig{
+						Image: source, PullPolicy: apiv2.PullPolicyAlways,
+					}},
+				}
+			}
+			image := newImage("image", namespaceName+"-source")
+			gate := newDeletionObservationGate(image, image.NamespacedName())
+			t.Cleanup(gate.releaseReads)
+			server, _, startErr := StartTestEnvironmentWithOptions(t, ctx, PhysicalContainerImageController, t.Name(), t.TempDir(),
+				gate.environmentOptions(PhysicalContainerImageController))
+			require.NoError(t, startErr)
+			orchestrator, isTestOrchestrator := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
+			require.True(t, isTestOrchestrator)
+			createActiveV2NamespaceEx(t, ctx, server.Client, namespaceName)
+
+			releaseBlockedPulls := make([]func(), 0, controllers.MaxConcurrentReconciles)
+			blockedSources := make([]string, 0, controllers.MaxConcurrentReconciles)
+			for index := range controllers.MaxConcurrentReconciles {
+				blocker := newImage(fmt.Sprintf("blocker-%d", index), fmt.Sprintf("%s-blocker-%d", namespaceName, index))
+				releasePull := orchestrator.BlockPullImage(blocker.Spec.Image.Image)
+				t.Cleanup(releasePull)
+				releaseBlockedPulls = append(releaseBlockedPulls, releasePull)
+				blockedSources = append(blockedSources, blocker.Spec.Image.Image)
+				require.NoError(t, server.Client.Create(ctx, blocker))
+			}
+			for _, source := range blockedSources {
+				require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(context.Context) (bool, error) {
+					return orchestrator.PullImageCallCount(source) == 1, nil
+				}), "pull of %s did not start", source)
+			}
+
+			// Every operation worker is held by a blocked pull, so the pull of the image stays queued.
+			require.NoError(t, server.Client.Create(ctx, image))
+			queued := waitObjectAssumesStateEx(t, ctx, server.Client, image.NamespacedName(), func(current *apiv2.PhysicalContainerImage) (bool, error) {
+				ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+				return ready != nil && ready.Reason == string(apiv2.PhysicalContainerImageReasonPulling) &&
+					current.Status.StdoutFile != "" && current.Status.StderrFile != "", nil
+			})
+			require.FileExists(t, queued.Status.StdoutFile)
+			require.FileExists(t, queued.Status.StderrFile)
+			require.Zero(t, orchestrator.PullImageCallCount(image.Spec.Image.Image))
+
+			var replacement *apiv2.PhysicalContainerImage
+			if replaced {
+				replacement = newImage(image.Name, namespaceName+"-local-source")
+				replacement.Spec.Image.PullPolicy = apiv2.PullPolicyNever
+				_, pullErr := orchestrator.PullImage(ctx, containers.PullImageOptions{Image: replacement.Spec.Image.Image})
+				require.NoError(t, pullErr)
+			}
+			gate.arm(queued.UID, replaced)
+			forceDeleteObject(t, ctx, server.Client, queued)
+			if replaced {
+				require.NoError(t, server.Client.Create(ctx, replacement))
+			}
+			gate.waitHeld(t, ctx)
+			gate.releaseReads()
+
+			waitOutputFilesRemoved(t, ctx, queued.Status.StdoutFile, queued.Status.StderrFile)
+			if replaced {
+				waitObjectAssumesStateEx(t, ctx, server.Client, replacement.NamespacedName(), func(current *apiv2.PhysicalContainerImage) (bool, error) {
+					return current.UID == replacement.UID && current.Status.Phase == apiv2.PhysicalContainerImagePhaseReady, nil
+				})
+			}
+
+			// The worker freed by one blocked pull takes the abandoned pull before the fence pull queued after it.
+			fence := newImage("fence", namespaceName+"-fence-source")
+			require.NoError(t, server.Client.Create(ctx, fence))
+			waitObjectAssumesStateEx(t, ctx, server.Client, fence.NamespacedName(), func(current *apiv2.PhysicalContainerImage) (bool, error) {
+				ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+				return ready != nil && ready.Reason == string(apiv2.PhysicalContainerImageReasonPulling), nil
+			})
+			releaseBlockedPulls[0]()
+			waitObjectAssumesStateEx(t, ctx, server.Client, fence.NamespacedName(), func(current *apiv2.PhysicalContainerImage) (bool, error) {
+				return current.Status.Phase == apiv2.PhysicalContainerImagePhaseReady, nil
+			})
+			require.Zero(t, orchestrator.PullImageCallCount(image.Spec.Image.Image))
 		})
 	}
 }
@@ -326,6 +431,9 @@ func (execution *gatedExecution) completeWithReadsHeld(t *testing.T, ctx context
 	t.Helper()
 	// With the execution and its target unchanged, a running execution is not reconciled again until its final
 	// result is queued, so after the controller has read the Running status, the next held read follows that result.
+	// This relies on the result being queued after the reconciliation that read the Running status has applied queued
+	// results. In the rare opposite order, that reconciliation applies the result itself, and the caller exercises
+	// deletion of a completed execution whose result was already applied instead of failing.
 	execution.gate.waitServed(t, ctx, execution.running.ResourceVersion)
 	execution.gate.arm(execution.running.UID, awaitReplacement)
 	require.NoError(t, execution.orchestrator.SimulateContainerExecExit(ctx, execution.containerID, execution.completion.command, 0))

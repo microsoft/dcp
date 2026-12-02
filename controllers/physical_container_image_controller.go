@@ -294,9 +294,10 @@ func (r *PhysicalContainerImageReconciler) discardPhysicalContainerImageData(
 	}
 }
 
-// Discards state of a PhysicalContainerImage that no longer exists. A pull or build of that image may still be
-// writing its startup output, so in-flight work is cancelled instead and the state is retained until the operation
-// result is applied by the reconciliation it schedules. Returns true if the state was discarded.
+// Discards state of a PhysicalContainerImage that no longer exists. A pull or build of that image that has not started
+// is abandoned so the state can be discarded at once. One that has started may still be writing its startup output,
+// so it is cancelled instead and the state is retained until the operation result is applied by the reconciliation
+// it schedules. Returns true if the state was discarded.
 func (r *PhysicalContainerImageReconciler) discardDeletedPhysicalContainerImageData(
 	name types.NamespacedName,
 	stateKey physicalContainerImageDataStateKey,
@@ -304,11 +305,14 @@ func (r *PhysicalContainerImageReconciler) discardDeletedPhysicalContainerImageD
 	log logr.Logger,
 ) bool {
 	if data.operationInProgress() {
-		if data.operation != nil {
-			log.V(1).Info("Cancelling in-flight operation of deleted PhysicalContainerImage", "State", data.state)
-			data.operation.cancel()
+		if data.operation == nil {
+			return false
 		}
-		return false
+		if !data.operation.abandon() {
+			log.V(1).Info("Cancelling in-flight operation of deleted PhysicalContainerImage", "State", data.state)
+			return false
+		}
+		log.V(1).Info("Abandoned queued operation of deleted PhysicalContainerImage", "State", data.state)
 	}
 
 	r.discardPhysicalContainerImageData(name, data)
@@ -760,10 +764,11 @@ func (r *PhysicalContainerImageReconciler) schedulePhysicalContainerImagePull(
 		return noChange, LongDelay
 	}
 	operationCtx, cancelOperation := context.WithCancel(r.LifetimeCtx)
+	operation := &physicalContainerImageOperation{cancel: cancelOperation}
 	data := &physicalContainerImageData{
 		state: physicalContainerImageStatePull,
 
-		operation:     &physicalContainerImageOperation{cancel: cancelOperation},
+		operation:     operation,
 		startupStdout: currentData.startupStdout, startupStderr: currentData.startupStderr, workInProgress: true,
 	}
 	if !r.imageData.Update(image.NamespacedName(), stateKey, data) {
@@ -777,6 +782,10 @@ func (r *PhysicalContainerImageReconciler) schedulePhysicalContainerImagePull(
 	// additionally lets deletion of the image cancel the pull.
 	enqueueErr := r.operationQueue.Enqueue(func(context.Context) {
 		defer cancelOperation()
+		if !operation.start() {
+			// The deleted image's state and startup output were discarded before the pull started.
+			return
+		}
 		r.pullPhysicalContainerImage(operationCtx, imageSnapshot, stateKey, dataSnapshot, outputImage, log)
 	})
 	if enqueueErr != nil {
@@ -811,10 +820,11 @@ func (r *PhysicalContainerImageReconciler) schedulePhysicalContainerImageBuild(
 		return noChange, LongDelay
 	}
 	operationCtx, cancelOperation := context.WithCancel(r.LifetimeCtx)
+	operation := &physicalContainerImageOperation{cancel: cancelOperation}
 	data := &physicalContainerImageData{
 		state: physicalContainerImageStateBuild,
 
-		operation:     &physicalContainerImageOperation{cancel: cancelOperation},
+		operation:     operation,
 		startupStdout: currentData.startupStdout, startupStderr: currentData.startupStderr, workInProgress: true,
 	}
 	if !r.imageData.Update(image.NamespacedName(), stateKey, data) {
@@ -829,6 +839,10 @@ func (r *PhysicalContainerImageReconciler) schedulePhysicalContainerImageBuild(
 	// additionally lets deletion of the image cancel the build.
 	enqueueErr := r.operationQueue.Enqueue(func(context.Context) {
 		defer cancelOperation()
+		if !operation.start() {
+			// The deleted image's state and startup output were discarded before the build started.
+			return
+		}
 		r.buildPhysicalContainerImage(operationCtx, imageSnapshot, stateKey, dataSnapshot, outputImage, &buildContextSnapshot, log)
 	})
 	if enqueueErr != nil {

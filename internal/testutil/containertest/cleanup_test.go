@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -328,7 +329,8 @@ func TestCleanupResourceDoesNotRemoveAfterInspectionFailure(t *testing.T) {
 	require.Empty(t, orchestrator.removed)
 }
 
-// Verifies that a removal-verification deadline error does not prevent cleanup of subsequent resources.
+// Verifies that cleanupResources gives each resource only its share of the remaining deadline, so a resource whose
+// removal is never confirmed does not exhaust the parent context and the remaining resources are still removed.
 func TestCleanupResourcesContinuesAfterStuckResource(t *testing.T) {
 	t.Parallel()
 
@@ -338,19 +340,23 @@ func TestCleanupResourcesContinuesAfterStuckResource(t *testing.T) {
 	}
 	tracker, trackerErr := newResourceTracker("test")
 	require.NoError(t, trackerErr)
-	orchestrator := newCleanupTestOrchestrator(resources...)
-	orchestrator.setOwned(tracker.header, resources...)
-	orchestrator.retained[ResourceContainer]["stuck"] = true
-	orchestrator.verificationError = context.DeadlineExceeded
-	ctx, cancel := testutil.GetTestContext(t, 0)
-	defer cancel()
+	synctest.Test(t, func(test *testing.T) {
+		orchestrator := newCleanupTestOrchestrator(resources...)
+		orchestrator.setOwned(tracker.header, resources...)
+		orchestrator.retained[ResourceContainer]["stuck"] = true
+		// The per-resource budgets derive from this deadline; fake time lets the stuck resource exhaust its budget
+		// without a wall-clock wait.
+		ctx, cancel := context.WithTimeout(test.Context(), time.Minute)
+		defer cancel()
 
-	cleanupErr := cleanupResources(ctx, orchestrator, tracker.header, resources)
+		cleanupErr := cleanupResources(ctx, orchestrator, tracker.header, resources)
 
-	require.ErrorIs(t, cleanupErr, context.DeadlineExceeded)
-	require.True(t, orchestrator.exists(ResourceContainer, "stuck"))
-	require.False(t, orchestrator.exists(ResourceContainer, "removable"))
-	require.Contains(t, orchestrator.removed, Resource{Kind: ResourceContainer, Identifier: "removable"})
+		require.ErrorIs(test, cleanupErr, context.DeadlineExceeded)
+		require.NoError(test, ctx.Err())
+		require.True(test, orchestrator.exists(ResourceContainer, "stuck"))
+		require.False(test, orchestrator.exists(ResourceContainer, "removable"))
+		require.Contains(test, orchestrator.removed, Resource{Kind: ResourceContainer, Identifier: "removable"})
+	})
 }
 
 func TestRecoverStaleJournalAcceptsConcurrentRemoval(t *testing.T) {
