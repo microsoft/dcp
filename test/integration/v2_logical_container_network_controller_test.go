@@ -508,7 +508,7 @@ func (apiClient *failingNetworkReadyStatusClient) Patch(
 	if _, isNetwork := object.(*apiv2.PhysicalContainerNetwork); isNetwork &&
 		!slices.Contains(object.GetFinalizers(), controllers.LogicalPhysicalHoldFinalizer) &&
 		apiClient.releaseResponseLost.CompareAndSwap(false, true) {
-		return errors.New("logical physical network release response lost")
+		return errors.New("logical hold release response lost for physical network")
 	}
 	return nil
 }

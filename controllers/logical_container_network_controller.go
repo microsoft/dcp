@@ -667,7 +667,7 @@ func (r *LogicalContainerNetworkReconciler) handleDeletionRequest(
 			physical := &children.Items[i]
 			releaseErr := ReleaseLogicalPhysicalHoldFinalizer(ctx, r.Client, physical)
 			if releaseErr != nil && !apierrors.IsNotFound(releaseErr) {
-				log.Error(releaseErr, "Failed to release logical physical network")
+				log.Error(releaseErr, "Failed to release logical hold on physical network")
 
 			}
 		}

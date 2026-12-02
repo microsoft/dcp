@@ -244,7 +244,7 @@ func (r *LogicalContainerExecReconciler) resolveExecutionTarget(
 		return nil, nil
 	}
 	if data.pendingPhysicalRef != "" && data.pendingPhysicalRef != target.Status.PhysicalContainerRef {
-		data.fail(apiv2.LogicalContainerExecReasonFailedToStart, "The selected logical physical container changed before physical realization.")
+		data.fail(apiv2.LogicalContainerExecReasonFailedToStart, "The logical container's physical container changed before physical realization.")
 		return nil, nil
 	}
 	return &target, nil
@@ -476,7 +476,7 @@ func (r *LogicalContainerExecReconciler) handleLogicalContainerExecDeletion(
 		}
 		releaseErr := ReleaseLogicalPhysicalHoldFinalizer(ctx, r.Client, physical)
 		if releaseErr != nil && !apierrors.IsNotFound(releaseErr) {
-			log.Error(releaseErr, "Failed to release logical physical execution")
+			log.Error(releaseErr, "Failed to release logical hold on physical execution")
 
 		}
 	}

@@ -164,7 +164,7 @@ func TestV2LogicalContainerExecWaitsForPrerequisites(t *testing.T) {
 }
 
 // Verifies that terminal container execution launch failure remains terminal across updates,
-// completes output, forwards its diagnostic, and does not poll after logical physical resource read failures.
+// completes output, forwards its diagnostic, and does not poll after logical owner's physical resource read failures.
 func TestV2ContainerExecLaunchFailureIsTerminal(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)

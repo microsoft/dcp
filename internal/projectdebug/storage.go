@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/gorilla/websocket"
@@ -504,8 +505,14 @@ func (storage *projectDebugStorage) serve(writer http.ResponseWriter, request *h
 		return
 	}
 	stream := &debugWebSocketStream{connection: connection}
+	closeClient := func() error {
+		// The bridge closes the client stream when the session ends; a close frame lets the client distinguish that from a dropped connection.
+		_ = connection.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+			time.Now().Add(100*time.Millisecond))
+		return connection.Close()
+	}
 	sessionErr = dap.Bridge(ctx,
-		&debugDAPTransport{reader: bufio.NewReader(stream), writer: stream, close: connection.Close},
+		&debugDAPTransport{reader: bufio.NewReader(stream), writer: stream, close: closeClient},
 		&debugDAPTransport{reader: bufio.NewReader(transport), writer: transport, close: transport.Close},
 		execution.done, transport.readDone, apiv2.ProjectDebugShutdownGrace, func(direction dap.Direction, message dap.Message) error {
 			if direction != dap.AdapterToClient {

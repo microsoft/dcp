@@ -10,9 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"slices"
-	"strings"
 
 	"github.com/go-logr/logr"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -22,7 +20,6 @@ import (
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	templating "github.com/microsoft/dcp/internal/templating"
 	"github.com/microsoft/dcp/pkg/commonapi"
-	usvc_maps "github.com/microsoft/dcp/pkg/maps"
 	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
 )
@@ -257,27 +254,6 @@ func prepareProjectValues(
 		return nil, nil, nil, evaluationErr
 	}
 	return ports, resolvedArgs, resolvedEnv, nil
-}
-
-// mergeProjectAmbientEnvironment overlays evaluated declarations onto literal host environment values.
-func mergeProjectAmbientEnvironment(declared []commonapi.EnvVar) []commonapi.EnvVar {
-	mode := usvc_maps.StringMapModeCaseSensitive
-	if osutil.IsWindows() {
-		mode = usvc_maps.StringMapModeCaseInsensitive
-	}
-	merged := usvc_maps.NewStringKeyMap[string](mode)
-	for _, entry := range os.Environ() {
-		name, value, found := strings.Cut(entry, "=")
-		if found {
-			merged.Override(name, value)
-		}
-	}
-	for _, variable := range declared {
-		merged.Override(variable.Name, variable.Value)
-	}
-	return usvc_maps.MapToSlice[commonapi.EnvVar](merged.Data(), func(name, value string) commonapi.EnvVar {
-		return commonapi.EnvVar{Name: name, Value: value}
-	})
 }
 
 // projectLaunchedSessionReady reports whether a connected session is ready and has requested launch.

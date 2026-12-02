@@ -403,7 +403,7 @@ func (r *LogicalProcessReconciler) ensureLogicalPhysicalProcess(
 	var creationCollision error
 	if apierrors.IsNotFound(getErr) {
 		if expectedUID != "" {
-			return nil, fmt.Errorf("logical physical process changed: physical process %q no longer exists", physical.NamespacedName())
+			return nil, fmt.Errorf("logical process's physical process changed: physical process %q no longer exists", physical.NamespacedName())
 		}
 		ready, reason, namespaceErr := checkNamespaceReadiness(ctx, r.Client, resource.Namespace)
 		if namespaceErr != nil {
@@ -678,7 +678,7 @@ func (r *LogicalProcessReconciler) findPhysicalProcess(
 	}
 	if !metav1.IsControlledBy(physical, resource) || (expectedUID != "" && physical.UID != expectedUID) ||
 		!hasFinalizer(physical, LogicalPhysicalHoldFinalizer) {
-		identityErr := fmt.Errorf("logical physical process changed: physical process %q has a different identity, owner, or logical hold", name)
+		identityErr := fmt.Errorf("logical process's physical process changed: physical process %q has a different identity, owner, or logical hold", name)
 		data.failMissing(identityErr.Error())
 		return nil, identityErr
 	}
@@ -778,7 +778,7 @@ func (r *LogicalProcessReconciler) handleLogicalProcessDeletion(
 		}
 		releaseErr := ReleaseLogicalPhysicalHoldFinalizer(ctx, r.Client, physical)
 		if releaseErr != nil && !apierrors.IsNotFound(releaseErr) {
-			log.Error(releaseErr, "Failed to release logical physical process")
+			log.Error(releaseErr, "Failed to release logical hold on physical process")
 
 		}
 	}

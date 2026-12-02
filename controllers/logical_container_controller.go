@@ -336,7 +336,7 @@ func handleLogicalContainerPending(
 	physical, lookupErr := reconciler.findPhysicalContainer(ctx, container, data, reconciler.Client, container.UID)
 	if lookupErr != nil {
 
-		log.Error(lookupErr, "Failed to list physical containers physical resource the current logical container")
+		log.Error(lookupErr, "Failed to list physical containers owned by the current logical container")
 		return additionalReconciliationNeeded
 	}
 	if physical != nil {
@@ -1250,7 +1250,7 @@ func (r *LogicalContainerReconciler) handleDeletionRequest(
 			physical := &physicals.Items[i]
 			releaseErr := ReleaseLogicalPhysicalHoldFinalizer(ctx, r.Client, physical)
 			if releaseErr != nil && !apierrors.IsNotFound(releaseErr) {
-				log.Error(releaseErr, "Failed to release logical physical container", "PhysicalContainer", physical.NamespacedName())
+				log.Error(releaseErr, "Failed to release logical hold on physical container", "PhysicalContainer", physical.NamespacedName())
 
 			}
 		}
@@ -1295,7 +1295,7 @@ func (r *LogicalContainerReconciler) handleDeletionRequest(
 			image := &images.Items[i]
 			releaseErr := ReleaseLogicalPhysicalHoldFinalizer(ctx, r.Client, image)
 			if releaseErr != nil && !apierrors.IsNotFound(releaseErr) {
-				log.Error(releaseErr, "Failed to release logical physical image", "PhysicalContainerImage", image.NamespacedName())
+				log.Error(releaseErr, "Failed to release logical hold on physical image", "PhysicalContainerImage", image.NamespacedName())
 
 			}
 		}

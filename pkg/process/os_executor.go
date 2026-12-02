@@ -917,9 +917,14 @@ func (e *OSExecutor) WaitForProcessExit(ctx context.Context, handle ProcessHandl
 	if found {
 		waitable = tracked.waitable
 	}
+	trackable := waitable != nil
+	mustStartWaiting := trackable && !tracked.waitStarted
 	e.releaseLock()
-	if found && waitable != nil {
+	if mustStartWaiting {
+		// An unstarted wait has not ended, so lock-time pruning cannot remove it before tryStartWaiting runs.
 		tracked, _ = e.tryStartWaiting(handle, waitable, waitReasonMonitoring)
+	}
+	if trackable {
 		return waitForTrackedProcessExit(watchCtx, handle.Pid, tracked, 0)
 	}
 	timer := time.NewTimer(0)

@@ -767,11 +767,12 @@ func (dco *DockerCliOrchestrator) ExecContainer(ctx context.Context, options con
 	}
 
 	dco.log.V(1).Info("Running Docker command", "Command", cmd.String())
-	_, startWaitForProcessExit, err := dco.executor.StartProcess(ctx, cmd, process.ProcessExitHandlerFunc(exitHandler), process.CreationFlagsNone, nil)
+	handle, startWaitForProcessExit, err := dco.executor.StartProcess(ctx, cmd, process.ProcessExitHandlerFunc(exitHandler), process.CreationFlagEnsureKillOnDispose, nil)
 	if err != nil {
 		close(exitCh)
 		return nil, errors.Join(err, fmt.Errorf("failed to start Docker command '%s'", "ExecContainer"))
 	}
+	dcpproc.RunProcessWatcher(dco.executor, handle, dco.log)
 	startWaitForProcessExit()
 
 	return exitCh, nil
@@ -900,11 +901,12 @@ func (dco *DockerCliOrchestrator) StartAttachedContainer(ctx context.Context, op
 	}
 
 	dco.log.V(1).Info("Running Docker command", "Command", cmd.String())
-	_, startWaitForProcessExit, err := dco.executor.StartProcess(ctx, cmd, process.ProcessExitHandlerFunc(exitHandler), process.CreationFlagsNone, nil)
+	handle, startWaitForProcessExit, err := dco.executor.StartProcess(ctx, cmd, process.ProcessExitHandlerFunc(exitHandler), process.CreationFlagEnsureKillOnDispose, nil)
 	if err != nil {
 		close(exitCh)
 		return nil, errors.Join(err, fmt.Errorf("failed to start Docker command '%s'", "StartAttachedContainer"))
 	}
+	dcpproc.RunProcessWatcher(dco.executor, handle, dco.log)
 	startWaitForProcessExit()
 
 	return exitCh, nil
@@ -1009,7 +1011,7 @@ func (dco *DockerCliOrchestrator) CaptureContainerLogs(ctx context.Context, cont
 
 	cmd := makeDockerCommand(args...)
 
-	exitCh, err := dco.streamDockerCommand(ctx, "CaptureContainerLogs", cmd, stdout, stderr, streamCommandOptionUseWatcher)
+	exitCh, err := dco.streamDockerCommand(ctx, "CaptureContainerLogs", cmd, stdout, stderr, streamCommandOptionUseWatcher, process.CreationFlagEnsureKillOnDispose)
 	if err != nil {
 		return err
 	}
@@ -1215,7 +1217,7 @@ func (dco *DockerCliOrchestrator) doWatchContainers(watcherCtx context.Context, 
 	// Container events are delivered on best-effort basis.
 	// If the "docker events" command fails unexpectedly, we will log the error,
 	// but we won't try to restart it.
-	handle, startWaitForProcessExit, err := dco.executor.StartProcess(watcherCtx, cmd, peh, process.CreationFlagsNone, nil)
+	handle, startWaitForProcessExit, err := dco.executor.StartProcess(watcherCtx, cmd, peh, process.CreationFlagEnsureKillOnDispose, nil)
 	if err != nil {
 		dco.log.Error(err, "Could not execute 'docker events' command; container events unavailable")
 		return
@@ -1273,7 +1275,7 @@ func (dco *DockerCliOrchestrator) doWatchNetworks(watcherCtx context.Context, ss
 	// Container events are delivered on best-effort basis.
 	// If the "docker events" command fails unexpectedly, we will log the error,
 	// but we won't try to restart it.
-	handle, startWaitForProcessExit, err := dco.executor.StartProcess(watcherCtx, cmd, peh, process.CreationFlagsNone, nil)
+	handle, startWaitForProcessExit, err := dco.executor.StartProcess(watcherCtx, cmd, peh, process.CreationFlagEnsureKillOnDispose, nil)
 	if err != nil {
 		dco.log.Error(err, "Could not execute 'docker events' command; network events unavailable")
 		return
@@ -1309,6 +1311,7 @@ func (dco *DockerCliOrchestrator) streamDockerCommand(
 	stdOutWriter io.Writer,
 	stdErrWriter io.Writer,
 	opts streamDockerCommandOption,
+	flags process.ProcessCreationFlag,
 ) (<-chan error, error) {
 	cmd.Stdout = stdOutWriter
 	cmd.Stderr = stdErrWriter
@@ -1326,7 +1329,7 @@ func (dco *DockerCliOrchestrator) streamDockerCommand(
 	}
 
 	dco.log.V(1).Info("Running Docker command", "Command", cmd.String())
-	handle, startWaitForProcessExit, err := dco.executor.StartProcess(ctx, cmd, process.ProcessExitHandlerFunc(exitHandler), process.CreationFlagsNone, nil)
+	handle, startWaitForProcessExit, err := dco.executor.StartProcess(ctx, cmd, process.ProcessExitHandlerFunc(exitHandler), flags, nil)
 	if err != nil {
 		close(exitCh)
 		return nil, errors.Join(err, fmt.Errorf("failed to start Docker command '%s'", commandName))
@@ -1370,7 +1373,7 @@ func (dco *DockerCliOrchestrator) runBufferedDockerCommand(
 		stdErrWriter = errBuf
 	}
 
-	exitCh, err := dco.streamDockerCommand(effectiveCtx, commandName, cmd, stdOutWriter, stdErrWriter, streamCommandOptionNone)
+	exitCh, err := dco.streamDockerCommand(effectiveCtx, commandName, cmd, stdOutWriter, stdErrWriter, streamCommandOptionNone, process.CreationFlagsNone)
 	if err == nil {
 		// If we successfully started running, wait for the command to finish
 		exitErr := <-exitCh

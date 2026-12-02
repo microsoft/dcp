@@ -31,6 +31,7 @@ import (
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/dcpproc"
+	"github.com/microsoft/dcp/internal/launchenv"
 	"github.com/microsoft/dcp/internal/logs"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/logger"
@@ -1084,7 +1085,7 @@ func processLaunchEnvironment(ambient apiv2.AmbientEnvironment, declared []commo
 	for _, envVar := range declared {
 		merged.Override(envVar.Name, envVar.Value)
 	}
-	for _, prefix := range suppressVarPrefixes {
+	for _, prefix := range launchenv.SuppressedVarPrefixes {
 		merged.DeletePrefix(prefix)
 	}
 	var environment []commonapi.EnvVar

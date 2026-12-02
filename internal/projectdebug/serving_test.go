@@ -1005,7 +1005,7 @@ func closeDebugServing(t *testing.T, connection *websocket.Conn) {
 	require.NoError(t, connection.Close())
 }
 
-// Verifies that adapter completion drains its final DAP bytes before ending the stream,
+// Verifies that adapter completion drains its final DAP bytes before ending the stream with a normal close frame,
 // records the adapter exit code, and leaves independently observed application status unchanged.
 func TestProjectDebugServingAdapterCompletion(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
@@ -1030,6 +1030,8 @@ func TestProjectDebugServingAdapterCompletion(t *testing.T) {
 	actual, decodeErr := dap.ReadMessage(bufio.NewReader(strings.NewReader(string(received))))
 	require.NoError(t, decodeErr)
 	require.JSONEq(t, `"terminated"`, string(actual["event"]))
+	_, _, closeErr := connection.ReadMessage()
+	require.True(t, websocket.IsCloseError(closeErr, websocket.CloseNormalClosure), "expected a normal close frame, got %v", closeErr)
 	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
 		current := &apiv2.ProjectProcess{}
 		if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {

@@ -909,7 +909,7 @@ func (apiClient *processPhysicalReleaseResponseClient) Patch(
 		object.GetNamespace() == apiClient.namespaceName && !object.GetDeletionTimestamp().IsZero() &&
 		!slices.Contains(object.GetFinalizers(), controllers.LogicalPhysicalHoldFinalizer) &&
 		apiClient.injected.CompareAndSwap(false, true) {
-		return errors.New("logical physical process release response lost")
+		return errors.New("logical hold release response lost for physical process")
 	}
 	return patchErr
 }

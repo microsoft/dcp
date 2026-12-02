@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/microsoft/dcp/internal/containers"
+	"github.com/microsoft/dcp/internal/dcpproc"
 	"github.com/microsoft/dcp/internal/networking"
 	"github.com/microsoft/dcp/internal/termpty"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
@@ -660,7 +661,7 @@ func (wco *WslcCliOrchestrator) StartAttachedContainer(ctx context.Context, opti
 		close(exitCodes)
 	})
 	wco.log.V(1).Info("Running WSLC command", "Command", cmd.String())
-	_, startWaitForExit, startErr := wco.executor.StartProcess(
+	handle, startWaitForExit, startErr := wco.executor.StartProcess(
 		ctx,
 		cmd,
 		exitHandler,
@@ -671,6 +672,7 @@ func (wco *WslcCliOrchestrator) StartAttachedContainer(ctx context.Context, opti
 		close(exitCodes)
 		return nil, fmt.Errorf("starting WSLC attached container start: %w", startErr)
 	}
+	dcpproc.RunProcessWatcher(wco.executor, handle, wco.log)
 	startWaitForExit()
 
 	return exitCodes, nil
@@ -723,7 +725,7 @@ func (wco *WslcCliOrchestrator) ExecContainer(ctx context.Context, options conta
 		close(exitCodes)
 	})
 	wco.log.V(1).Info("Running WSLC command", "Command", cmd.String())
-	_, startWaitForExit, startErr := wco.executor.StartProcess(
+	handle, startWaitForExit, startErr := wco.executor.StartProcess(
 		ctx,
 		cmd,
 		exitHandler,
@@ -734,6 +736,7 @@ func (wco *WslcCliOrchestrator) ExecContainer(ctx context.Context, options conta
 		close(exitCodes)
 		return nil, fmt.Errorf("starting WSLC container exec: %w", startErr)
 	}
+	dcpproc.RunProcessWatcher(wco.executor, handle, wco.log)
 	startWaitForExit()
 
 	return exitCodes, nil
@@ -825,7 +828,7 @@ func (wco *WslcCliOrchestrator) CaptureContainerLogs(
 	cmd.Stderr = usvc_io.NopWriteCloser(stderr)
 	exitHandler := process.NewConcurrentProcessExitHandler()
 	wco.log.V(1).Info("Running WSLC command", "Command", cmd.String())
-	_, startWaitForExit, startErr := wco.executor.StartProcess(
+	handle, startWaitForExit, startErr := wco.executor.StartProcess(
 		ctx,
 		cmd,
 		exitHandler,
@@ -837,6 +840,7 @@ func (wco *WslcCliOrchestrator) CaptureContainerLogs(
 		closeLogDestination(wco, containerReference, "stderr", stderr)
 		return fmt.Errorf("starting WSLC container log capture: %w", startErr)
 	}
+	dcpproc.RunProcessWatcher(wco.executor, handle, wco.log)
 	startWaitForExit()
 
 	go func() {

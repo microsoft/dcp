@@ -538,7 +538,7 @@ func TestV2LogicalEndpointDeletionDoesNotWaitForPhysicalCleanup(t *testing.T) {
 	}
 }
 
-// Verifies that normal exit, missing runtime or physical process, and invalid logical physical resource holds
+// Verifies that normal exit, missing runtime or physical process, and invalid logical holds on physical resources
 // withdraw endpoints without deleting their services, including retry after an endpoint deletion failure.
 func TestV2LogicalEndpointsWithdrawOnTerminalState(t *testing.T) {
 	t.Parallel()

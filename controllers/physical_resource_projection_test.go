@@ -15,7 +15,7 @@ import (
 	apiv2 "github.com/microsoft/dcp/api/v2"
 )
 
-// Verifies that logical physical resource state helpers use observed runtime status despite a newer Stop
+// Verifies that logical owners' physical resource state helpers use observed runtime status despite a newer Stop
 // generation, and that process/execution status projection and startup settlement retain those observations.
 func TestLogicalPhysicalStateUsesObservedStatusWithoutGenerationGate(t *testing.T) {
 	t.Parallel()
@@ -66,7 +66,7 @@ func TestLogicalPhysicalStateUsesObservedStatusWithoutGenerationGate(t *testing.
 	require.Equal(t, logicalContainerExecStateExited, executionState)
 }
 
-// Verifies that shared logical physical resource projections preserve physical source completion independently
+// Verifies that shared logical owners' physical resource projections preserve physical source completion independently
 // of logical phases, including terminal process/execution captures and owned startup image output.
 func TestLogicalPhysicalLogSourceProjection(t *testing.T) {
 	t.Parallel()

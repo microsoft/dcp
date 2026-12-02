@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"strings"
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -27,7 +26,6 @@ import (
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/logger"
-	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
 )
 
@@ -188,21 +186,7 @@ func (r *ProjectProcessReconciler) prepareProjectValues(
 	if prepareErr != nil {
 		return prepareErr
 	}
-	if resource.Spec.Process.AmbientEnvironment.EffectiveBehavior() == apiv2.EnvironmentBehaviorInherit {
-		resolvedEnv = mergeProjectAmbientEnvironment(resolvedEnv)
-	}
-	resolvedEnv = slices.DeleteFunc(resolvedEnv, func(variable commonapi.EnvVar) bool {
-		name := variable.Name
-		if osutil.IsWindows() {
-			name = strings.ToUpper(name)
-		}
-		for _, prefix := range suppressVarPrefixes {
-			if strings.HasPrefix(name, prefix) {
-				return true
-			}
-		}
-		return false
-	})
+	resolvedEnv = processLaunchEnvironment(resource.Spec.Process.AmbientEnvironment, resolvedEnv)
 	data.effectiveArgs, data.effectiveEnv = resolvedArgs, resolvedEnv
 	data.ports, data.inputsPrepared = logicalPortSelections(ports, requests), true
 	return nil

@@ -27,6 +27,7 @@ import (
 	"github.com/microsoft/dcp/internal/containers"
 	container_runtimes "github.com/microsoft/dcp/internal/containers/runtimes"
 	"github.com/microsoft/dcp/internal/dcpproc"
+	"github.com/microsoft/dcp/internal/launchenv"
 	"github.com/microsoft/dcp/internal/networking"
 	"github.com/microsoft/dcp/internal/proxy"
 	"github.com/microsoft/dcp/pkg/commonapi"
@@ -799,10 +800,16 @@ func (connection *redialingAdapterConnection) forward() {
 				connection.replay = append(connection.replay, chunk[:count]...)
 			}
 			connection.mu.Unlock()
-			// A failed write before the adapter responds is replayed by the redial that the ended read triggers.
-			if _, writeErr := current.Write(chunk[:count]); writeErr != nil && proven {
-				_ = connection.pendingReader.(*usvc_io.BufferedPipeReader).CloseWithError(writeErr)
-				return
+			if _, writeErr := current.Write(chunk[:count]); writeErr != nil {
+				// A failed write to an unproven connection is replayed by the redial that the ended read triggers,
+				// unless the adapter responded on that same connection in the meantime and cleared the replay.
+				connection.mu.Lock()
+				failedProven := connection.proven && connection.connection == current
+				connection.mu.Unlock()
+				if failedProven {
+					_ = connection.pendingReader.(*usvc_io.BufferedPipeReader).CloseWithError(writeErr)
+					return
+				}
 			}
 		}
 		if readErr != nil {
@@ -1061,7 +1068,7 @@ func debugAdapterEnvironment(config *apiv2.DebugAdapterConfig) []string {
 	var environment []string
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
-		if !strings.HasPrefix(strings.ToUpper(name), "DCP_") && !strings.HasPrefix(strings.ToUpper(name), "DEBUG_SESSION_") {
+		if !launchenv.IsSuppressedVar(name) {
 			environment = append(environment, entry)
 		}
 	}
