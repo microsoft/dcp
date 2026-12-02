@@ -76,7 +76,9 @@ type logicalTunnelProxyData struct {
 	reason  apiv2.ConditionReason
 	message string
 	// started records that the proxy pair reached Running, which distinguishes Missing from FailedToStart.
-	started              bool
+	started bool
+	// stoppingForDeletion records that deletion, rather than a backing's own exit, stopped the running proxy pair.
+	stoppingForDeletion  bool
 	containerUID         types.UID
 	imageUID             types.UID
 	imageBuildPlan       *dcptun.ClientProxyImageBuildPlan

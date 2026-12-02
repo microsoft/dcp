@@ -727,10 +727,10 @@ func (boundary *tunnelImageDeletionClient) Delete(ctx context.Context, object ct
 }
 
 // Verifies that deletion stops a previously running proxy and its host server even when its current state is unknown,
-// and preserves earlier terminal outcomes. Image cleanup waits for the client container and its errors must not replace
-// Exited/Stopped, Exited/Completed, or Failed/FailedToStart.
+// and preserves earlier outcomes, including a pair already stopping after its server exited on its own. Image cleanup waits
+// for the client container and its errors must not replace Exited/Stopped, Exited/Completed, or Failed/FailedToStart.
 func TestV2LogicalContainerTunnelProxyDeletionLifecycle(t *testing.T) {
-	for _, scenario := range []string{"running", "unknown", "completed", "failed-to-start"} {
+	for _, scenario := range []string{"running", "unknown", "completed", "stopping", "failed-to-start"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -779,6 +779,23 @@ func TestV2LogicalContainerTunnelProxyDeletionLifecycle(t *testing.T) {
 						tunnelProxyReadyReason(current) == apiv2.LogicalContainerTunnelProxyReasonLookupFailed, nil
 				})
 			}
+			if scenario == "stopping" {
+				// A paused client keeps the pair stopping after the server exits on its own.
+				runtime := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
+				require.NoError(t, runtime.SimulateContainerStatus(ctx, initial.Status.ContainerID, containers.ContainerStatusPaused))
+				waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+					return tunnelProxyReadyReason(current) == apiv2.LogicalContainerTunnelProxyReasonPaused, nil
+				})
+				pid, pidErr := process.Int64_ToPidT(*initial.Status.PID)
+				require.NoError(t, pidErr)
+				environment.SimulateProcessExit(t, pid, 1)
+				initialPhase, initialReason = apiv2.LogicalContainerTunnelProxyPhaseExited, apiv2.LogicalContainerTunnelProxyReasonCompleted
+				initial = waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+					condition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+					return tunnelProxyReadyReason(current) == apiv2.LogicalContainerTunnelProxyReasonStopping && condition != nil &&
+						condition.Message == "Host server process exited with code 1.", nil
+				})
+			}
 			backingName := types.NamespacedName{Namespace: proxy.Namespace, Name: "logical-" + string(proxy.UID)}
 			const hold = "test.dcp/hold-tunnel-workload"
 			require.NoError(t, retryOnConflictEx(ctx, server.Client, backingName, func(updateCtx context.Context, current *apiv2.PhysicalContainer) error {
@@ -807,6 +824,11 @@ func TestV2LogicalContainerTunnelProxyDeletionLifecycle(t *testing.T) {
 			if scenario == "unknown" {
 				runtime := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
 				require.NoError(t, runtime.SimulateContainerStatus(ctx, initial.Status.ContainerID, containers.ContainerStatusRunning))
+			}
+			if scenario == "stopping" {
+				// The test runtime only auto-stops running containers.
+				runtime := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
+				require.NoError(t, runtime.SimulateContainerExit(ctx, initial.Status.ContainerID, 0))
 			}
 			require.NoError(t, retryOnConflictEx(ctx, server.Client, backingName, func(updateCtx context.Context, current *apiv2.PhysicalContainer) error {
 				current.Finalizers = slices.DeleteFunc(current.Finalizers, func(value string) bool { return value == hold })
