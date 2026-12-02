@@ -1107,11 +1107,6 @@ func handleLogicalTunnelProxyStarting(
 }
 
 func observeTunnelContainer(container *apiv2.PhysicalContainer, data *logicalTunnelProxyData) bool {
-	if !container.DeletionTimestamp.IsZero() {
-		data.failMissing("The owned PhysicalContainer is being deleted.")
-		return false
-	}
-
 	switch container.Status.Phase {
 	case apiv2.PhysicalContainerPhaseRunning:
 		return container.Status.ContainerID != ""
@@ -1185,8 +1180,6 @@ func (r *LogicalContainerTunnelProxyReconciler) observeTunnelPair(
 	}
 
 	switch {
-	case !container.DeletionTimestamp.IsZero():
-		data.failMissing("The owned PhysicalContainer is being deleted.")
 	case container.Status.Phase == apiv2.PhysicalContainerPhaseExited:
 		data.stopAfterExit(tunnelBackingExitMessage("Client container", container.Status.ExitCode))
 	case container.Status.Phase == apiv2.PhysicalContainerPhaseFailed:

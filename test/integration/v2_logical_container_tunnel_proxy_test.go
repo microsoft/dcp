@@ -622,6 +622,38 @@ func TestV2LogicalContainerTunnelProxyServerExit(t *testing.T) {
 	}
 }
 
+// Verifies that LogicalContainerTunnelProxy follows the reported outcome of its held client PhysicalContainer when that
+// container is deleted independently, keeping its logical hold until the proxy itself is deleted.
+func TestV2LogicalContainerTunnelProxyFollowsDeletedContainerOutcome(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	server, _, proxy := startLogicalTunnelApplication(t, ctx, TestEnvironmentOptions{})
+	require.NoError(t, server.Client.Create(ctx, proxy))
+	running := waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+		return current.Status.Phase == apiv2.LogicalContainerTunnelProxyPhaseRunning, nil
+	})
+	container := &apiv2.PhysicalContainer{}
+	containerName := types.NamespacedName{Namespace: proxy.Namespace, Name: running.Status.PhysicalContainerRef}
+	require.NoError(t, server.Client.Get(ctx, containerName, container))
+	require.NoError(t, server.Client.Delete(ctx, container))
+
+	waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+		condition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+		return current.Status.Phase == apiv2.LogicalContainerTunnelProxyPhaseFailed && condition != nil &&
+			condition.Reason == string(apiv2.LogicalContainerTunnelProxyReasonMissing) &&
+			strings.Contains(condition.Message, "Runtime container was not found."), nil
+	})
+	held := &apiv2.PhysicalContainer{}
+	require.NoError(t, server.Client.Get(ctx, containerName, held), "the logical hold must keep the deleted container until proxy deletion")
+	require.False(t, held.DeletionTimestamp.IsZero())
+	require.Contains(t, held.Finalizers, controllers.LogicalBackingFinalizer)
+
+	require.NoError(t, server.Client.Delete(ctx, proxy))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, proxy)
+	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, held)
+}
+
 // Verifies that deleting a LogicalContainerTunnelProxy while its host server has not reported control readiness
 // cancels startup instead of waiting for the startup timeout, stops the server, and does not report FailedToStart.
 func TestV2LogicalContainerTunnelProxyDeletionCancelsServerStartup(t *testing.T) {
