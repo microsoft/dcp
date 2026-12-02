@@ -662,8 +662,8 @@ func TestV2LogicalContainerTunnelProxyDeletionCancelsServerStartup(t *testing.T)
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, proxy)
 }
 
-// Verifies that LogicalContainerTunnelProxy deletion reports its tunnels as failed, retries a failed host server stop,
-// and keeps its finalizer until a stop attempt succeeds.
+// Verifies that LogicalContainerTunnelProxy deletion reports its tunnels as failed without their stopped listeners,
+// retries a failed host server stop, and keeps its finalizer until a stop attempt succeeds.
 func TestV2LogicalContainerTunnelProxyRetriesServerStop(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -692,6 +692,7 @@ func TestV2LogicalContainerTunnelProxyRetriesServerStop(t *testing.T) {
 		return current.Status.Phase == apiv2.LogicalContainerTunnelProxyPhaseRunning &&
 			len(current.Status.TunnelStatuses) == 1 && current.Status.TunnelStatuses[0].State == apiv2.LogicalContainerTunnelStateReady, nil
 	})
+	require.NotEmpty(t, running.Status.TunnelStatuses[0].ClientProxyAddresses)
 	require.NoError(t, server.Client.Delete(ctx, proxy))
 	require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, true, func(context.Context) (bool, error) {
 		return stopAttempts.Load() >= 2, nil
@@ -700,8 +701,11 @@ func TestV2LogicalContainerTunnelProxyRetriesServerStop(t *testing.T) {
 		return len(current.Status.TunnelStatuses) == 1 && current.Status.TunnelStatuses[0].State == apiv2.LogicalContainerTunnelStateFailed &&
 			current.Status.TunnelConfigurationVersion > running.Status.TunnelConfigurationVersion, nil
 	})
-	require.NoError(t, server.Client.Get(ctx, proxy.NamespacedName(), &apiv2.LogicalContainerTunnelProxy{}),
-		"deletion must wait for the host server to stop")
+	failed := &apiv2.LogicalContainerTunnelProxy{}
+	require.NoError(t, server.Client.Get(ctx, proxy.NamespacedName(), failed), "deletion must wait for the host server to stop")
+	require.Zero(t, failed.Status.TunnelStatuses[0].TunnelID, "a failed tunnel must not identify its stopped runtime tunnel")
+	require.Empty(t, failed.Status.TunnelStatuses[0].ClientProxyAddresses, "a failed tunnel must not publish its stopped listener")
+	require.Zero(t, failed.Status.TunnelStatuses[0].ClientProxyPort, "a failed tunnel must not publish its stopped listener")
 	stopBlocked.Store(false)
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, proxy)
 }

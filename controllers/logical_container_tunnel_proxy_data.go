@@ -139,11 +139,13 @@ func (data *logicalTunnelProxyData) stopAfterExit(message string) {
 	data.state, data.reason, data.message = logicalTunnelProxyStopping, "", message
 }
 
-// failTunnels reports every tunnel as unusable once the proxy pair stops serving them.
+// failTunnels reports every tunnel as unusable once the proxy pair stops serving them, withdrawing its stopped listener.
 func (data *logicalTunnelProxyData) failTunnels() {
 	for name, record := range data.tunnels {
 		if record.status.State != apiv2.LogicalContainerTunnelStateFailed {
 			record.status.State, record.status.ErrorMessage, record.status.Timestamp = apiv2.LogicalContainerTunnelStateFailed, "The tunnel proxy is unavailable.", metav1.NowMicro()
+			record.status.TunnelID, record.status.ClientProxyAddresses, record.status.ClientProxyPort = 0, nil, 0
+			record.server = apiv2.ServiceAddress{}
 			data.tunnels[name] = record
 			data.configurationVersion++
 		}
