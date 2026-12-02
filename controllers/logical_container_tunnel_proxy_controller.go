@@ -1463,25 +1463,25 @@ func retireStaleLogicalTunnel(
 	return nil
 }
 
-// attemptLogicalTunnelPreparation counts a preparation attempt and either fails the tunnel after too many attempts,
-// or prepares the runtime tunnel for server and records its identity and published listener.
+// attemptLogicalTunnelPreparation prepares the runtime tunnel for server and records its identity and published listener,
+// failing the tunnel with the last preparation error once the allowed attempts are used up.
 func (r *LogicalContainerTunnelProxyReconciler) attemptLogicalTunnelPreparation(
 	ctx context.Context, client dcptunproto.TunnelControlClient, name string, record *logicalTunnelRecord,
 	server apiv2.ServiceAddress, log logr.Logger,
 ) {
 	record.attempts++
 
-	if record.attempts > r.config.MaxTunnelPreparationAttempts {
-		record.status.State, record.status.ErrorMessage = apiv2.LogicalContainerTunnelStateFailed, "Maximum tunnel preparation attempts reached."
-		return
-	}
-
 	// Recorded before the request so a lost response still identifies the runtime tunnel that may exist.
 	record.server = server
 
 	prepared, prepareErr := prepareLogicalTunnel(ctx, client, name, server)
 	if prepareErr != nil {
-		log.Error(prepareErr, "Failed to prepare tunnel", "Tunnel", name)
+		log.Error(prepareErr, "Failed to prepare tunnel", "Tunnel", name, "Attempt", record.attempts)
+		if record.attempts >= r.config.MaxTunnelPreparationAttempts {
+			record.status.State = apiv2.LogicalContainerTunnelStateFailed
+			record.status.ErrorMessage = fmt.Sprintf("Failed to prepare tunnel after %d attempts: %v", record.attempts, prepareErr)
+		}
+
 		return
 	}
 

@@ -347,6 +347,41 @@ func (boundary *tunnelUpdateFailureClient) UpdateTunnel(
 	return boundary.TunnelControlClient.UpdateTunnel(ctx, update, options...)
 }
 
+type tunnelPreparationFailureClient struct {
+	dcptunproto.TunnelControlClient
+	attempts atomic.Uint32
+}
+
+func (boundary *tunnelPreparationFailureClient) PrepareTunnel(
+	_ context.Context, _ *dcptunproto.TunnelReq, _ ...grpc.CallOption,
+) (*dcptunproto.TunnelSpec, error) {
+	boundary.attempts.Add(1)
+	return nil, errors.New("injected tunnel preparation failure")
+}
+
+// Verifies that LogicalContainerTunnelProxy fails a tunnel on its last allowed preparation attempt, reporting that attempt's
+// error, without retrying further or failing the running proxy pair.
+func TestV2LogicalContainerTunnelProxyFailsTunnelAfterPreparationAttempts(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	boundary := &tunnelPreparationFailureClient{}
+	server, _, proxy := startLogicalTunnelApplication(t, ctx, TestEnvironmentOptions{
+		DecorateTunnelControlClient: func(client dcptunproto.TunnelControlClient) dcptunproto.TunnelControlClient {
+			boundary.TunnelControlClient = client
+			return boundary
+		},
+	})
+	require.NoError(t, server.Client.Create(ctx, proxy))
+	failed := waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+		return len(current.Status.TunnelStatuses) == 1 && current.Status.TunnelStatuses[0].State == apiv2.LogicalContainerTunnelStateFailed, nil
+	})
+	require.Equal(t, apiv2.LogicalContainerTunnelProxyPhaseRunning, failed.Status.Phase)
+	require.Contains(t, failed.Status.TunnelStatuses[0].ErrorMessage, "after 2 attempts")
+	require.Contains(t, failed.Status.TunnelStatuses[0].ErrorMessage, "injected tunnel preparation failure")
+	require.Equal(t, uint32(2), boundary.attempts.Load())
+}
+
 // Verifies that LogicalContainerTunnelProxy keeps the runtime tunnel and its published listener when the server service
 // disappears, retrying a failed suspension of new streams, and that the same listener resumes forwarding to a replacement
 // server service on a different port and republishes its endpoint.
