@@ -64,6 +64,16 @@ var (
 
 const pollImmediately = true // Don't wait before polling for the first time
 
+// monotonicClockStart anchors monotonicNow.
+var monotonicClockStart = time.Now()
+
+// monotonicNow returns the time elapsed since the test binary started, in nanoseconds, from the monotonic clock.
+// Use it to stamp observations: unlike wall-clock stamps, these stay ordered and measure idle time correctly
+// when the system clock is adjusted, which virtual machines can do by more than a second at a time.
+func monotonicNow() int64 {
+	return int64(time.Since(monotonicClockStart))
+}
+
 func logicalServiceReady(service *apiv2.LogicalService) bool {
 	return service.Status.Phase == apiv2.LogicalServicePhaseRunning &&
 		apimeta.IsStatusConditionTrue(service.Status.Conditions, string(apiv2.ConditionReady))
@@ -209,9 +219,16 @@ func waitServiceReadyEx(t *testing.T, ctx context.Context, apiClient ctrl_client
 
 func waitResourceLeaseReleased(t *testing.T, ctx context.Context, resource statestore.LeasableResource) {
 	t.Helper()
+	waitResourceLeaseReleasedEx(t, ctx, testStateStore, testResourceLeaseOwner, resource)
+}
+
+func waitResourceLeaseReleasedEx(
+	t *testing.T, ctx context.Context, store *statestore.Store, owner process.ProcessHandle, resource statestore.LeasableResource,
+) {
+	t.Helper()
 
 	err := wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(ctx context.Context) (bool, error) {
-		verifyErr := testStateStore.VerifyResourceLeaseHeld(ctx, resource, testResourceLeaseOwner)
+		verifyErr := store.VerifyResourceLeaseHeld(ctx, resource, owner)
 		if errors.Is(verifyErr, statestore.ErrResourceLeaseNotHeld) {
 			return true, nil
 		}

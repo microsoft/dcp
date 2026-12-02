@@ -91,7 +91,10 @@ func TestV2LogicalProcessControllerFailsWhenPersistentBackingDisappears(t *testi
 					DecorateAPIClient: func(apiClient ctrl_client.Client) ctrl_client.Client {
 						return &processCreateLostResponseClient{Client: apiClient, created: created, release: release}
 					},
-					DecorateAPIReader: func(apiReader ctrl_client.Reader) ctrl_client.Reader {
+					DecorateAPIReader: func(controller IncludedController, apiReader ctrl_client.Reader) ctrl_client.Reader {
+						if controller != LogicalProcessController {
+							return apiReader
+						}
 						reader = &namespaceWorkloadFailureReader{Reader: apiReader, namespaceName: namespaceName}
 						return reader
 					},
@@ -926,7 +929,10 @@ func TestV2LogicalProcessControllerStopsDuringPersistenceFailureAndReleasesTermi
 	serverInfo, environmentInfo, startupErr := StartTestEnvironmentWithOptions(t, ctx,
 		LogicalProcessController|PhysicalProcessController, t.Name(), t.TempDir(),
 		TestEnvironmentOptions{
-			DecorateAPIReader: func(apiReader ctrl_client.Reader) ctrl_client.Reader {
+			DecorateAPIReader: func(controller IncludedController, apiReader ctrl_client.Reader) ctrl_client.Reader {
+				if controller != LogicalProcessController {
+					return apiReader
+				}
 				reader = &namespaceWorkloadFailureReader{Reader: apiReader, namespaceName: namespaceName}
 				return reader
 			},
@@ -968,7 +974,8 @@ func TestV2LogicalProcessControllerStopsDuringPersistenceFailureAndReleasesTermi
 	waitObjectAssumesStateEx(t, ctx, serverInfo.Client, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
 		return current.Status.Phase == apiv2.LogicalProcessPhaseExited, nil
 	})
-	require.ErrorIs(t, environmentInfo.StateStore.VerifyResourceLeaseHeld(ctx, resource, environmentInfo.ResourceLeaseOwner), statestore.ErrResourceLeaseNotHeld)
+	// The startup lease is released by the reconciliation after the one that projects the terminal phase.
+	waitResourceLeaseReleasedEx(t, ctx, environmentInfo.StateStore, environmentInfo.ResourceLeaseOwner, resource)
 	require.NoError(t, serverInfo.Client.Delete(ctx, resource))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, serverInfo.Client, resource)
 	physical := &apiv2.PhysicalProcess{ObjectMeta: metav1.ObjectMeta{Name: physicalName.Name, Namespace: physicalName.Namespace}}
@@ -994,7 +1001,10 @@ func TestV2LogicalProcessControllerReleasesLeaseForExitedAdoptedProcess(t *testi
 	var reader *namespaceWorkloadFailureReader
 	server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
 		LogicalProcessController|PhysicalProcessController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{ReconciliationTiming: &timing, DecorateAPIReader: func(apiReader ctrl_client.Reader) ctrl_client.Reader {
+		TestEnvironmentOptions{ReconciliationTiming: &timing, DecorateAPIReader: func(controller IncludedController, apiReader ctrl_client.Reader) ctrl_client.Reader {
+			if controller != LogicalProcessController {
+				return apiReader
+			}
 			reader = &namespaceWorkloadFailureReader{Reader: apiReader, namespaceName: namespaceName}
 			return reader
 		}})

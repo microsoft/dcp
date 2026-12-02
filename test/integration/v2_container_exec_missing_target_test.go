@@ -66,7 +66,10 @@ func TestV2ContainerExecRejectsRuntimeLossDuringPreflight(t *testing.T) {
 	t.Cleanup(cancel)
 	var reader *containerExecLaunchReader
 	server, _, startupErr := StartTestEnvironmentWithOptions(t, ctx, containerExecTestControllers, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{DecorateAPIReader: func(apiReader ctrl_client.Reader) ctrl_client.Reader {
+		TestEnvironmentOptions{DecorateAPIReader: func(controller IncludedController, apiReader ctrl_client.Reader) ctrl_client.Reader {
+			if controller != PhysicalContainerExecController {
+				return apiReader
+			}
 			reader = &containerExecLaunchReader{Reader: apiReader, entered: make(chan struct{}), release: make(chan struct{})}
 			return reader
 		}})

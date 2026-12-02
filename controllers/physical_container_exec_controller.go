@@ -119,6 +119,8 @@ func (r *PhysicalContainerExecReconciler) Reconcile(ctx context.Context, req ctr
 	getErr := reader.Get(ctx, req.NamespacedName, &resource)
 	if getErr != nil {
 		if apierrors.IsNotFound(getErr) {
+			missing := &apiv2.PhysicalContainerExec{ObjectMeta: metav1.ObjectMeta{Name: req.Name, Namespace: req.Namespace}}
+			r.executions.RunDeferredOps(req.NamespacedName, missing)
 			r.discardExecution(req.NamespacedName)
 			getNotFoundCounter.Add(ctx, 1)
 			return ctrl.Result{}, nil
@@ -130,11 +132,11 @@ func (r *PhysicalContainerExecReconciler) Reconcile(ctx context.Context, req ctr
 	getSucceededCounter.Add(ctx, 1)
 	log = log.WithValues(logger.RESOURCE_LOG_STREAM_ID, resource.GetResourceId())
 	log = withOwnerResourceLog(log, &resource, r.Scheme())
+	r.executions.RunDeferredOps(req.NamespacedName, &resource)
 	stateKey, previous := r.executions.BorrowByNamespacedName(req.NamespacedName)
 	if previous != nil && stateKey != resource.UID {
 		r.discardExecution(req.NamespacedName)
 	}
-	r.executions.RunDeferredOps(req.NamespacedName, &resource)
 	_, data := r.executions.BorrowByNamespacedName(req.NamespacedName)
 	patch := ctrl_client.MergeFromWithOptions(resource.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
 	var change objectChange
@@ -509,8 +511,12 @@ func (r *PhysicalContainerExecReconciler) queueExecutionResult(resource *apiv2.P
 	return queued
 }
 
+// Discards state of an execution that disappeared without deletion processing. Callers apply queued results first,
+// so captures of a finished execution are removed here. The state is deleted before a running session is cancelled:
+// the session can then no longer queue its final result and removes its captures itself.
 func (r *PhysicalContainerExecReconciler) discardExecution(name types.NamespacedName) {
 	uid, data := r.executions.BorrowByNamespacedName(name)
+	r.executions.DeleteByNamespacedName(name)
 	if data != nil {
 		if data.session != nil {
 			data.session.cancel()
@@ -520,5 +526,4 @@ func (r *PhysicalContainerExecReconciler) discardExecution(name types.Namespaced
 		}
 		logger.ReleaseResourceLog((&apiv2.PhysicalContainerExec{ObjectMeta: metav1.ObjectMeta{UID: uid}}).GetResourceId())
 	}
-	r.executions.DeleteByNamespacedName(name)
 }

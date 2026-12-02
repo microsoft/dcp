@@ -191,10 +191,14 @@ func TestV2LogicalDeletionConfirmsUnrecordedBackingsByName(t *testing.T) {
 			var backingClient *undecodedBackingClient
 			included := LogicalContainerController | LogicalContainerNetworkController | PhysicalContainerController |
 				PhysicalContainerImageController | PhysicalContainerNetworkController
-			if kind == "process" {
-				included = LogicalProcessController | PhysicalProcessController
-			} else if kind == "exec" {
-				included = containerExecTestControllers
+			backingOwner := LogicalContainerController
+			switch kind {
+			case "network":
+				backingOwner = LogicalContainerNetworkController
+			case "process":
+				included, backingOwner = LogicalProcessController|PhysicalProcessController, LogicalProcessController
+			case "exec":
+				included, backingOwner = containerExecTestControllers, LogicalContainerExecController
 			}
 			server, environment, startErr := StartTestEnvironmentWithOptions(t, ctx,
 				included,
@@ -203,7 +207,10 @@ func TestV2LogicalDeletionConfirmsUnrecordedBackingsByName(t *testing.T) {
 						backingClient = &undecodedBackingClient{Client: apiClient, kind: kind}
 						return backingClient
 					},
-					DecorateAPIReader: func(apiReader ctrl_client.Reader) ctrl_client.Reader {
+					DecorateAPIReader: func(controller IncludedController, apiReader ctrl_client.Reader) ctrl_client.Reader {
+						if controller != backingOwner {
+							return apiReader
+						}
 						reader = &undecodedBackingReader{Reader: apiReader, kind: kind, logicalName: logicalName}
 						reader.failDeletion.Store(true)
 						return reader

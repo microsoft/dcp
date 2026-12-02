@@ -645,8 +645,57 @@ func TestV2PhysicalContainerNetworkControllerReportsTerminalCreateFailure(t *tes
 	require.Len(t, inspectedNetworks, 1)
 }
 
-// Verifies that an ambiguous network create error is reported before inspection, then subsequent
-// reconciliation verifies the owned network and adopts it without issuing another create.
+// Verifies that an ambiguous network create error is reported as a recoverable creation failure without inspecting
+// the network while the outcome verification is not yet due, and that deletion removes the network the attempt created.
+func TestV2PhysicalContainerNetworkControllerReportsUncertainCreateFailure(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	t.Cleanup(cancel)
+
+	// Outcome verification is due only after the retry delay; deferring it past the test deadline keeps the reported
+	// failure observable.
+	timing := testReconciliationTimingDeferringRetries(t, ctx)
+	server, _, startErr := StartTestEnvironmentWithOptions(t, ctx, PhysicalContainerNetworkController, t.Name(), t.TempDir(),
+		TestEnvironmentOptions{ReconciliationTiming: &timing})
+	require.NoError(t, startErr)
+	orchestrator, isTestOrchestrator := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
+	require.True(t, isTestOrchestrator)
+	namespace := createV2ExecNamespace(t, ctx, server.Client, "v2-pcn-create-uncertain-report")
+	networkName := "v2-pcn-create-uncertain-report-runtime"
+	orchestrator.FailNextCreateNetworkAfterCreation(networkName, errors.New("simulated lost create response"))
+
+	network := &apiv2.PhysicalContainerNetwork{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "uncertain-create-network",
+			Namespace: namespace.Name,
+		},
+		Spec: apiv2.PhysicalContainerNetworkSpec{
+			Network: &apiv2.PhysicalContainerNetworkConfig{NetworkName: networkName},
+		},
+	}
+	require.NoError(t, server.Client.Create(ctx, network))
+
+	failedAttempt := waitObjectAssumesStateEx(t, ctx, server.Client, network.NamespacedName(), func(current *apiv2.PhysicalContainerNetwork) (bool, error) {
+		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+		return current.Status.Phase == apiv2.PhysicalContainerNetworkPhasePending &&
+			ready != nil && ready.Reason == string(apiv2.PhysicalContainerNetworkReasonCreateFailed), nil
+	})
+	requireReadyCondition(t, failedAttempt.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerNetworkReasonCreateFailed)
+	require.Contains(t, apimeta.FindStatusCondition(failedAttempt.Status.Conditions, string(apiv2.ConditionReady)).Message,
+		"simulated lost create response")
+	require.Empty(t, failedAttempt.Status.NetworkID)
+	require.Zero(t, orchestrator.InspectNetworkCallCount(networkName))
+	require.Equal(t, 1, orchestrator.CreateNetworkCallCount(networkName))
+
+	require.NoError(t, server.Client.Delete(ctx, network))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, network)
+	_, inspectErr := orchestrator.InspectNetworks(ctx, containers.InspectNetworksOptions{Networks: []string{networkName}})
+	require.ErrorIs(t, inspectErr, containers.ErrNotFound)
+	require.Equal(t, 1, orchestrator.CreateNetworkCallCount(networkName))
+}
+
+// Verifies that after an ambiguous network create error, reconciliation verifies and adopts the network
+// created by that attempt without issuing another create.
 func TestV2PhysicalContainerNetworkControllerAdoptsNetworkAfterUncertainCreateFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -668,17 +717,13 @@ func TestV2PhysicalContainerNetworkControllerAdoptsNetworkAfterUncertainCreateFa
 	}
 	require.NoError(t, client.Create(ctx, network))
 
-	failedAttempt := waitObjectAssumesState(t, ctx, network.NamespacedName(), func(current *apiv2.PhysicalContainerNetwork) (bool, error) {
-		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-		return current.Status.Phase == apiv2.PhysicalContainerNetworkPhasePending &&
-			ready != nil && ready.Reason == string(apiv2.PhysicalContainerNetworkReasonCreateFailed), nil
-	})
-	require.Contains(t, failedAttempt.Status.Conditions[0].Message, "simulated lost create response")
-	require.Empty(t, failedAttempt.Status.NetworkID)
-	require.Zero(t, containerOrchestrator.InspectNetworkCallCount(networkName))
-	require.Equal(t, 1, containerOrchestrator.CreateNetworkCallCount(networkName))
+	// The failure is reported only until its verification is due, so its report is verified by
+	// TestV2PhysicalContainerNetworkControllerReportsUncertainCreateFailure, where verification never becomes due.
 	readyNetwork := waitPhysicalContainerNetworkPhase(t, ctx, network.NamespacedName(), apiv2.PhysicalContainerNetworkPhaseReady)
-	require.NotEmpty(t, readyNetwork.Status.NetworkID)
+	runtimeNetworks, inspectErr := containerOrchestrator.InspectNetworks(ctx, containers.InspectNetworksOptions{Networks: []string{networkName}})
+	require.NoError(t, inspectErr)
+	require.Len(t, runtimeNetworks, 1)
+	require.Equal(t, runtimeNetworks[0].Id, readyNetwork.Status.NetworkID)
 	require.Equal(t, networkName, readyNetwork.Status.NetworkName)
 	require.Equal(t, 1, containerOrchestrator.CreateNetworkCallCount(networkName))
 }
