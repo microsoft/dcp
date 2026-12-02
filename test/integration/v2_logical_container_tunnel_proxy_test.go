@@ -662,8 +662,8 @@ func TestV2LogicalContainerTunnelProxyDeletionCancelsServerStartup(t *testing.T)
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, proxy)
 }
 
-// Verifies that LogicalContainerTunnelProxy deletion retries a failed host server stop and keeps its finalizer
-// until a stop attempt succeeds.
+// Verifies that LogicalContainerTunnelProxy deletion reports its tunnels as failed, retries a failed host server stop,
+// and keeps its finalizer until a stop attempt succeeds.
 func TestV2LogicalContainerTunnelProxyRetriesServerStop(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -688,13 +688,18 @@ func TestV2LogicalContainerTunnelProxyRetriesServerStop(t *testing.T) {
 	})
 	defer stopBlocked.Store(false)
 	require.NoError(t, server.Client.Create(ctx, proxy))
-	waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalContainerTunnelProxyPhaseRunning, nil
+	running := waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+		return current.Status.Phase == apiv2.LogicalContainerTunnelProxyPhaseRunning &&
+			len(current.Status.TunnelStatuses) == 1 && current.Status.TunnelStatuses[0].State == apiv2.LogicalContainerTunnelStateReady, nil
 	})
 	require.NoError(t, server.Client.Delete(ctx, proxy))
 	require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, true, func(context.Context) (bool, error) {
 		return stopAttempts.Load() >= 2, nil
 	}), "a failed server stop must be retried")
+	waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+		return len(current.Status.TunnelStatuses) == 1 && current.Status.TunnelStatuses[0].State == apiv2.LogicalContainerTunnelStateFailed &&
+			current.Status.TunnelConfigurationVersion > running.Status.TunnelConfigurationVersion, nil
+	})
 	require.NoError(t, server.Client.Get(ctx, proxy.NamespacedName(), &apiv2.LogicalContainerTunnelProxy{}),
 		"deletion must wait for the host server to stop")
 	stopBlocked.Store(false)

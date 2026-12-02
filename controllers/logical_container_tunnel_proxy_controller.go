@@ -1271,13 +1271,7 @@ func handleLogicalTunnelProxyTerminal(
 		}
 	}
 
-	for name, record := range data.tunnels {
-		if record.status.State != apiv2.LogicalContainerTunnelStateFailed {
-			record.status.State, record.status.ErrorMessage, record.status.Timestamp = apiv2.LogicalContainerTunnelStateFailed, "The tunnel proxy is unavailable.", metav1.NowMicro()
-			data.tunnels[name] = record
-			data.configurationVersion++
-		}
-	}
+	data.failTunnels()
 
 	if endpointErr := syncOwnedServiceEndpoints(ctx, r.Client, r.NoCacheClient, proxy, logicalTunnelProxyOwnerUIDField, &data.unobservedChildren, nil); endpointErr != nil {
 		log.Error(endpointErr, "Failed to withdraw terminal tunnel endpoints")
@@ -1630,6 +1624,8 @@ func (r *LogicalContainerTunnelProxyReconciler) handleLogicalTunnelProxyDeletion
 	if data.state == logicalTunnelProxyRunning || (data.state == logicalTunnelProxyUnknown && data.started) {
 		data.state, data.reason, data.message = logicalTunnelProxyStopping, "", "Stopping the tunnel proxy pair for deletion."
 	}
+
+	data.failTunnels()
 
 	endpointsComplete, endpointErr := cleanupLogicalEndpoints(ctx, r.Client, r.NoCacheClient, proxy, logicalTunnelProxyOwnerUIDField, data.unobservedChildren)
 	if endpointErr != nil {
