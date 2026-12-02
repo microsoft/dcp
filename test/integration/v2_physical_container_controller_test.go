@@ -1833,33 +1833,21 @@ func TestV2PhysicalContainerControllerCleansUpPartialContainerAfterTerminalCreat
 	}, 3*time.Second, 250*time.Millisecond)
 }
 
-// Verifies that PhysicalContainerReconciler reports a failed removal of a partially created container as
-// PartialContainerCleanupFailed, then retries the removal and reports the original creation failure.
+// Verifies that PhysicalContainerReconciler retries a failed removal of a container partially created by a terminal
+// creation failure, then reports the creation failure with the container removed.
 func TestV2PhysicalContainerControllerRetriesPartialContainerCleanupAfterFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
 
-	// The failed cleanup is reported only until its retry is due, so the retry delay must exceed
-	// any latency between that report and the test observing it.
-	timing := testReconciliationTiming
-	timing.RetryDelay = 2 * time.Second
-	serverInfo, _, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-		PhysicalContainerController|PhysicalContainerImageController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{ReconciliationTiming: &timing})
-	require.NoError(t, startupErr)
-	apiClient := serverInfo.Client
-	orchestrator, isTestOrchestrator := serverInfo.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
-	require.True(t, isTestOrchestrator)
-
-	namespace := createActiveV2NamespaceEx(t, ctx, apiClient, "v2-pctr-partial-cleanup-retry")
-	image := createReadyV2PhysicalContainerImageEx(t, ctx, apiClient, namespace.Name, "partial-cleanup-retry-image", "partial-cleanup-retry-image")
+	namespace := createActiveV2Namespace(t, ctx, "v2-pctr-partial-cleanup-retry")
+	image := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "partial-cleanup-retry-image", "partial-cleanup-retry-image")
 	containerName := "v2-pctr-partial-cleanup-retry-container"
-	orchestrator.ScheduleContainerCreationWithPostCreateFailure(
+	containerOrchestrator.ScheduleContainerCreationWithPostCreateFailure(
 		containerName,
 		errors.Join(containers.ErrCouldNotAllocate, errors.New("failed after creating runtime container")),
 	)
-	orchestrator.FailNextRemoveContainer(containerName, errors.New("remove failed once"))
+	containerOrchestrator.FailNextRemoveContainer(containerName, errors.New("remove failed once"))
 
 	container := &apiv2.PhysicalContainer{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1870,28 +1858,22 @@ func TestV2PhysicalContainerControllerRetriesPartialContainerCleanupAfterFailure
 			ContainerName: containerName},
 		},
 	}
-	require.NoError(t, apiClient.Create(ctx, container))
+	require.NoError(t, client.Create(ctx, container))
 
-	failedCleanupContainer := waitObjectAssumesStateEx(t, ctx, apiClient, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+	// The cleanup failure is reported only until its retry is due, so its report is verified by
+	// TestV2PhysicalContainerControllerDeletesWhileRetryingCreation, where the retry never becomes due.
+	waitContainerMissing(t, ctx, containerName)
+	failedContainer := waitObjectAssumesState(t, ctx, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
 		readyCondition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
 		return readyCondition != nil &&
-			strings.Contains(readyCondition.Message, "Failed to remove partially created runtime container: remove failed once"), nil
-	})
-	require.NotEmpty(t, failedCleanupContainer.Status.ContainerID)
-	require.Equal(t, apiv2.PhysicalContainerPhaseFailed, failedCleanupContainer.Status.Phase)
-	requireReadyCondition(t, failedCleanupContainer.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonPartialContainerCleanupFailed)
-	require.Equal(t, 1, orchestrator.RemoveContainerCallCount(containerName))
-
-	waitContainerMissingEx(t, ctx, orchestrator, containerName)
-	failedContainer := waitObjectAssumesStateEx(t, ctx, apiClient, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
-		readyCondition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-		return readyCondition != nil &&
-			strings.Contains(readyCondition.Message, "Failed to create physical container:") &&
+			readyCondition.Reason == string(apiv2.PhysicalContainerReasonCreateFailed) &&
 			current.Status.ContainerID == "", nil
 	})
-	requireReadyCondition(t, failedContainer.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonCreateFailed)
-	require.Equal(t, 1, orchestrator.CreateContainerCallCount(containerName))
-	require.Equal(t, 2, orchestrator.RemoveContainerCallCount(containerName))
+	require.Equal(t, apiv2.PhysicalContainerPhaseFailed, failedContainer.Status.Phase)
+	require.Contains(t, apimeta.FindStatusCondition(failedContainer.Status.Conditions, string(apiv2.ConditionReady)).Message,
+		"Failed to create physical container:")
+	require.Equal(t, 1, containerOrchestrator.CreateContainerCallCount(containerName))
+	require.Equal(t, 2, containerOrchestrator.RemoveContainerCallCount(containerName))
 }
 
 func TestV2PhysicalContainerControllerReappliesPostCreateFailureStatus(t *testing.T) {
@@ -2304,127 +2286,42 @@ func TestV2PhysicalContainerControllerRejectsExistingContainerWithoutReplacement
 	require.Len(t, inspectedContainers, 1)
 }
 
-// physicalContainerReasonObserver records, from controller cache events, whether a PhysicalContainer reported
-// a Pending phase with the specified Ready reason before it was first observed Running.
-type physicalContainerReasonObserver struct {
-	key      types.NamespacedName
-	reason   apiv2.ConditionReason
-	mutex    sync.Mutex
-	uid      types.UID
-	reported map[types.UID]bool
-	started  map[types.UID]bool
-	// running resolves, once the target is first observed Running, to whether the reason was reported before that.
-	running *concurrency.ValuePromise[bool]
-}
-
-func newPhysicalContainerReasonObserver(key types.NamespacedName, reason apiv2.ConditionReason) *physicalContainerReasonObserver {
-	return &physicalContainerReasonObserver{
-		key: key, reason: reason,
-		reported: map[types.UID]bool{}, started: map[types.UID]bool{},
-		running: concurrency.NewValuePromise[bool](),
-	}
-}
-
-func (observer *physicalContainerReasonObserver) observe(object any) {
-	container, isContainer := object.(*apiv2.PhysicalContainer)
-	if !isContainer || container == nil || container.NamespacedName() != observer.key {
-		return
-	}
-
-	ready := apimeta.FindStatusCondition(container.Status.Conditions, string(apiv2.ConditionReady))
-	observer.mutex.Lock()
-	defer observer.mutex.Unlock()
-	if container.Status.Phase == apiv2.PhysicalContainerPhasePending && ready != nil &&
-		ready.Status == metav1.ConditionFalse && ready.Reason == string(observer.reason) {
-		observer.reported[container.UID] = true
-	}
-	if container.Status.Phase == apiv2.PhysicalContainerPhaseRunning {
-		observer.started[container.UID] = true
-	}
-	observer.signalLocked()
-}
-
-// target selects the PhysicalContainer UID that resolves the running promise.
-func (observer *physicalContainerReasonObserver) target(uid types.UID) {
-	observer.mutex.Lock()
-	defer observer.mutex.Unlock()
-	observer.uid = uid
-	observer.signalLocked()
-}
-
-func (observer *physicalContainerReasonObserver) signalLocked() {
-	if observer.uid != "" && observer.started[observer.uid] {
-		observer.running.Set(observer.reported[observer.uid])
-	}
-}
-
-// Verifies that PhysicalContainerReconciler reports a failed replacement of an existing runtime container as
-// Pending with ExistingContainerReplacementFailed, then replaces the container and removes the replacement on deletion.
+// Verifies that PhysicalContainerReconciler retries a failed removal of the existing runtime container it replaces,
+// runs the replacement container, and removes the replacement on deletion.
 func TestV2PhysicalContainerControllerReplacesExistingContainer(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
 
-	const namespaceName = "v2-pctr-replace-existing"
-	containerName := namespaceName + "-runtime"
-	// The retry state lasts only one retry delay, so it is recorded from cache events rather than polled.
-	observer := newPhysicalContainerReasonObserver(
-		types.NamespacedName{Namespace: namespaceName, Name: "replacement-container"},
-		apiv2.PhysicalContainerReasonExistingContainerReplacementFailed,
-	)
-	// The failed replacement is projected only by a reconciliation that runs before its retry is due,
-	// so the retry delay must exceed any reconciliation latency the test can encounter.
-	timing := testReconciliationTiming
-	timing.RetryDelay = 2 * time.Second
-	serverInfo, _, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-		PhysicalContainerController|PhysicalContainerImageController, t.Name(), t.TempDir(), TestEnvironmentOptions{
-			ReconciliationTiming: &timing,
-			ConfigureCacheInformers: func(configureCtx context.Context, informers ctrl_cache.Informers) error {
-				return registerCacheObserver(t, configureCtx, informers, &apiv2.PhysicalContainer{}, observer.observe)
-			},
-		})
-	require.NoError(t, startupErr)
-	apiClient := serverInfo.Client
-	orchestrator, isTestOrchestrator := serverInfo.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
-	require.True(t, isTestOrchestrator)
-
-	createActiveV2NamespaceEx(t, ctx, apiClient, namespaceName)
-	image := createReadyV2PhysicalContainerImageEx(t, ctx, apiClient, namespaceName, "replacement-image", "replacement-image")
-	existingContainerID, runErr := orchestrator.RunContainer(ctx, containers.RunContainerOptions{
-		CreateContainerOptions: containers.CreateContainerOptions{Name: containerName, Image: "replaced-image"},
-	})
-	require.NoError(t, runErr)
-	orchestrator.FailNextRemoveContainer(containerName, errors.New("replace failed once"))
+	namespace := createActiveV2Namespace(t, ctx, "v2-pctr-replace-existing")
+	image := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "replacement-image", "replacement-image")
+	containerName := "v2-pctr-replace-existing-runtime"
+	existingContainerID := runExistingTestContainer(t, ctx, containerName, "replaced-image")
+	containerOrchestrator.FailNextRemoveContainer(containerName, errors.New("replace failed once"))
 
 	container := &apiv2.PhysicalContainer{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      observer.key.Name,
-			Namespace: namespaceName,
+			Name:      "replacement-container",
+			Namespace: namespace.Name,
 		},
 		Spec: apiv2.PhysicalContainerSpec{Container: &apiv2.PhysicalContainerConfig{ImageRef: image.Name,
 			ContainerName:   containerName,
 			ReplaceExisting: true},
 		},
 	}
-	require.NoError(t, apiClient.Create(ctx, container))
-	observer.target(container.UID)
-	select {
-	case <-observer.running.Wait():
-	case <-ctx.Done():
-		t.Fatalf("waiting for the controller cache to observe the running replacement: %v", ctx.Err())
-	}
-	require.True(t, observer.running.Get(), "the failed replacement was not reported as Pending with reason %s before Running",
-		apiv2.PhysicalContainerReasonExistingContainerReplacementFailed)
+	require.NoError(t, client.Create(ctx, container))
 
-	updatedContainer := waitObjectAssumesStateEx(t, ctx, apiClient, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
-		return current.Status.Phase == apiv2.PhysicalContainerPhaseRunning, nil
-	})
+	// The failed replacement is reported only until its retry is due, so its report is verified by
+	// TestV2PhysicalContainerControllerDeletesWhileRetryingCreation, where the retry never becomes due.
+	updatedContainer := waitPhysicalContainerPhase(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerPhaseRunning)
 	require.NotEqual(t, existingContainerID, updatedContainer.Status.ContainerID)
-	waitContainerMissingEx(t, ctx, orchestrator, existingContainerID)
+	removeRuntimeContainerOnCleanup(t, updatedContainer.Status.ContainerID)
+	waitContainerMissing(t, ctx, existingContainerID)
+	require.Equal(t, 2, containerOrchestrator.RemoveContainerCallCount(containerName))
 
-	require.NoError(t, apiClient.Delete(ctx, updatedContainer))
-	ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainer](t, ctx, apiClient, container)
-	waitContainerMissingEx(t, ctx, orchestrator, updatedContainer.Status.ContainerID)
+	require.NoError(t, client.Delete(ctx, updatedContainer))
+	ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainer](t, ctx, client, container)
+	waitContainerMissing(t, ctx, updatedContainer.Status.ContainerID)
 }
 
 // Verifies that PhysicalContainerReconciler neither retries replacement nor creates a runtime container when its
@@ -2472,12 +2369,12 @@ func TestV2PhysicalContainerControllerDoesNotReplaceContainerDuringDeletion(t *t
 	require.Len(t, inspectedContainers, 1)
 }
 
-// Verifies that deleting a PhysicalContainer while it waits to retry a failed create, post-create failure,
-// or failed replacement creates no new runtime container, removes a partially created container,
-// and preserves an existing container that was not replaced.
+// Verifies that a PhysicalContainer waiting to retry a failed create, post-create failure, failed replacement, or failed
+// removal of a partially created container reports the failure, and that deleting it creates no new runtime container,
+// removes a partially created container, and preserves an existing container that was not replaced.
 func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T) {
 	t.Parallel()
-	for _, failure := range []string{"create", "partial-create", "replacement"} {
+	for _, failure := range []string{"create", "partial-create", "replacement", "partial-cleanup"} {
 		t.Run(failure, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -2502,6 +2399,7 @@ func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T)
 			})
 			containerName := namespace.Name + "-runtime"
 			config := &apiv2.PhysicalContainerConfig{ImageRef: image.Name, ContainerName: containerName}
+			phase := apiv2.PhysicalContainerPhasePending
 			reason := apiv2.PhysicalContainerReasonCreateFailed
 			existingContainerID := ""
 			switch failure {
@@ -2518,6 +2416,12 @@ func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T)
 				orchestrator.FailNextRemoveContainer(containerName, containers.ErrRuntimeNotHealthy)
 				config.ReplaceExisting = true
 				reason = apiv2.PhysicalContainerReasonExistingContainerReplacementFailed
+			case "partial-cleanup":
+				orchestrator.ScheduleContainerCreationWithPostCreateFailure(containerName,
+					errors.Join(containers.ErrCouldNotAllocate, errors.New("failed after creating runtime container")))
+				orchestrator.FailNextRemoveContainer(containerName, errors.New("remove failed once"))
+				phase = apiv2.PhysicalContainerPhaseFailed
+				reason = apiv2.PhysicalContainerReasonPartialContainerCleanupFailed
 			}
 			container := &apiv2.PhysicalContainer{
 				ObjectMeta: metav1.ObjectMeta{Name: "retry-container", Namespace: namespace.Name},
@@ -2528,6 +2432,12 @@ func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T)
 				readyCondition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
 				return readyCondition != nil && apiv2.ConditionReason(readyCondition.Reason) == reason, nil
 			})
+			require.Equal(t, phase, retryPendingContainer.Status.Phase)
+			if failure == "partial-cleanup" {
+				require.NotEmpty(t, retryPendingContainer.Status.ContainerID)
+				require.Contains(t, apimeta.FindStatusCondition(retryPendingContainer.Status.Conditions, string(apiv2.ConditionReady)).Message,
+					"Failed to remove partially created runtime container: remove failed once")
+			}
 			createCallCount := orchestrator.CreateContainerCallCount(containerName)
 
 			require.NoError(t, server.Client.Delete(ctx, retryPendingContainer))
@@ -2535,7 +2445,7 @@ func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T)
 
 			require.Equal(t, createCallCount, orchestrator.CreateContainerCallCount(containerName))
 			switch failure {
-			case "partial-create":
+			case "partial-create", "partial-cleanup":
 				waitContainerMissingEx(t, ctx, orchestrator, containerName)
 			case "replacement":
 				inspectedContainers, inspectErr := orchestrator.InspectContainers(ctx, containers.InspectContainersOptions{

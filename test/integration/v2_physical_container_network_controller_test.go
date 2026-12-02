@@ -8,7 +8,6 @@ package integration_test
 import (
 	"context"
 	"errors"
-	"sync"
 	"testing"
 	"time"
 
@@ -22,7 +21,6 @@ import (
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/controllers"
 	"github.com/microsoft/dcp/internal/containers"
-	"github.com/microsoft/dcp/internal/statestore"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/slices"
@@ -647,47 +645,23 @@ func TestV2PhysicalContainerNetworkControllerReportsTerminalCreateFailure(t *tes
 	require.Len(t, inspectedNetworks, 1)
 }
 
-// inspectionGateOrchestrator holds inspection of one network until released, signalling when inspection starts.
-type inspectionGateOrchestrator struct {
-	containers.ContainerOrchestrator
-	network string
-	entered chan struct{}
-	release chan struct{}
-	once    sync.Once
-}
-
-func (orchestrator *inspectionGateOrchestrator) InspectNetworks(ctx context.Context, options containers.InspectNetworksOptions) ([]containers.InspectedNetwork, error) {
-	if slices.Contains(options.Networks, orchestrator.network) {
-		orchestrator.once.Do(func() { close(orchestrator.entered) })
-		select {
-		case <-orchestrator.release:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	return orchestrator.ContainerOrchestrator.InspectNetworks(ctx, options)
-}
-
-// Verifies that an ambiguous network create error is reported before inspection, then subsequent
-// reconciliation verifies the owned network and adopts it without issuing another create.
-func TestV2PhysicalContainerNetworkControllerAdoptsNetworkAfterUncertainCreateFailure(t *testing.T) {
+// Verifies that an ambiguous network create error is reported as a recoverable creation failure without inspecting
+// the network while the outcome verification is not yet due, and that deletion removes the network the attempt created.
+func TestV2PhysicalContainerNetworkControllerReportsUncertainCreateFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
 
-	networkName := "v2-pcn-create-uncertain-runtime"
-	var orchestrator *ctrl_testutil.TestContainerOrchestrator
-	gate := &inspectionGateOrchestrator{network: networkName, entered: make(chan struct{}), release: make(chan struct{})}
-	releaseInspection := sync.OnceFunc(func() { close(gate.release) })
-	t.Cleanup(releaseInspection)
+	// Outcome verification is due only after the retry delay; outlasting the test keeps the reported failure observable.
+	timing := testReconciliationTiming
+	timing.RetryDelay = defaultIntegrationTestTimeout
 	server, _, startErr := StartTestEnvironmentWithOptions(t, ctx, PhysicalContainerNetworkController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{DecorateContainerOrchestrator: func(original containers.ContainerOrchestrator, _ *statestore.Store) containers.ContainerOrchestrator {
-			orchestrator = original.(*ctrl_testutil.TestContainerOrchestrator)
-			gate.ContainerOrchestrator = original
-			return gate
-		}})
+		TestEnvironmentOptions{ReconciliationTiming: &timing})
 	require.NoError(t, startErr)
-	namespace := createV2ExecNamespace(t, ctx, server.Client, "v2-pcn-create-uncertain")
+	orchestrator, isTestOrchestrator := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
+	require.True(t, isTestOrchestrator)
+	namespace := createV2ExecNamespace(t, ctx, server.Client, "v2-pcn-create-uncertain-report")
+	networkName := "v2-pcn-create-uncertain-report-runtime"
 	orchestrator.FailNextCreateNetworkAfterCreation(networkName, errors.New("simulated lost create response"))
 
 	network := &apiv2.PhysicalContainerNetwork{
@@ -701,30 +675,56 @@ func TestV2PhysicalContainerNetworkControllerAdoptsNetworkAfterUncertainCreateFa
 	}
 	require.NoError(t, server.Client.Create(ctx, network))
 
-	// The retry's inspection is held, so the reported failure remains observable before any inspection completes.
-	select {
-	case <-gate.entered:
-	case <-ctx.Done():
-		t.Fatal("retry did not inspect the network")
-	}
 	failedAttempt := waitObjectAssumesStateEx(t, ctx, server.Client, network.NamespacedName(), func(current *apiv2.PhysicalContainerNetwork) (bool, error) {
 		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
 		return current.Status.Phase == apiv2.PhysicalContainerNetworkPhasePending &&
 			ready != nil && ready.Reason == string(apiv2.PhysicalContainerNetworkReasonCreateFailed), nil
 	})
-	require.Contains(t, failedAttempt.Status.Conditions[0].Message, "simulated lost create response")
+	require.Contains(t, apimeta.FindStatusCondition(failedAttempt.Status.Conditions, string(apiv2.ConditionReady)).Message,
+		"simulated lost create response")
 	require.Empty(t, failedAttempt.Status.NetworkID)
+	require.Zero(t, orchestrator.InspectNetworkCallCount(networkName))
 	require.Equal(t, 1, orchestrator.CreateNetworkCallCount(networkName))
 
-	releaseInspection()
-	readyNetwork := waitObjectAssumesStateEx(t, ctx, server.Client, network.NamespacedName(), func(current *apiv2.PhysicalContainerNetwork) (bool, error) {
-		return current.Status.Phase == apiv2.PhysicalContainerNetworkPhaseReady, nil
-	})
-	require.NotEmpty(t, readyNetwork.Status.NetworkID)
-	require.Equal(t, networkName, readyNetwork.Status.NetworkName)
-	require.Equal(t, 1, orchestrator.CreateNetworkCallCount(networkName))
 	require.NoError(t, server.Client.Delete(ctx, network))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, network)
+	_, inspectErr := orchestrator.InspectNetworks(ctx, containers.InspectNetworksOptions{Networks: []string{networkName}})
+	require.ErrorIs(t, inspectErr, containers.ErrNotFound)
+	require.Equal(t, 1, orchestrator.CreateNetworkCallCount(networkName))
+}
+
+// Verifies that after an ambiguous network create error, reconciliation verifies and adopts the network
+// created by that attempt without issuing another create.
+func TestV2PhysicalContainerNetworkControllerAdoptsNetworkAfterUncertainCreateFailure(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+
+	namespace := createActiveV2Namespace(t, ctx, "v2-pcn-create-uncertain")
+	networkName := "v2-pcn-create-uncertain-runtime"
+	removeRuntimeNetworkOnCleanup(t, networkName)
+	containerOrchestrator.FailNextCreateNetworkAfterCreation(networkName, errors.New("simulated lost create response"))
+
+	network := &apiv2.PhysicalContainerNetwork{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "uncertain-create-network",
+			Namespace: namespace.Name,
+		},
+		Spec: apiv2.PhysicalContainerNetworkSpec{
+			Network: &apiv2.PhysicalContainerNetworkConfig{NetworkName: networkName},
+		},
+	}
+	require.NoError(t, client.Create(ctx, network))
+
+	// The failure is reported only until its verification is due, so its report is verified by
+	// TestV2PhysicalContainerNetworkControllerReportsUncertainCreateFailure, where verification never becomes due.
+	readyNetwork := waitPhysicalContainerNetworkPhase(t, ctx, network.NamespacedName(), apiv2.PhysicalContainerNetworkPhaseReady)
+	runtimeNetworks, inspectErr := containerOrchestrator.InspectNetworks(ctx, containers.InspectNetworksOptions{Networks: []string{networkName}})
+	require.NoError(t, inspectErr)
+	require.Len(t, runtimeNetworks, 1)
+	require.Equal(t, runtimeNetworks[0].Id, readyNetwork.Status.NetworkID)
+	require.Equal(t, networkName, readyNetwork.Status.NetworkName)
+	require.Equal(t, 1, containerOrchestrator.CreateNetworkCallCount(networkName))
 }
 
 // Verifies that PhysicalContainerNetwork preserves a missing runtime's identity and details,

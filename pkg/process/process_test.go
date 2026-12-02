@@ -116,7 +116,9 @@ func TestRunWithTimeout(t *testing.T) {
 
 	testCtx, cancelTest := testutil.GetTestContext(t, 0)
 	defer cancelTest()
-	executor := int_testutil.NewTestProcessExecutor(testCtx)
+	// Exit delivery stops once the executor's lifetime context ends, so the executor must outlive the test context
+	// cancelled when the test returns.
+	executor := int_testutil.NewTestProcessExecutor(context.WithoutCancel(testCtx))
 	defer executor.Dispose()
 
 	cmd := exec.Command("run-with-timeout-test")
@@ -129,8 +131,10 @@ func TestRunWithTimeout(t *testing.T) {
 		runCallEndedCh <- runErr
 	}()
 
+	var started []*int_testutil.ProcessExecution
 	require.NoError(t, wait.PollUntilContextCancel(testCtx, time.Millisecond, true, func(_ context.Context) (bool, error) {
-		return len(executor.FindAll([]string{"run-with-timeout-test"}, "", nil)) == 1, nil
+		started = executor.FindAll([]string{"run-with-timeout-test"}, "", nil)
+		return len(started) == 1, nil
 	}))
 	cancelRun()
 	select {
@@ -139,6 +143,10 @@ func TestRunWithTimeout(t *testing.T) {
 	case <-testCtx.Done():
 		t.Fatal("RunWithTimeout did not return after cancellation")
 	}
+
+	// The test executor ignores cancellation; report the exit that termination would produce so the
+	// RunToCompletion call abandoned by RunWithTimeout returns.
+	executor.SimulateProcessExit(t, started[0].PID, int_testutil.KilledProcessExitCode)
 }
 
 // Verifies that ProcessHandle.WallClockStartTime returns the wall-clock start time of a live process.

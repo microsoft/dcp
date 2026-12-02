@@ -55,6 +55,8 @@ func TestReturnsErrorIfContextCancelled(t *testing.T) {
 		case <-testCtx.Done():
 			test.Fatal("pending debounce did not return after cancellation")
 		}
+		// Advance past the maximum delay so a runner that ignored cancellation would have run.
+		time.Sleep(2 * time.Second)
 		synctest.Wait()
 		require.False(test, called)
 	})
@@ -71,6 +73,8 @@ func TestDebounceActionDoesNotExecuteRunnerIfContextCancelled(t *testing.T) {
 		deb.Run(ctx)
 		synctest.Wait()
 		cancel()
+		// Advance past the maximum delay so an action that ignored cancellation would have run.
+		time.Sleep(2 * time.Second)
 		synctest.Wait()
 		require.False(test, called)
 	})
