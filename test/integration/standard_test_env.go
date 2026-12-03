@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc"
 	clientgorest "k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
+	ctrl_cache "sigs.k8s.io/controller-runtime/pkg/cache"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv1 "github.com/microsoft/dcp/api/v1"
@@ -65,8 +66,15 @@ type TestEnvironmentOptions struct {
 	DecorateLogger                  func(logr.Logger) logr.Logger
 	WorkloadID                      commonapi.WorkloadID
 	DecorateContainerOrchestrator   func(containers.ContainerOrchestrator, *statestore.Store) containers.ContainerOrchestrator
-	DecorateAPIReader               func(ctrl_client.Reader) ctrl_client.Reader
-	CreateLogicalServiceProxy       proxy.ProxyFactory
+	// DecorateAPIReader wraps the uncached API reader of one controller. It is called once for each included controller
+	// among LogicalContainer, LogicalContainerNetwork, LogicalProcess, PhysicalContainerImage, PhysicalContainer,
+	// PhysicalContainerExec, and LogicalContainerExec. Return the reader unchanged to leave a controller undecorated,
+	// and return the same decorator instance for controllers that must share decorator state.
+	// Returning nil fails the environment startup.
+	DecorateAPIReader         func(IncludedController, ctrl_client.Reader) ctrl_client.Reader
+	CreateLogicalServiceProxy proxy.ProxyFactory
+	// ConfigureCacheInformers registers handlers before the manager starts.
+	ConfigureCacheInformers func(context.Context, ctrl_cache.Informers) error
 }
 
 func (tei *TestEnvironmentInfo) addAfterShutdown(callback func()) {
@@ -236,6 +244,13 @@ func StartTestEnvironmentWithOptions(
 		return nil, nil, fmt.Errorf("failed to initialize controller manager: %w", err)
 	}
 
+	if options.ConfigureCacheInformers != nil {
+		configureErr := options.ConfigureCacheInformers(ctx, mgr.GetCache())
+		if configureErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure cache informers: %w", configureErr)
+		}
+	}
+
 	hpSet := health.NewHealthProbeSet(
 		ctx,
 		log.WithName("HealthProbeSet"),
@@ -341,18 +356,28 @@ func StartTestEnvironmentWithOptions(
 	}
 
 	outputCleanupQueue := resiliency.NewWorkQueue(ctx, controllers.MaxConcurrentReconciles)
-	controllerAPIReader := mgr.GetAPIReader()
-	if inclCtrl&(LogicalContainerController|LogicalContainerNetworkController|LogicalProcessController|LogicalContainerExecController|PhysicalContainerController|PhysicalContainerExecController|ProjectController) != 0 && options.DecorateAPIReader != nil {
-		controllerAPIReader = options.DecorateAPIReader(controllerAPIReader)
-		if controllerAPIReader == nil {
-			return nil, nil, fmt.Errorf("api reader decorator returned nil")
+	controllerAPIReaders := make(map[IncludedController]ctrl_client.Reader)
+	for _, controller := range []IncludedController{
+		LogicalContainerController, LogicalContainerNetworkController, LogicalProcessController, PhysicalContainerImageController,
+		PhysicalContainerController, PhysicalContainerExecController, LogicalContainerExecController, ProjectController,
+	} {
+		if inclCtrl&controller == 0 {
+			continue
 		}
+		controllerAPIReader := mgr.GetAPIReader()
+		if options.DecorateAPIReader != nil {
+			controllerAPIReader = options.DecorateAPIReader(controller, controllerAPIReader)
+			if controllerAPIReader == nil {
+				return nil, nil, fmt.Errorf("api reader decorator returned nil")
+			}
+		}
+		controllerAPIReaders[controller] = controllerAPIReader
 	}
 	if inclCtrl&LogicalContainerController != 0 {
 		logicalContainerR := controllers.NewLogicalContainerReconciler(
 			ctx,
 			mgr.GetClient(),
-			controllerAPIReader,
+			controllerAPIReaders[LogicalContainerController],
 			log.WithName("LogicalContainerReconciler"),
 			serverInfo.ContainerOrchestrator,
 			controllers.LogicalContainerReconcilerConfig{
@@ -369,7 +394,7 @@ func StartTestEnvironmentWithOptions(
 
 	if inclCtrl&LogicalContainerNetworkController != 0 {
 		logicalNetworkR := controllers.NewLogicalContainerNetworkReconciler(
-			ctx, mgr.GetClient(), controllerAPIReader, log.WithName("LogicalContainerNetworkReconciler"),
+			ctx, mgr.GetClient(), controllerAPIReaders[LogicalContainerNetworkController], log.WithName("LogicalContainerNetworkReconciler"),
 			serverInfo.ContainerOrchestrator, harvester,
 			controllers.LogicalContainerNetworkReconcilerConfig{
 				StateStore: stateStore, ResourceLeaseOwner: leaseOwner, WorkloadID: options.WorkloadID,
@@ -385,7 +410,7 @@ func StartTestEnvironmentWithOptions(
 
 	if inclCtrl&LogicalProcessController != 0 {
 		logicalProcessR := controllers.NewLogicalProcessReconciler(
-			ctx, mgr.GetClient(), controllerAPIReader, log.WithName("LogicalProcessReconciler"), pex,
+			ctx, mgr.GetClient(), controllerAPIReaders[LogicalProcessController], log.WithName("LogicalProcessReconciler"), pex,
 			outputCleanupQueue,
 			controllers.LogicalProcessReconcilerConfig{
 				StateStore: stateStore, ResourceLeaseOwner: leaseOwner, WorkloadID: options.WorkloadID,
@@ -402,14 +427,14 @@ func StartTestEnvironmentWithOptions(
 	if inclCtrl&ProjectController != 0 {
 		projectExecutor := process.NewOSExecutor(log.WithName("ProjectProcessExecutor"))
 		_ = context.AfterFunc(ctx, projectExecutor.Dispose)
-		projectProcessR := controllers.NewProjectProcessReconciler(ctx, mgr.GetClient(), controllerAPIReader, log.WithName("ProjectProcessReconciler"), projectExecutor)
+		projectProcessR := controllers.NewProjectProcessReconciler(ctx, mgr.GetClient(), controllerAPIReaders[ProjectController], log.WithName("ProjectProcessReconciler"), projectExecutor)
 		if timingErr := projectProcessR.ConfigureReconciliationTiming(timing); timingErr != nil {
 			return nil, nil, fmt.Errorf("failed to configure ProjectProcess reconciliation timing: %w", timingErr)
 		}
 		if setupErr := projectProcessR.SetupWithManager(mgr, instanceTag+"-ProjectProcessReconciler"); setupErr != nil {
 			return nil, nil, fmt.Errorf("failed to initialize ProjectProcess reconciler: %w", setupErr)
 		}
-		projectContainerR := controllers.NewProjectContainerReconciler(ctx, mgr.GetClient(), controllerAPIReader, log.WithName("ProjectContainerReconciler"), projectExecutor, serverInfo.ContainerOrchestrator.Name())
+		projectContainerR := controllers.NewProjectContainerReconciler(ctx, mgr.GetClient(), controllerAPIReaders[ProjectController], log.WithName("ProjectContainerReconciler"), projectExecutor, serverInfo.ContainerOrchestrator.Name())
 		if timingErr := projectContainerR.ConfigureReconciliationTiming(timing); timingErr != nil {
 			return nil, nil, fmt.Errorf("failed to configure ProjectContainer reconciliation timing: %w", timingErr)
 		}
@@ -422,7 +447,7 @@ func StartTestEnvironmentWithOptions(
 		physicalContainerImageR := controllers.NewPhysicalContainerImageReconciler(
 			ctx,
 			mgr.GetClient(),
-			mgr.GetAPIReader(),
+			controllerAPIReaders[PhysicalContainerImageController],
 			log.WithName("PhysicalContainerImageReconciler"),
 			serverInfo.ContainerOrchestrator,
 			outputCleanupQueue,
@@ -440,7 +465,7 @@ func StartTestEnvironmentWithOptions(
 		physicalContainerR := controllers.NewPhysicalContainerReconciler(
 			ctx,
 			mgr.GetClient(),
-			controllerAPIReader,
+			controllerAPIReaders[PhysicalContainerController],
 			log.WithName("PhysicalContainerReconciler"),
 			serverInfo.ContainerOrchestrator,
 			pex,
@@ -508,7 +533,7 @@ func StartTestEnvironmentWithOptions(
 
 	if inclCtrl&PhysicalContainerExecController != 0 {
 		physicalExecR := controllers.NewPhysicalContainerExecReconciler(
-			ctx, mgr.GetClient(), controllerAPIReader, log.WithName("PhysicalContainerExecReconciler"), serverInfo.ContainerOrchestrator,
+			ctx, mgr.GetClient(), controllerAPIReaders[PhysicalContainerExecController], log.WithName("PhysicalContainerExecReconciler"), serverInfo.ContainerOrchestrator,
 			outputCleanupQueue,
 		)
 		if timingErr := physicalExecR.ConfigureReconciliationTiming(timing); timingErr != nil {
@@ -520,7 +545,7 @@ func StartTestEnvironmentWithOptions(
 	}
 	if inclCtrl&LogicalContainerExecController != 0 {
 		logicalExecR := controllers.NewLogicalContainerExecReconciler(
-			ctx, mgr.GetClient(), controllerAPIReader, log.WithName("LogicalContainerExecReconciler"),
+			ctx, mgr.GetClient(), controllerAPIReaders[LogicalContainerExecController], log.WithName("LogicalContainerExecReconciler"),
 		)
 		if timingErr := logicalExecR.ConfigureReconciliationTiming(timing); timingErr != nil {
 			return nil, nil, fmt.Errorf("failed to configure LogicalContainerExec reconciliation timing: %w", timingErr)

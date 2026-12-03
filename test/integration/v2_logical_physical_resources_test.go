@@ -50,11 +50,12 @@ type physicalResourceStatusConflicts struct {
 	logicalFinalizerConflict     atomic.Bool
 }
 
-// Verifies that logical deletion completes from dependency and ownership-conflict waits
-// without creating new runtime work or retaining the startup lease.
-func TestV2LogicalContainerDeletesWhileWaitingForDependencies(t *testing.T) {
+// Verifies that logical deletion completes from dependency and ownership-conflict waits, and from creation or
+// replacement attempts that fail after deletion is requested, without new runtime work, partially created
+// containers, or a retained startup lease.
+func TestV2LogicalContainerDeletesWhileWaitingForDependenciesOrRetries(t *testing.T) {
 	t.Parallel()
-	for _, dependency := range []string{"image", "volume", "tracked"} {
+	for _, dependency := range []string{"image", "volume", "create", "partial-create", "replacement", "tracked"} {
 		t.Run(dependency, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -64,6 +65,7 @@ func TestV2LogicalContainerDeletesWhileWaitingForDependencies(t *testing.T) {
 			reason := apiv2.PhysicalContainerReasonDependenciesNotReady
 			runtimeName := namespace.Name + "-runtime"
 			existingID := ""
+			var releaseFailingAttempt func()
 			if dependency != "image" {
 				image := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "ready-image", namespace.Name+"-image")
 				config.ImageRef = image.Name
@@ -71,26 +73,42 @@ func TestV2LogicalContainerDeletesWhileWaitingForDependencies(t *testing.T) {
 			switch dependency {
 			case "volume":
 				config.VolumeMounts = []apiv2.VolumeMount{{Type: apiv2.NamedVolumeMount, VolumeRef: "missing", Target: "/data"}}
-			case "tracked":
+			case "create":
+				releaseFailingAttempt = containerOrchestrator.BlockAndFailNextCreateContainer(runtimeName, containers.ErrRuntimeNotHealthy)
+			case "partial-create":
+				releaseFailingAttempt = containerOrchestrator.BlockCreateContainer(runtimeName)
+				containerOrchestrator.ScheduleContainerCreationWithPostCreateFailure(runtimeName, containers.ErrRuntimeNotHealthy)
+			case "replacement", "tracked":
+				key := "previous"
+				if dependency == "tracked" {
+					key = "desired"
+				}
 				var runErr error
 				existingID, runErr = containerOrchestrator.RunContainer(ctx, containers.RunContainerOptions{
 					CreateContainerOptions: containers.CreateContainerOptions{
 						Name: runtimeName, Image: namespace.Name + "-image",
 						Labels: map[string]string{
-							"com.microsoft.developer.usvc-dev.lifecycle-key": "desired",
+							"com.microsoft.developer.usvc-dev.lifecycle-key": key,
 							"com.microsoft.developer.usvc-dev.build":         "test",
 						},
 					},
 				})
 				require.NoError(t, runErr)
 				removeRuntimeContainerOnCleanup(t, existingID)
-				owner := &apiv2.PhysicalContainer{
-					ObjectMeta: metav1.ObjectMeta{Name: "runtime-owner", Namespace: namespace.Name},
-					Spec:       apiv2.PhysicalContainerSpec{ContainerID: existingID},
+				if dependency == "replacement" {
+					releaseFailingAttempt = containerOrchestrator.BlockAndFailNextRemoveContainer(runtimeName, containers.ErrRuntimeNotHealthy)
+				} else {
+					owner := &apiv2.PhysicalContainer{
+						ObjectMeta: metav1.ObjectMeta{Name: "runtime-owner", Namespace: namespace.Name},
+						Spec:       apiv2.PhysicalContainerSpec{ContainerID: existingID},
+					}
+					require.NoError(t, client.Create(ctx, owner))
+					waitPhysicalContainerPhase(t, ctx, owner.NamespacedName(), apiv2.PhysicalContainerPhaseRunning)
+					reason = apiv2.PhysicalContainerReasonRuntimeContainerAlreadyTracked
 				}
-				require.NoError(t, client.Create(ctx, owner))
-				waitPhysicalContainerPhase(t, ctx, owner.NamespacedName(), apiv2.PhysicalContainerPhaseRunning)
-				reason = apiv2.PhysicalContainerReasonRuntimeContainerAlreadyTracked
+			}
+			if releaseFailingAttempt != nil {
+				t.Cleanup(releaseFailingAttempt)
 			}
 			logical := &apiv2.LogicalContainer{
 				ObjectMeta: metav1.ObjectMeta{Name: "logical", Namespace: namespace.Name},
@@ -101,18 +119,36 @@ func TestV2LogicalContainerDeletesWhileWaitingForDependencies(t *testing.T) {
 			}
 			require.NoError(t, client.Create(ctx, logical))
 			name := types.NamespacedName{Namespace: namespace.Name, Name: "logical-" + string(logical.UID)}
-			physical := waitObjectAssumesState(t, ctx, name, func(current *apiv2.PhysicalContainer) (bool, error) {
-				ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-				return ready != nil && ready.Reason == string(reason), nil
-			})
+			var physical *apiv2.PhysicalContainer
+			switch dependency {
+			case "create", "partial-create":
+				waitCreateContainerCallCount(t, ctx, runtimeName, 1)
+			case "replacement":
+				waitRemoveContainerCallCount(t, ctx, runtimeName, 1)
+			default:
+				physical = waitObjectAssumesState(t, ctx, name, func(current *apiv2.PhysicalContainer) (bool, error) {
+					ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+					return ready != nil && ready.Reason == string(reason), nil
+				})
+			}
 			createCount := containerOrchestrator.CreateContainerCallCount(runtimeName)
 			require.NoError(t, client.Delete(ctx, logical))
+			if releaseFailingAttempt != nil {
+				// Fail the held attempt only after deletion is requested, so the retry it schedules is never due first.
+				physical = waitObjectAssumesState(t, ctx, name, func(current *apiv2.PhysicalContainer) (bool, error) {
+					return !current.DeletionTimestamp.IsZero(), nil
+				})
+				releaseFailingAttempt()
+			}
 			ctrl_testutil.WaitObjectDeleted(t, ctx, client, logical)
 			ctrl_testutil.WaitObjectDeleted(t, ctx, client, physical)
 			require.Equal(t, createCount, containerOrchestrator.CreateContainerCallCount(runtimeName))
 			if existingID != "" {
 				_, inspectErr := containerOrchestrator.InspectContainers(ctx, containers.InspectContainersOptions{Containers: []string{existingID}})
 				require.NoError(t, inspectErr)
+			}
+			if dependency == "partial-create" {
+				waitContainerMissing(t, ctx, runtimeName)
 			}
 			waitResourceLeaseReleased(t, ctx, logical)
 		})
@@ -508,10 +544,14 @@ func TestV2LogicalContainerPendingAcquiresOwnedImage(t *testing.T) {
 			var expectedReason apiv2.ConditionReason = apiv2.LogicalContainerReasonStarting
 			waiting := waitObjectAssumesStateEx(t, ctx, server.Client, logical.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
 				ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-				// The retry case must be observed at the rejected container declaration, not an earlier preparation step.
-				retrying := testCase.existingContainer || (ready != nil && strings.Contains(ready.Message, "injected physical container creation failure"))
-				return current.Status.Phase == apiv2.LogicalContainerPhaseRunning ||
-					(current.Status.Phase == expectedPhase && ready != nil && ready.Reason == string(expectedReason) && retrying), nil
+				pending := current.Status.Phase == expectedPhase && ready != nil && ready.Reason == string(expectedReason)
+				if !testCase.existingContainer {
+					// Earlier preparation steps also report Pending/Starting. The retry is observed only after the owned
+					// image projects startup logs and the rejected container declaration reports the injected failure.
+					pending = pending && current.Status.StartupLogs != nil &&
+						strings.Contains(ready.Message, "injected physical container creation failure")
+				}
+				return current.Status.Phase == apiv2.LogicalContainerPhaseRunning || pending, nil
 			})
 			require.Equal(t, expectedPhase, waiting.Status.Phase)
 			requireReadyCondition(t, waiting.Status.Conditions, metav1.ConditionFalse, expectedReason)

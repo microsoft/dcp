@@ -765,7 +765,10 @@ func TestV2ProjectContainerDeletionConfirmsUnobservedCreate(t *testing.T) {
 				decorated.hidePhysicalResources.Store(true)
 				return decorated
 			},
-			DecorateAPIReader: func(apiReader ctrl_client.Reader) ctrl_client.Reader {
+			DecorateAPIReader: func(controller IncludedController, apiReader ctrl_client.Reader) ctrl_client.Reader {
+				if controller != ProjectController {
+					return apiReader
+				}
 				reader = &projectPhysicalReader{Reader: apiReader}
 				return reader
 			},
@@ -1110,7 +1113,10 @@ func TestV2ProjectProcessRecoversLostCreateAndShutdown(t *testing.T) {
 						}
 						return decorated
 					},
-					DecorateAPIReader: func(apiReader ctrl_client.Reader) ctrl_client.Reader {
+					DecorateAPIReader: func(controller IncludedController, apiReader ctrl_client.Reader) ctrl_client.Reader {
+						if controller != ProjectController {
+							return apiReader
+						}
 						serviceReader = &projectFailedServiceReader{Reader: apiReader}
 						return serviceReader
 					},

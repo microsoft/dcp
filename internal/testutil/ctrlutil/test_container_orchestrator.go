@@ -93,6 +93,12 @@ type testContainerOperationKey struct {
 	resourceID string
 }
 
+// blockedOperationFailure holds one operation attempt until released, then fails that attempt.
+type blockedOperationFailure struct {
+	release chan struct{}
+	err     error
+}
+
 // TestContainerOrchestrator simulates container runtime operations for tests.
 // Tests sharing an orchestrator must use unique runtime identifiers when configuring operation behavior.
 type TestContainerOrchestrator struct {
@@ -111,6 +117,7 @@ type TestContainerOrchestrator struct {
 	operationCallCounts      map[testContainerOperationKey]int
 	operationBlocks          map[testContainerOperationKey]chan struct{}
 	operationErrors          map[testContainerOperationKey][]error
+	blockedOperationFailures map[testContainerOperationKey]*blockedOperationFailure
 	operationResultOmissions map[testContainerOperationKey]bool
 	containerEventsWatcher   *pubsub.SubscriptionSet[containers.EventMessage]
 	networkEventsWatcher     *pubsub.SubscriptionSet[containers.EventMessage]
@@ -231,6 +238,7 @@ func NewTestContainerOrchestrator(
 		operationCallCounts:      map[testContainerOperationKey]int{},
 		operationBlocks:          map[testContainerOperationKey]chan struct{}{},
 		operationErrors:          map[testContainerOperationKey][]error{},
+		blockedOperationFailures: map[testContainerOperationKey]*blockedOperationFailure{},
 		operationResultOmissions: map[testContainerOperationKey]bool{},
 		mutex:                    &sync.Mutex{},
 		lifetimeCtx:              orchestratorCtx,
@@ -1290,7 +1298,20 @@ func (to *TestContainerOrchestrator) FailNextCreateContainer(name string, create
 	to.queueOperationError(operationCreateContainer, name, createErr)
 }
 
-func (to *TestContainerOrchestrator) FailNextCreateContainerAfterCreation(name string, createErr error) {
+// BlockAndFailNextCreateContainer fails the next creation of the named container with the specified error, holding
+// that counted attempt until the returned function is called or the attempt is cancelled. A cancelled attempt reports
+// both the injected failure and the cancellation. A nil error selects a default simulated failure.
+func (to *TestContainerOrchestrator) BlockAndFailNextCreateContainer(name string, createErr error) func() {
+	if createErr == nil {
+		createErr = errors.New("simulated container create failure")
+	}
+
+	return to.blockAndFailNextOperation(operationCreateContainer, name, createErr)
+}
+
+// ScheduleContainerCreationWithPostCreateFailure makes the next creation return the created container ID with an injected error.
+// A nil error selects a default simulated failure.
+func (to *TestContainerOrchestrator) ScheduleContainerCreationWithPostCreateFailure(name string, createErr error) {
 	if createErr == nil {
 		createErr = errors.New("simulated post-create container failure")
 	}
@@ -1310,7 +1331,23 @@ func (to *TestContainerOrchestrator) FailNextRemoveContainer(name string, remove
 	to.queueOperationError(operationRemoveContainer, name, removeErr)
 }
 
-// BlockRemoveContainerAfterFailures queues removal failures and blocks subsequent attempts until released.
+// BlockAndFailNextRemoveContainer fails the next removal of the named container with the specified error, holding
+// that counted attempt until the returned function is called or the attempt is cancelled. A cancelled attempt reports
+// both the injected failure and the cancellation. A nil error selects a default simulated failure.
+func (to *TestContainerOrchestrator) BlockAndFailNextRemoveContainer(name string, removeErr error) func() {
+	if removeErr == nil {
+		removeErr = errors.New("simulated container removal failure")
+	}
+
+	return to.blockAndFailNextOperation(operationRemoveContainer, name, removeErr)
+}
+
+// BlockRemoveContainer blocks removal of the named container until the returned function is called.
+func (to *TestContainerOrchestrator) BlockRemoveContainer(name string) func() {
+	return to.BlockRemoveContainerAfterFailures(name)
+}
+
+// BlockRemoveContainerAfterFailures queues the specified removal failures, then blocks subsequent attempts until released.
 func (to *TestContainerOrchestrator) BlockRemoveContainerAfterFailures(name string, failures ...error) func() {
 	queuedFailures := make([]error, len(failures))
 	for index, failure := range failures {
@@ -1325,12 +1362,6 @@ func (to *TestContainerOrchestrator) BlockRemoveContainerAfterFailures(name stri
 
 func (to *TestContainerOrchestrator) RemoveContainerCallCount(name string) int {
 	return to.operationCallCount(operationRemoveContainer, name)
-}
-
-func (to *TestContainerOrchestrator) recordRemoveContainerOperationLocked(name string) (chan struct{}, error) {
-	key := testContainerOperationKey{operation: operationRemoveContainer, resourceID: name}
-	to.operationCallCounts[key]++
-	return to.operationBlocks[key], to.nextOperationErrorLocked(key)
 }
 
 func (to *TestContainerOrchestrator) FailInspectImage(image string, inspectErr error) func() {
@@ -1506,6 +1537,16 @@ func (to *TestContainerOrchestrator) blockOperation(operation testContainerOpera
 	}
 }
 
+func (to *TestContainerOrchestrator) blockAndFailNextOperation(operation testContainerOperation, resourceID string, operationErr error) func() {
+	key := testContainerOperationKey{operation: operation, resourceID: resourceID}
+	failure := &blockedOperationFailure{release: make(chan struct{}), err: operationErr}
+	to.mutex.Lock()
+	to.blockedOperationFailures[key] = failure
+	to.mutex.Unlock()
+
+	return sync.OnceFunc(func() { close(failure.release) })
+}
+
 func (to *TestContainerOrchestrator) omitOperationResult(operation testContainerOperation, resourceID string) func() {
 	key := testContainerOperationKey{operation: operation, resourceID: resourceID}
 	to.mutex.Lock()
@@ -1561,17 +1602,29 @@ func (to *TestContainerOrchestrator) nextOperationErrorLocked(key testContainerO
 }
 
 func (to *TestContainerOrchestrator) recordOperation(ctx context.Context, operation testContainerOperation, resourceID string) error {
-	key := testContainerOperationKey{operation: operation, resourceID: resourceID}
 	to.mutex.Lock()
-	to.operationCallCounts[key]++
-	block := to.operationBlocks[key]
-	operationErr := to.nextOperationErrorLocked(key)
+	block, blockedFailure, operationErr := to.recordOperationLocked(testContainerOperationKey{operation: operation, resourceID: resourceID})
 	to.mutex.Unlock()
 
 	if operationErr != nil {
 		return operationErr
 	}
+	if blockedFailure != nil {
+		return waitForBlockedOperationFailure(ctx, blockedFailure)
+	}
 	return waitForBlockedOperation(ctx, block)
+}
+
+// Counts an operation attempt and returns what governs it. A queued error fails the attempt immediately.
+// Otherwise an armed blocked failure holds and then fails the attempt; without one, an operation block holds it until released.
+func (to *TestContainerOrchestrator) recordOperationLocked(key testContainerOperationKey) (chan struct{}, *blockedOperationFailure, error) {
+	to.operationCallCounts[key]++
+	if operationErr := to.nextOperationErrorLocked(key); operationErr != nil {
+		return nil, nil, operationErr
+	}
+	blockedFailure := to.blockedOperationFailures[key]
+	delete(to.blockedOperationFailures, key)
+	return to.operationBlocks[key], blockedFailure, nil
 }
 
 func (to *TestContainerOrchestrator) recordBuildImageOperation(ctx context.Context, tags []string) error {
@@ -1599,6 +1652,13 @@ func waitForBlockedOperation(ctx context.Context, block chan struct{}) error {
 	case <-block:
 		return nil
 	}
+}
+
+func waitForBlockedOperationFailure(ctx context.Context, failure *blockedOperationFailure) error {
+	if waitErr := waitForBlockedOperation(ctx, failure.release); waitErr != nil {
+		return errors.Join(failure.err, waitErr)
+	}
+	return failure.err
 }
 
 func (to *TestContainerOrchestrator) BuildImage(ctx context.Context, options containers.BuildImageOptions) error {
@@ -2700,13 +2760,22 @@ func (to *TestContainerOrchestrator) removeContainers(ctx context.Context, optio
 			}
 			continue
 		}
-		block, operationErr := to.recordRemoveContainerOperationLocked(container.Name)
+		block, blockedFailure, operationErr := to.recordOperationLocked(
+			testContainerOperationKey{operation: operationRemoveContainer, resourceID: container.Name},
+		)
 		if operationErr != nil {
 			err = errors.Join(err, operationErr)
 			continue
 		}
+		// Other operations must remain available while a test controls removal completion.
+		if blockedFailure != nil {
+			to.mutex.Unlock()
+			failureErr := waitForBlockedOperationFailure(ctx, blockedFailure)
+			to.mutex.Lock()
+			err = errors.Join(err, failureErr)
+			continue
+		}
 		if block != nil {
-			// Other operations must remain available while a test controls removal completion.
 			to.mutex.Unlock()
 			blockErr := waitForBlockedOperation(ctx, block)
 			to.mutex.Lock()

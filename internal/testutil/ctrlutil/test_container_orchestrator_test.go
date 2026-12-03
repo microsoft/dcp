@@ -302,6 +302,129 @@ func TestBlockedContainerRemovalPreservesBatchWhenRuntimeBecomesUnhealthy(t *tes
 	require.Len(t, inspected, 2)
 }
 
+// Verifies that BlockAndFailNextCreateContainer counts and holds only the next creation until released,
+// then fails it without creating the container.
+func TestBlockAndFailNextCreateContainer(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := testutil.GetTestContext(t, 3*time.Minute)
+	defer cancel()
+	orchestrator, orchestratorErr := NewTestContainerOrchestrator(ctx, logr.Discard(), TcoOptionNone)
+	require.NoError(t, orchestratorErr)
+	defer func() {
+		require.NoError(t, orchestrator.Close())
+	}()
+	imageID, pullErr := orchestrator.PullImage(ctx, containers.PullImageOptions{Image: "block-and-fail-create-image"})
+	require.NoError(t, pullErr)
+
+	const containerName = "block-and-fail-create"
+	createFailure := errors.New("blocked create failure")
+	releaseCreate := orchestrator.BlockAndFailNextCreateContainer(containerName, createFailure)
+	results := make(chan error, 1)
+	var creations sync.WaitGroup
+	defer func() {
+		releaseCreate()
+		cancel()
+		creations.Wait()
+	}()
+	options := containers.CreateContainerOptions{Name: containerName, Image: imageID}
+	creations.Go(func() {
+		_, createErr := orchestrator.CreateContainer(ctx, options)
+		results <- createErr
+	})
+	require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(context.Context) (bool, error) {
+		return orchestrator.CreateContainerCallCount(containerName) >= 1, nil
+	}))
+	select {
+	case createErr := <-results:
+		t.Fatalf("blocked creation completed before release: %v", createErr)
+	default:
+	}
+
+	releaseCreate()
+	releaseCreate()
+	select {
+	case createErr := <-results:
+		require.ErrorIs(t, createErr, createFailure)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	_, inspectErr := orchestrator.InspectContainers(ctx, containers.InspectContainersOptions{Containers: []string{containerName}})
+	require.ErrorIs(t, inspectErr, containers.ErrNotFound)
+	_, retryErr := orchestrator.CreateContainer(ctx, options)
+	require.NoError(t, retryErr)
+	require.Equal(t, 2, orchestrator.CreateContainerCallCount(containerName))
+}
+
+// Verifies that BlockAndFailNextRemoveContainer holds the next removal without blocking other operations, reports
+// both the injected failure and cancellation, and fails an attempt immediately when released before that attempt.
+func TestBlockAndFailNextRemoveContainer(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := testutil.GetTestContext(t, 3*time.Minute)
+	defer cancel()
+	orchestrator, orchestratorErr := NewTestContainerOrchestrator(ctx, logr.Discard(), TcoOptionNone)
+	require.NoError(t, orchestratorErr)
+	defer func() {
+		require.NoError(t, orchestrator.Close())
+	}()
+	imageID, pullErr := orchestrator.PullImage(ctx, containers.PullImageOptions{Image: "block-and-fail-removal-image"})
+	require.NoError(t, pullErr)
+	const containerName = "block-and-fail-removal"
+	containerID, createErr := orchestrator.CreateContainer(ctx, containers.CreateContainerOptions{
+		Name: containerName, Image: imageID,
+	})
+	require.NoError(t, createErr)
+
+	heldFailure := errors.New("held removal failure")
+	releaseRemoval := orchestrator.BlockAndFailNextRemoveContainer(containerName, heldFailure)
+	results := make(chan error, 1)
+	var removals sync.WaitGroup
+	defer func() {
+		releaseRemoval()
+		cancel()
+		removals.Wait()
+	}()
+	options := containers.RemoveContainersOptions{Containers: []string{containerID}, Force: true}
+	removalCtx, cancelRemoval := context.WithCancel(ctx)
+	defer cancelRemoval()
+	removals.Go(func() {
+		_, removeErr := orchestrator.RemoveContainers(removalCtx, options)
+		results <- removeErr
+	})
+	require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(context.Context) (bool, error) {
+		return orchestrator.RemoveContainerCallCount(containerName) >= 1, nil
+	}))
+	inspected, inspectErr := orchestrator.InspectContainers(ctx, containers.InspectContainersOptions{Containers: []string{containerID}})
+	require.NoError(t, inspectErr)
+	require.Len(t, inspected, 1)
+	select {
+	case removeErr := <-results:
+		t.Fatalf("blocked removal completed before cancellation: %v", removeErr)
+	default:
+	}
+	cancelRemoval()
+	select {
+	case removeErr := <-results:
+		require.ErrorIs(t, removeErr, heldFailure)
+		require.ErrorIs(t, removeErr, context.Canceled)
+		require.ErrorIs(t, removeErr, containers.ErrIncomplete)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	earlyFailure := errors.New("early released removal failure")
+	orchestrator.BlockAndFailNextRemoveContainer(containerName, earlyFailure)()
+	_, earlyRemoveErr := orchestrator.RemoveContainers(ctx, options)
+	require.ErrorIs(t, earlyRemoveErr, earlyFailure)
+	inspected, inspectErr = orchestrator.InspectContainers(ctx, containers.InspectContainersOptions{Containers: []string{containerID}})
+	require.NoError(t, inspectErr)
+	require.Len(t, inspected, 1)
+	_, retryErr := orchestrator.RemoveContainers(ctx, options)
+	require.NoError(t, retryErr)
+	require.Equal(t, 3, orchestrator.RemoveContainerCallCount(containerName))
+}
+
 func TestRemoveNetworksWithoutForceReturnsSuccessfulResult(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

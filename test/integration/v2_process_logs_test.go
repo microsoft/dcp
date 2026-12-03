@@ -187,20 +187,29 @@ func TestV2ProcessLogFollowersWaitForOutputDrain(t *testing.T) {
 	require.NoError(t, pidErr)
 	handle := process.NewHandle(pid, running.Status.IdentityTimestamp.Time)
 	var tree []process.ProcessHandle
-	require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, pollImmediately, func(treeCtx context.Context) (bool, error) {
-		var treeErr error
-		tree, treeErr = process.GetProcessTree(treeCtx, handle)
-		return len(tree) > 1, treeErr
-	}))
 	defer func() {
 		for _, child := range tree {
 			stopErr := executor.StopProcess(context.WithoutCancel(ctx), child)
 			require.True(t, stopErr == nil || process.IsProcessGoneErr(stopErr), "%v", stopErr)
 		}
 	}()
-	require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, pollImmediately, func(context.Context) (bool, error) {
+	// The delay tool, not the test, starts the descendant that holds the output pipes, so the root's process tree
+	// is the only source of an identity-bound handle for stopping it. Its Ready report means it holds the pipes with
+	// signal handling installed, so stopping it after the root exits writes the final output the followers must receive.
+	// On Linux, Go's one-time pidfd capability check in the root briefly adds a child that exits at once,
+	// so a single tree snapshot can name a process that never reports Ready. The root starts exactly
+	// one child, so re-reading the tree until tree[1] has reported Ready converges on the real descendant.
+	require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, pollImmediately, func(treeCtx context.Context) (bool, error) {
+		currentTree, treeErr := process.GetProcessTree(treeCtx, handle)
+		if treeErr != nil {
+			return false, treeErr
+		}
+		tree = currentTree
 		captured, captureErr := os.ReadFile(running.Status.StdoutFile)
-		return strings.Contains(string(captured), fmt.Sprintf("Ready: %d\n", tree[1].Pid)), captureErr
+		if captureErr != nil {
+			return false, captureErr
+		}
+		return len(tree) > 1 && strings.Contains(string(captured), fmt.Sprintf("Ready: %d\n", tree[1].Pid)), nil
 	}))
 	root, rootErr := handle.OsProcess()
 	require.NoError(t, rootErr)
@@ -297,7 +306,10 @@ func TestV2ProcessLogicalOnlyFollowerCompletesAfterPhysicalDeletion(t *testing.T
 			if withConflict {
 				serverInfo, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
 					LogicalProcessController|PhysicalProcessController, t.Name(), t.TempDir(),
-					TestEnvironmentOptions{DecorateAPIReader: func(reader ctrl_client.Reader) ctrl_client.Reader {
+					TestEnvironmentOptions{DecorateAPIReader: func(controller IncludedController, reader ctrl_client.Reader) ctrl_client.Reader {
+						if controller != LogicalProcessController {
+							return reader
+						}
 						conflictReader = &processPhysicalDeletionConflictReader{Reader: reader,
 							logicalName: types.NamespacedName{Namespace: namespaceName, Name: "process"}}
 						return conflictReader
@@ -375,7 +387,10 @@ func TestV2ProcessTerminalOutcomeSurvivesPhysicalDeletion(t *testing.T) {
 	var conflictReader *processPhysicalDeletionConflictReader
 	server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
 		LogicalProcessController|PhysicalProcessController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{DecorateAPIReader: func(reader ctrl_client.Reader) ctrl_client.Reader {
+		TestEnvironmentOptions{DecorateAPIReader: func(controller IncludedController, reader ctrl_client.Reader) ctrl_client.Reader {
+			if controller != LogicalProcessController {
+				return reader
+			}
 			conflictReader = &processPhysicalDeletionConflictReader{Reader: reader, logicalName: logicalName}
 			return conflictReader
 		}})

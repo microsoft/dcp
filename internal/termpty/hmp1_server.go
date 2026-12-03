@@ -76,6 +76,17 @@ const (
 	// hmp1PtyOutputBufSize bounds the per-read chunk the Hmp1Server pulls
 	// from the PTY before forwarding it as an Output frame.
 	hmp1PtyOutputBufSize = 32 * 1024
+
+	// hmp1ClientReadPollInterval bounds how long a single read of client frames may block.
+	// A read that reaches this deadline without data is re-issued, invisibly to the frame reader.
+	//
+	// The server notices that a client disconnected only when its read of client frames fails,
+	// and a ConnManager serves one client at a time. On Windows, a read pending on an AF_UNIX connection
+	// occasionally never completes after the peer closes the connection (1 to 2 in 20,000 connections in testing),
+	// so a read without a deadline can block forever and keep every later client from being served.
+	// A re-issued read observes the close. The deadline is used on every platform so that connection
+	// handling is uniform; its cost is one wakeup per interval for each idle client.
+	hmp1ClientReadPollInterval = 500 * time.Millisecond
 )
 
 // Hmp1ServerOptions configures a Hmp1Server invocation.
@@ -93,6 +104,10 @@ type Hmp1ServerOptions struct {
 // pseudo-terminal to client connections established via Serve(). The server
 // does not own the PTY lifetime — the caller does — so it can be reused
 // across multiple Serve invocations (reconnects).
+//
+// Use one Hmp1Server for all connections to a PTY. When a connection ends, the server's PTY reader may
+// still be waiting for output; the next Serve invocation receives that output. A second server for the
+// same PTY would compete with that pending read, and output consumed by the abandoned read would be lost.
 type Hmp1Server struct {
 	// Whether the server is currently serving a connection. At most one connection is allowed at a time.
 	serving *atomic.Bool
@@ -244,7 +259,11 @@ func (s *Hmp1Server) pumpOutputFrames(ioCtx context.Context, conn net.Conn) erro
 // (conn EOF/closed or a fatal client-side frame error), otherwise false
 // (pumping context was cancelled or the PTY write failed).
 func (s *Hmp1Server) pumpClientFrames(ioCtx context.Context, conn net.Conn, opts Hmp1ServerOptions) (clientSideEnded bool, err error) {
-	connReader := usvc_io.NewContextReader(ioCtx, conn, false /* do not close conn, parent will do it */)
+	// The context reader returns as soon as ioCtx is cancelled. Its worker reads through the polling reader,
+	// which observes a client disconnect even if a pending read misses it, and stops within one poll interval
+	// after cancellation.
+	pollingReader := &pollingConnReader{ctx: ioCtx, conn: conn, interval: hmp1ClientReadPollInterval}
+	connReader := usvc_io.NewContextReader(ioCtx, pollingReader, false /* do not close conn, parent will do it */)
 	fr := newHmp1FrameReader(connReader)
 
 	for {
@@ -311,6 +330,35 @@ func (s *Hmp1Server) writeFrame(w io.Writer, t Hmp1FrameType, payload []byte) er
 		}
 	}
 	return nil
+}
+
+// pollingConnReader reads from a connection in bounded intervals (see hmp1ClientReadPollInterval).
+// A read that times out without data is re-issued until data arrives, the connection reports end of stream or
+// another error, or ctx is cancelled. Timeouts are never reported, so a caller assembling a frame from several
+// reads keeps the bytes it has already received.
+type pollingConnReader struct {
+	ctx      context.Context
+	conn     net.Conn
+	interval time.Duration
+}
+
+func (r *pollingConnReader) Read(p []byte) (int, error) {
+	for {
+		if ctxErr := r.ctx.Err(); ctxErr != nil {
+			return 0, ctxErr
+		}
+
+		// Some connections reject new deadlines once closed (net.Pipe also does when its peer has closed);
+		// the read then reports the connection state, so its result is returned unchanged.
+		deadlineErr := r.conn.SetReadDeadline(time.Now().Add(r.interval))
+		n, readErr := r.conn.Read(p)
+		if deadlineErr != nil || !errors.Is(readErr, os.ErrDeadlineExceeded) {
+			return n, readErr
+		}
+		if n > 0 {
+			return n, nil
+		}
+	}
 }
 
 // hmp1FrameReader reads HMP v1 frames from r, reusing a single payload scratch

@@ -97,7 +97,10 @@ func TestV2ContainerStopCompletesWhenRuntimeDisappears(t *testing.T) {
 						observation = &containerStopObservationClient{Client: apiClient, observed: make(chan struct{}), release: release}
 						return observation
 					},
-					DecorateAPIReader: func(apiReader ctrl_client.Reader) ctrl_client.Reader {
+					DecorateAPIReader: func(controller IncludedController, apiReader ctrl_client.Reader) ctrl_client.Reader {
+						if controller != PhysicalContainerController {
+							return apiReader
+						}
 						return &containerStopObservationReader{Reader: apiReader, observation: observation}
 					},
 				})

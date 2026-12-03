@@ -266,13 +266,20 @@ func TestV2LogicalServicePreparationRecoversOnLaterReconciliation(t *testing.T) 
 			defer cancel()
 			var createClient *uncertainServiceCreateClient
 			var lookupReader *gatedServiceLookupReader
+			workloadController := LogicalProcessController
+			if kind == "container" {
+				workloadController = LogicalContainerController
+			}
 			serverInfo, _, startupErr := StartTestEnvironmentWithOptions(t, ctx, logicalServicePreparationControllers, t.Name(), t.TempDir(),
 				TestEnvironmentOptions{
 					DecorateAPIClient: func(apiClient ctrl_client.Client) ctrl_client.Client {
 						createClient = &uncertainServiceCreateClient{Client: apiClient}
 						return createClient
 					},
-					DecorateAPIReader: func(reader ctrl_client.Reader) ctrl_client.Reader {
+					DecorateAPIReader: func(controller IncludedController, reader ctrl_client.Reader) ctrl_client.Reader {
+						if controller != workloadController {
+							return reader
+						}
 						lookupReader = &gatedServiceLookupReader{Reader: reader, createClient: createClient}
 						return lookupReader
 					},

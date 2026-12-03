@@ -691,7 +691,10 @@ func TestV2LogicalContainerNetworkControllerRetriesNamespaceOwnershipFailure(t *
 	var reader *namespaceWorkloadFailureReader
 	serverInfo, environmentInfo, startupErr := StartTestEnvironmentWithOptions(t, ctx,
 		LogicalContainerNetworkController|PhysicalContainerNetworkController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{DecorateAPIReader: func(apiReader ctrl_client.Reader) ctrl_client.Reader {
+		TestEnvironmentOptions{DecorateAPIReader: func(controller IncludedController, apiReader ctrl_client.Reader) ctrl_client.Reader {
+			if controller != LogicalContainerNetworkController {
+				return apiReader
+			}
 			reader = &namespaceWorkloadFailureReader{Reader: apiReader, namespaceName: namespaceName}
 			return reader
 		}})
@@ -771,7 +774,10 @@ func TestV2LogicalContainerNetworkControllerSettlesMissingRuntimeDuringOwnership
 	var reader *namespaceWorkloadFailureReader
 	serverInfo, environmentInfo, startupErr := StartTestEnvironmentWithOptions(t, ctx,
 		LogicalContainerNetworkController|PhysicalContainerNetworkController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{DecorateAPIReader: func(apiReader ctrl_client.Reader) ctrl_client.Reader {
+		TestEnvironmentOptions{DecorateAPIReader: func(controller IncludedController, apiReader ctrl_client.Reader) ctrl_client.Reader {
+			if controller != LogicalContainerNetworkController {
+				return apiReader
+			}
 			reader = &namespaceWorkloadFailureReader{Reader: apiReader, namespaceName: namespaceName}
 			return reader
 		}})
@@ -964,7 +970,14 @@ func TestV2LogicalContainerControllerRealizesNetworkAttachments(t *testing.T) {
 	require.Equal(t, image.Name, physical.Spec.Container.ImageRef)
 	require.Equal(t, []apiv2.ContainerNetworkConnectionConfig{{NetworkRef: readyNetwork.Status.PhysicalNetworkRef, Aliases: []string{"app"}}}, physical.Spec.Container.Networks)
 	connections := &apiv2.PhysicalContainerNetworkConnectionList{}
-	require.NoError(t, client.List(ctx, connections, ctrl_client.InNamespace(namespace.Name)))
+	// Running is projected before a later physical reconciliation creates the connection requests.
+	connectionsErr := wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(pollCtx context.Context) (bool, error) {
+		if listErr := client.List(pollCtx, connections, ctrl_client.InNamespace(namespace.Name)); listErr != nil {
+			return false, listErr
+		}
+		return len(connections.Items) == 1, nil
+	})
+	require.NoError(t, connectionsErr)
 	require.Len(t, connections.Items, 1)
 	require.True(t, metav1.IsControlledBy(&connections.Items[0], physical))
 	require.Equal(t, readyNetwork.Status.PhysicalNetworkRef, connections.Items[0].Spec.NetworkRef)

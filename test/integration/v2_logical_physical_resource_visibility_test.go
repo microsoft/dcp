@@ -191,10 +191,14 @@ func TestV2LogicalDeletionConfirmsUnrecordedPhysicalResourcesByName(t *testing.T
 			var physicalResourceClient *undecodedPhysicalClient
 			included := LogicalContainerController | LogicalContainerNetworkController | PhysicalContainerController |
 				PhysicalContainerImageController | PhysicalContainerNetworkController
-			if kind == "process" {
-				included = LogicalProcessController | PhysicalProcessController
-			} else if kind == "exec" {
-				included = containerExecTestControllers
+			physicalOwner := LogicalContainerController
+			switch kind {
+			case "network":
+				physicalOwner = LogicalContainerNetworkController
+			case "process":
+				included, physicalOwner = LogicalProcessController|PhysicalProcessController, LogicalProcessController
+			case "exec":
+				included, physicalOwner = containerExecTestControllers, LogicalContainerExecController
 			}
 			server, environment, startErr := StartTestEnvironmentWithOptions(t, ctx,
 				included,
@@ -203,7 +207,10 @@ func TestV2LogicalDeletionConfirmsUnrecordedPhysicalResourcesByName(t *testing.T
 						physicalResourceClient = &undecodedPhysicalClient{Client: apiClient, kind: kind}
 						return physicalResourceClient
 					},
-					DecorateAPIReader: func(apiReader ctrl_client.Reader) ctrl_client.Reader {
+					DecorateAPIReader: func(controller IncludedController, apiReader ctrl_client.Reader) ctrl_client.Reader {
+						if controller != physicalOwner {
+							return apiReader
+						}
 						reader = &undecodedPhysicalReader{Reader: apiReader, kind: kind, logicalName: logicalName}
 						reader.failDeletion.Store(true)
 						return reader

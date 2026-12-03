@@ -400,7 +400,13 @@ func TestTunnelProxyRunningStatus(t *testing.T) {
 	}
 
 	physicalConnections := apiv2.PhysicalContainerNetworkConnectionList{}
-	listConnectionsErr := serverInfo.Client.List(ctx, &physicalConnections, ctrl_client.InNamespace(controllers.V1PhysicalResourcesNamespaceName))
+	// PhysicalContainers report Running before a later reconciliation creates their connection requests.
+	listConnectionsErr := wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(pollCtx context.Context) (bool, error) {
+		if listErr := serverInfo.Client.List(pollCtx, &physicalConnections, ctrl_client.InNamespace(controllers.V1PhysicalResourcesNamespaceName)); listErr != nil {
+			return false, listErr
+		}
+		return len(physicalConnections.Items) == 2, nil
+	})
 	require.NoError(t, listConnectionsErr)
 	require.Len(t, physicalConnections.Items, 2)
 	foundClientPhysicalConnection := false
@@ -632,7 +638,13 @@ func testTunnelProxyCleanup(t *testing.T, testName string, serverExitedOnStop bo
 	physicalNetwork := physicalNetworks.Items[0]
 
 	physicalConnections := apiv2.PhysicalContainerNetworkConnectionList{}
-	listConnectionsErr := serverInfo.Client.List(ctx, &physicalConnections, ctrl_client.InNamespace(controllers.V1PhysicalResourcesNamespaceName))
+	// The PhysicalContainer reports Running before a later reconciliation creates its connection request.
+	listConnectionsErr := wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(pollCtx context.Context) (bool, error) {
+		if listErr := serverInfo.Client.List(pollCtx, &physicalConnections, ctrl_client.InNamespace(controllers.V1PhysicalResourcesNamespaceName)); listErr != nil {
+			return false, listErr
+		}
+		return len(physicalConnections.Items) == 1, nil
+	})
 	require.NoError(t, listConnectionsErr)
 	require.Len(t, physicalConnections.Items, 1)
 	physicalConnection := physicalConnections.Items[0]

@@ -231,7 +231,14 @@ func (r *PhysicalContainerImageReconciler) Reconcile(ctx context.Context, req ct
 	}
 
 	r.imageData.RunDeferredOps(req.NamespacedName, &image)
-	_, data := r.imageData.BorrowByNamespacedName(image.NamespacedName())
+	stateKey, data := r.imageData.BorrowByNamespacedName(image.NamespacedName())
+	if data != nil && stateKey != physicalContainerImageDataKey(&image) {
+		// The state belongs to a same-name image that disappeared without deletion processing.
+		r.discardPhysicalContainerImageData(image.NamespacedName(), data, log)
+		deleted := &apiv2.PhysicalContainerImage{ObjectMeta: metav1.ObjectMeta{UID: types.UID(stateKey)}}
+		logger.ReleaseResourceLog(deleted.GetResourceId())
+		data = nil
+	}
 	if !image.DeletionTimestamp.IsZero() && data != nil && data.operation != nil {
 		data.operation.cancel()
 	}
@@ -691,6 +698,16 @@ func physicalContainerImageEnvironmentInput(name string) physicalContainerImageE
 }
 
 func physicalContainerImageFileInput(path string) (physicalContainerImageFileInputIdentity, error) {
+	// Opening or reading a named pipe or device can block indefinitely, so only files that hold their content are read.
+	// Other irregular files are accepted: Windows reports files under cloud sync roots (such as OneDrive) as irregular.
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		return physicalContainerImageFileInputIdentity{}, fmt.Errorf("stat file %q: %w", path, statErr)
+	}
+	if info.Mode()&(os.ModeNamedPipe|os.ModeSocket|os.ModeDevice) != 0 {
+		return physicalContainerImageFileInputIdentity{}, fmt.Errorf("file %q is not a regular file", path)
+	}
+
 	file, openErr := usvc_io.OpenFileReadOnly(path)
 	if openErr != nil {
 		return physicalContainerImageFileInputIdentity{}, fmt.Errorf("open file %q: %w", path, openErr)

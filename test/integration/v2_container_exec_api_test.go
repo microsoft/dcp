@@ -192,7 +192,10 @@ func TestV2ContainerExecMissingPhysicalProjectionSurvivesStatusConflict(t *testi
 					observeExecutions: func(physicals *apiv2.PhysicalContainerExecList) { physicals.Items = nil }}
 				return conflictClient
 			},
-			DecorateAPIReader: func(reader ctrl_client.Reader) ctrl_client.Reader {
+			DecorateAPIReader: func(controller IncludedController, reader ctrl_client.Reader) ctrl_client.Reader {
+				if controller != LogicalContainerExecController {
+					return reader
+				}
 				return &containerExecReplacementReader{Reader: reader, client: conflictClient}
 			},
 		})
@@ -254,7 +257,10 @@ func TestV2PhysicalContainerExecRetriesReadinessLossBeforeLaunch(t *testing.T) {
 	t.Cleanup(cancel)
 	var launchReader *containerExecLaunchReader
 	serverInfo, _, startupErr := StartTestEnvironmentWithOptions(t, ctx, containerExecTestControllers, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{DecorateAPIReader: func(reader ctrl_client.Reader) ctrl_client.Reader {
+		TestEnvironmentOptions{DecorateAPIReader: func(controller IncludedController, reader ctrl_client.Reader) ctrl_client.Reader {
+			if controller != PhysicalContainerExecController {
+				return reader
+			}
 			launchReader = &containerExecLaunchReader{Reader: reader, entered: make(chan struct{}), release: make(chan struct{})}
 			return launchReader
 		}})

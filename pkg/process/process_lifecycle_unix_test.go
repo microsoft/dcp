@@ -10,7 +10,9 @@ package process
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -275,10 +277,23 @@ func startDelayTreeForTest(
 	delayProcessCount int,
 ) (ProcessHandle, []ProcessHandle, *ConcurrentProcessExitHandler) {
 	t.Helper()
+	// The root creates the ready file only after starting its children, so a tree read afterwards names them.
+	// An earlier read can instead name a process the root runs briefly before them: on Linux, the child that Go's
+	// one-time pidfd capability check starts and that exits at once.
+	readyPath := filepath.Join(t.TempDir(), "ready")
+	cmd.Args = append(cmd.Args, "--ready-file="+readyPath)
 	handler := NewConcurrentProcessExitHandler()
 	handle, startWaiting, startErr := executor.StartProcess(ctx, cmd, handler, CreationFlagEnsureKillOnDispose, nil)
 	require.NoError(t, startErr)
 	startWaiting()
+	readyErr := wait.PollUntilContextCancel(ctx, 25*time.Millisecond, true, func(context.Context) (bool, error) {
+		_, statErr := os.Stat(readyPath)
+		if errors.Is(statErr, os.ErrNotExist) {
+			return false, nil
+		}
+		return statErr == nil, statErr
+	})
+	require.NoError(t, readyErr)
 	var tree []ProcessHandle
 	treeErr := wait.PollUntilContextCancel(ctx, 25*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
 		var snapshotErr error

@@ -12,7 +12,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -811,6 +814,196 @@ func TestServeDoesNotWaitForExitCodeWhenClientDisconnects(t *testing.T) {
 		require.NoError(t, f.serveErr, "Serve returned error on client disconnect")
 	case <-ctx.Done():
 		t.Fatal("Serve did not return promptly after client disconnect; the exit-code wait was not skipped")
+	}
+}
+
+// missedCloseConn emulates a Windows AF_UNIX read that misses the peer closing the connection:
+// the first read that would report the close instead blocks until the read deadline in effect when it started
+// expires, or until released when no deadline was set. Later reads observe the close.
+// Each read sends a notification on readStarted unless one is already buffered.
+type missedCloseConn struct {
+	net.Conn
+	released    <-chan struct{}
+	readStarted chan struct{}
+	mutex       sync.Mutex
+	deadline    time.Time
+	missed      bool
+}
+
+func (c *missedCloseConn) SetReadDeadline(deadline time.Time) error {
+	if setErr := c.Conn.SetReadDeadline(deadline); setErr != nil {
+		return setErr
+	}
+	c.mutex.Lock()
+	c.deadline = deadline
+	c.mutex.Unlock()
+	return nil
+}
+
+func (c *missedCloseConn) Read(p []byte) (int, error) {
+	c.mutex.Lock()
+	deadline := c.deadline
+	c.mutex.Unlock()
+	select {
+	case c.readStarted <- struct{}{}:
+	default:
+	}
+	n, readErr := c.Conn.Read(p)
+	if !errors.Is(readErr, io.EOF) {
+		return n, readErr
+	}
+
+	c.mutex.Lock()
+	missClose := !c.missed
+	c.missed = true
+	c.mutex.Unlock()
+	if !missClose {
+		return n, readErr
+	}
+
+	var expired <-chan time.Time
+	if !deadline.IsZero() {
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		expired = timer.C
+	}
+	select {
+	case <-expired:
+		return 0, os.ErrDeadlineExceeded
+	case <-c.released:
+		return 0, net.ErrClosed
+	}
+}
+
+func (c *missedCloseConn) closeMissed() bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	return c.missed
+}
+
+// Verifies that Hmp1Server ends a session whose pending client read misses the client closing the connection,
+// and then serves the next client.
+func TestServeEndsSessionWhenPendingReadMissesClientClose(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultTestTimeout)
+	defer cancel()
+	pty := internal_testutil.NewTestPty()
+	defer pty.Close()
+	server := NewHmp1Server(ctx, pty)
+
+	released := make(chan struct{})
+	defer close(released)
+	client, serverEnd := net.Pipe()
+	defer client.Close()
+	conn := &missedCloseConn{Conn: serverEnd, released: released, readStarted: make(chan struct{}, 1)}
+	done := make(chan error, 1)
+	go func() {
+		done <- server.Serve(ctx, conn, nil, Hmp1ServerOptions{})
+	}()
+	readFrameHelper(t, ctx, client) // Hello
+	readFrameHelper(t, ctx, client) // StateSync
+
+	// Only a read that is already pending can miss the close.
+	select {
+	case <-conn.readStarted:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for the server to read client frames")
+	}
+	require.NoError(t, client.Close())
+	select {
+	case serveErr := <-done:
+		require.NoError(t, serveErr)
+	case <-ctx.Done():
+		t.Fatal("Serve did not end the session after its pending read missed the client closing the connection")
+	}
+	require.True(t, conn.closeMissed(), "the client close was not delivered to a pending read")
+
+	nextClient, nextServerEnd := net.Pipe()
+	defer nextClient.Close()
+	nextDone := make(chan error, 1)
+	go func() {
+		nextDone <- server.Serve(ctx, nextServerEnd, nil, Hmp1ServerOptions{})
+	}()
+	readFrameHelper(t, ctx, nextClient) // Hello
+	readFrameHelper(t, ctx, nextClient) // StateSync
+	writeFrameHelper(t, nextClient, Hmp1FrameInput, []byte("next"))
+	select {
+	case got := <-pty.Outbound:
+		require.Equal(t, "next", string(got))
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for the next client's input to reach the PTY")
+	}
+	require.NoError(t, nextClient.Close())
+	select {
+	case serveErr := <-nextDone:
+		require.NoError(t, serveErr)
+	case <-ctx.Done():
+		t.Fatal("Serve did not return after the next client closed the connection")
+	}
+}
+
+// timeoutInjectingConn makes every other read with a read deadline in effect time out without data,
+// and delivers each remaining read's single byte together with a timeout, as if the deadline expired just then.
+type timeoutInjectingConn struct {
+	net.Conn
+	deadlineSet atomic.Bool
+	reads       atomic.Int32
+}
+
+func (c *timeoutInjectingConn) SetReadDeadline(deadline time.Time) error {
+	deadlineErr := c.Conn.SetReadDeadline(deadline)
+	c.deadlineSet.Store(deadlineErr == nil && !deadline.IsZero())
+	return deadlineErr
+}
+
+func (c *timeoutInjectingConn) Read(p []byte) (int, error) {
+	if !c.deadlineSet.Load() {
+		return c.Conn.Read(p)
+	}
+	if c.reads.Add(1)%2 == 1 {
+		return 0, os.ErrDeadlineExceeded
+	}
+	n, readErr := c.Conn.Read(p[:min(len(p), 1)])
+	if readErr == nil {
+		readErr = os.ErrDeadlineExceeded
+	}
+	return n, readErr
+}
+
+// Verifies that Hmp1Server neither reports client read timeouts nor loses frame bytes received before them.
+func TestServeAssemblesClientFramesAcrossReadTimeouts(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultTestTimeout)
+	defer cancel()
+	pty := internal_testutil.NewTestPty()
+	defer pty.Close()
+	server := NewHmp1Server(ctx, pty)
+
+	client, serverEnd := net.Pipe()
+	defer client.Close()
+	conn := &timeoutInjectingConn{Conn: serverEnd}
+	done := make(chan error, 1)
+	go func() {
+		done <- server.Serve(ctx, conn, nil, Hmp1ServerOptions{})
+	}()
+	readFrameHelper(t, ctx, client) // Hello
+	readFrameHelper(t, ctx, client) // StateSync
+
+	writeFrameHelper(t, client, Hmp1FrameInput, []byte("typed text"))
+	select {
+	case got := <-pty.Outbound:
+		require.Equal(t, "typed text", string(got))
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for client input to reach the PTY")
+	}
+	require.Greater(t, conn.reads.Load(), int32(len("typed text")), "client reads did not time out")
+
+	require.NoError(t, client.Close())
+	select {
+	case serveErr := <-done:
+		require.NoError(t, serveErr)
+	case <-ctx.Done():
+		t.Fatal("Serve did not return after the client closed the connection")
 	}
 }
 

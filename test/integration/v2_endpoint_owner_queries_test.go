@@ -118,8 +118,10 @@ func TestV2LogicalEndpointOwnerQueries(t *testing.T) {
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 			t.Cleanup(cancel)
 			ownerField := ".metadata.logicalProcessOwnerUID"
+			workloadController := LogicalProcessController
 			if kind == "container" {
 				ownerField = ".metadata.logicalContainerOwnerUID"
+				workloadController = LogicalContainerController
 			}
 			var indexed *endpointOwnerQueryClient
 			var reader *endpointAbsenceReader
@@ -129,7 +131,10 @@ func TestV2LogicalEndpointOwnerQueries(t *testing.T) {
 						indexed = &endpointOwnerQueryClient{Client: apiClient, ownerField: ownerField}
 						return indexed
 					},
-					DecorateAPIReader: func(apiReader ctrl_client.Reader) ctrl_client.Reader {
+					DecorateAPIReader: func(controller IncludedController, apiReader ctrl_client.Reader) ctrl_client.Reader {
+						if controller != workloadController {
+							return apiReader
+						}
 						reader = &endpointAbsenceReader{Reader: apiReader}
 						return reader
 					},

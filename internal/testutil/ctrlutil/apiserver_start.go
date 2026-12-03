@@ -74,7 +74,8 @@ type ApiServerInfo struct {
 	// Configuration for the client used to connect to the API server.
 	ClientConfig *clientgorest.Config
 
-	// Container orchestrator used by the API server.
+	// Container orchestrator used by the API server. Tests may replace it with a decorator;
+	// Dispose still closes the test container orchestrator created for this API server.
 	ContainerOrchestrator containers.ContainerOrchestrator
 
 	// The process ID for the API server process.
@@ -84,6 +85,9 @@ type ApiServerInfo struct {
 
 	// Path to the kubeconfig file used to connect to the API server.
 	kubeconfigPath string
+
+	// Test container orchestrator created for this API server, if any.
+	testContainerOrchestrator *TestContainerOrchestrator
 
 	// Lock allowing safe access from multiple goroutines.
 	lock *sync.Mutex
@@ -98,7 +102,8 @@ const (
 
 // ApiServerOptions controls API server test startup and in-process container orchestration.
 type ApiServerOptions struct {
-	Flags                 ApiServerFlag
+	Flags ApiServerFlag
+	// Container orchestrator for in-process controllers. The caller owns it and is responsible for closing it.
 	ContainerOrchestrator containers.ContainerOrchestrator
 }
 
@@ -136,14 +141,12 @@ func StartApiServerWithOptions(
 		defer info.lock.Unlock()
 		defer info.ApiServerDisposalComplete.SetAndFreeze()
 
-		if info.ContainerOrchestrator != nil {
-			tco, isTCO := info.ContainerOrchestrator.(*TestContainerOrchestrator)
-			info.ContainerOrchestrator = nil
-			if isTCO {
-				if coCloseErr := tco.Close(); coCloseErr != nil {
-					log.Error(coCloseErr, "Failed to close the test container orchestrator")
-				}
+		info.ContainerOrchestrator = nil
+		if info.testContainerOrchestrator != nil {
+			if coCloseErr := info.testContainerOrchestrator.Close(); coCloseErr != nil {
+				log.Error(coCloseErr, "Failed to close the test container orchestrator")
 			}
+			info.testContainerOrchestrator = nil
 		}
 
 		if info.RestClient != nil {
@@ -234,6 +237,7 @@ func StartApiServerWithOptions(
 			return nil, fmt.Errorf("failed to create test container orchestrator: %w", tcoErr)
 		}
 		info.ContainerOrchestrator = tco
+		info.testContainerOrchestrator = tco
 		dcpArgs = append(dcpArgs, "--test-container-orchestrator-socket", tco.GetSocketFilePath())
 	}
 	if (options.Flags & ApiServerUseTrueContainerOrchestrator) != 0 {
