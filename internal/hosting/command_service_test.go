@@ -9,7 +9,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +21,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	internal_testutil "github.com/microsoft/dcp/internal/testutil"
 	"github.com/microsoft/dcp/pkg/osutil"
@@ -33,6 +38,17 @@ const (
 	// How long tests watch for something that must not happen (for example, a blocked call returning).
 	// The absence of an event can only be observed for a limited time, so a short, fixed period is used.
 	absenceObservationPeriod = 200 * time.Millisecond
+
+	// How much output a command writes to fill all buffers between the command and a forwarding destination
+	// that does not accept output, so that the command blocks writing it.
+	destinationBlockingOutputSize = 4 * maxForwardedLineSize
+
+	// How long tests wait for a command to fill the buffers between the command and a forwarding destination
+	// that does not accept output. The buffers cannot be observed, so the period is much longer than filling them takes.
+	outputBufferFillPeriod = 500 * time.Millisecond
+
+	// How long tests that run real processes can take. Starting a process can take seconds on a busy machine.
+	realProcessTestTimeout = 30 * time.Second
 )
 
 // newTestCommandService creates a CommandService backed by an executor that never runs a real process.
@@ -344,7 +360,7 @@ func Test_CommandService_ThrottlesCommandWhenStderrForwardingFallsBehind(t *test
 
 	// While the destination is blocked, the forwarder can hold at most one line buffer and one pipe buffer of output.
 	line := strings.Repeat("a", 1023) + "\n"
-	output := []byte(strings.Repeat(line, 3*maxForwardedOutputBufferSize/len(line)))
+	output := []byte(strings.Repeat(line, destinationBlockingOutputSize/len(line)))
 	writeResult := make(chan error, 1)
 	go func() {
 		_, writeErr := pe.Cmd.Stderr.Write(output)
@@ -368,6 +384,161 @@ func Test_CommandService_ThrottlesCommandWhenStderrForwardingFallsBehind(t *test
 	executor.SimulateProcessExit(t, firstTestProcessPID, 0)
 	require.NoError(t, <-runResult)
 	require.Equal(t, len(output), len(stderr.String()))
+}
+
+// Verifies that CommandService.Run reports the exit of a command while a descendant of the command,
+// which inherited the forwarded command stderr, keeps running and holds the stderr pipe open.
+func Test_CommandService_ReportsExitWhileDescendantHoldsStderr(t *testing.T) {
+	execCtx, cancelExecCtx := testutil.GetTestContext(t, realProcessTestTimeout)
+	defer cancelExecCtx()
+
+	delayPath, delayPathErr := internal_testutil.GetTestToolPath("delay")
+	require.NoError(t, delayPathErr)
+	readyPath := filepath.Join(t.TempDir(), "ready")
+	cmd := exec.Command(delayPath, "--delay=10m", "--child-spec=1", "--hold-pipe", "--ready-file="+readyPath)
+
+	executor := newStartReportingExecutor()
+	defer executor.Dispose()
+	svc := NewCommandService(
+		commandServiceTestName,
+		cmd,
+		executor,
+		CommandServiceRunOptionShowStderr|CommandServiceRunOptionDontTerminate,
+		logr.Discard(),
+	)
+	svc.stderr = io.Discard
+	svc.outputDrainTimeout = time.Millisecond
+
+	runResult := runCommandServiceAsync(svc, execCtx)
+	root := executor.waitForStart(t, execCtx)
+	child := waitForDelayChild(t, execCtx, root, readyPath)
+	t.Cleanup(func() { killProcess(t, child) })
+
+	killProcess(t, root)
+
+	select {
+	case runErr := <-runResult:
+		require.ErrorContains(t, runErr, "exited unexpectedly")
+	case <-execCtx.Done():
+		require.FailNow(t, "Run did not report the command exit while a descendant of the command held its stderr open")
+	}
+}
+
+// Verifies that CommandService.Run reports the exit of a command that is blocked writing to stderr,
+// because the destination of the forwarded output does not accept it.
+func Test_CommandService_ReportsExitWhileStderrForwardingIsBlocked(t *testing.T) {
+	execCtx, cancelExecCtx := testutil.GetTestContext(t, realProcessTestTimeout)
+	defer cancelExecCtx()
+
+	delayPath, delayPathErr := internal_testutil.GetTestToolPath("delay")
+	require.NoError(t, delayPathErr)
+	cmd := exec.Command(delayPath, "--delay=10m", fmt.Sprintf("--stderr-bytes=%d", destinationBlockingOutputSize))
+
+	executor := newStartReportingExecutor()
+	defer executor.Dispose()
+	svc := NewCommandService(commandServiceTestName, cmd, executor, CommandServiceRunOptionShowStderr, logr.Discard())
+	stderr := newBlockingWriter()
+	defer stderr.unblock()
+	svc.stderr = stderr
+	svc.outputDrainTimeout = time.Millisecond
+
+	runResult := runCommandServiceAsync(svc, execCtx)
+	root := executor.waitForStart(t, execCtx)
+	select {
+	case <-stderr.writeStarted:
+	case <-execCtx.Done():
+		require.FailNow(t, "timed out waiting for the command output to be forwarded")
+	}
+	time.Sleep(outputBufferFillPeriod)
+
+	killProcess(t, root)
+
+	select {
+	case runErr := <-runResult:
+		require.ErrorContains(t, runErr, "exited unexpectedly")
+	case <-execCtx.Done():
+		require.FailNow(t, "Run did not report the command exit while the command output could not be forwarded")
+	}
+}
+
+// startReportingExecutor is an OS process executor that reports the result of every process start.
+type startReportingExecutor struct {
+	process.Executor
+	started chan processStartResult
+}
+
+// processStartResult is the result of a StartProcess call.
+type processStartResult struct {
+	handle process.ProcessHandle
+	err    error
+}
+
+func newStartReportingExecutor() *startReportingExecutor {
+	return &startReportingExecutor{
+		Executor: process.NewOSExecutor(logr.Discard()),
+		started:  make(chan processStartResult, 1),
+	}
+}
+
+func (e *startReportingExecutor) StartProcess(
+	ctx context.Context,
+	cmd *exec.Cmd,
+	exitHandler process.ProcessExitHandler,
+	creationFlags process.ProcessCreationFlag,
+	sysCreateProcess process.SysCreateProcessFunc,
+) (process.ProcessHandle, func(), error) {
+	handle, startWaitForProcessExit, startErr := e.Executor.StartProcess(ctx, cmd, exitHandler, creationFlags, sysCreateProcess)
+	e.started <- processStartResult{handle: handle, err: startErr}
+	return handle, startWaitForProcessExit, startErr
+}
+
+// waitForStart returns the handle of the next process started by the executor.
+func (e *startReportingExecutor) waitForStart(t *testing.T, ctx context.Context) process.ProcessHandle {
+	t.Helper()
+
+	select {
+	case result := <-e.started:
+		require.NoError(t, result.err, "the service process did not start")
+		return result.handle
+	case <-ctx.Done():
+		require.FailNow(t, "timed out waiting for the service process to start")
+		return process.ProcessHandle{}
+	}
+}
+
+var _ process.Executor = (*startReportingExecutor)(nil)
+
+// waitForDelayChild waits until the delay tool process identified by root has started its child process,
+// and returns the child process handle. The delay tool must run with --child-spec=1 and --ready-file=readyPath options.
+func waitForDelayChild(t *testing.T, ctx context.Context, root process.ProcessHandle, readyPath string) process.ProcessHandle {
+	t.Helper()
+
+	pollErr := wait.PollUntilContextCancel(ctx, 25*time.Millisecond, true, func(context.Context) (bool, error) {
+		_, statErr := os.Stat(readyPath)
+		if errors.Is(statErr, os.ErrNotExist) {
+			return false, nil
+		}
+		return statErr == nil, statErr
+	})
+	require.NoError(t, pollErr, "the delay tool did not start its child process")
+
+	tree, treeErr := process.GetProcessTree(ctx, root)
+	require.NoError(t, treeErr)
+	require.Len(t, tree, 2, "the delay tool must have exactly one child process")
+	return tree[1]
+}
+
+// killProcess terminates the process immediately, without terminating its descendants.
+// If the process is no longer running, killProcess does nothing.
+func killProcess(t *testing.T, handle process.ProcessHandle) {
+	t.Helper()
+
+	osProcess, findErr := handle.OsProcess()
+	if process.IsProcessGoneErr(findErr) {
+		return
+	}
+	require.NoError(t, findErr)
+	require.NoError(t, errors.Join(osProcess.Kill(), osProcess.Release()))
 }
 
 // channelWriter reports every write as a separate string.

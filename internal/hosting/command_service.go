@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/process"
 )
 
@@ -29,17 +28,13 @@ const (
 )
 
 const (
-	// maxForwardedOutputBufferSize limits how much command output DCP buffers in memory while forwarding it.
-	// When the buffer is full, command writes block until the destination accepts more output,
-	// which is the same backpressure that the command would get from an OS pipe.
-	maxForwardedOutputBufferSize = 1024 * 1024
-
 	// forwardedOutputDrainTimeout is how long Run waits, after the command exits, for the output that the command
 	// wrote before exiting to be forwarded.
 	// Without this wait, DCP could report the service as stopped, and exit, while the final command output
 	// (typically its shutdown diagnostics) is still buffered, losing that output.
 	// The wait is bounded, so that a destination that stops accepting output (for example, a stderr pipe
-	// whose reader is alive but no longer reading) cannot delay DCP shutdown indefinitely.
+	// whose reader is alive but no longer reading), or a descendant of the command that inherited the command output
+	// and keeps running, cannot delay DCP shutdown indefinitely.
 	forwardedOutputDrainTimeout = 2 * time.Second
 )
 
@@ -89,7 +84,11 @@ func (s *CommandService) Run(ctx context.Context) error {
 	var stderrWriter io.Closer
 	var stderrForwarded <-chan struct{}
 	if (s.options & CommandServiceRunOptionShowStderr) != 0 {
-		stderrWriter, stderrForwarded = s.forwardOutput(&s.cmd.Stderr, s.stderr, "stderr")
+		var forwardErr error
+		stderrWriter, stderrForwarded, forwardErr = s.forwardOutput(&s.cmd.Stderr, s.stderr, "stderr")
+		if forwardErr != nil {
+			return forwardErr
+		}
 	}
 	closeStderrWriter := func() {
 		if stderrWriter != nil {
@@ -105,7 +104,8 @@ func (s *CommandService) Run(ctx context.Context) error {
 	pic := make(chan process.ProcessExitInfo, 1)
 	channelExitHandler := process.NewChannelProcessExitHandler(pic)
 	peh := process.ProcessExitHandlerFunc(func(pid process.Pid_t, exitCode int32, err error) {
-		// The executor reports the exit after all command output has been copied to the output writer.
+		// Once DCP closes its copy of the pipe write end, forwarding ends as soon as the pipe is drained,
+		// unless a descendant of the command inherited the pipe and is still running.
 		closeStderrWriter()
 		channelExitHandler.OnProcessExited(pid, exitCode, err)
 	})
@@ -135,11 +135,20 @@ func (s *CommandService) Run(ctx context.Context) error {
 	}
 }
 
-// forwardOutput makes the command write the given output stream to a new pipe and starts forwarding
-// the pipe contents to dst. The returned writer must be closed when the command exits.
+// forwardOutput makes the command write the given output stream to a new OS pipe and starts forwarding
+// the pipe contents to dst. The returned writer, which is DCP's copy of the pipe write end, must be closed
+// when the command exits, or fails to start.
 // The returned channel is closed when everything written to the pipe has been forwarded.
-func (s *CommandService) forwardOutput(cmdOutput *io.Writer, dst io.Writer, streamName string) (io.Closer, <-chan struct{}) {
-	reader, writer := usvc_io.NewBufferedPipeWithMaxSize(maxForwardedOutputBufferSize)
+func (s *CommandService) forwardOutput(cmdOutput *io.Writer, dst io.Writer, streamName string) (io.Closer, <-chan struct{}, error) {
+	// os/exec passes a file to the command as is. For other writers, it copies the output with a goroutine that
+	// Cmd.Wait() waits for, so a destination that stops accepting output, or a descendant of the command
+	// that inherited the output, would keep the executor from reporting the command exit.
+	// Other processes that DCP starts do not inherit the pipe: os.Pipe() sets close-on-exec on Unix,
+	// and on Windows, os/exec makes a new process inherit only the handles that are passed to it.
+	reader, writer, pipeErr := os.Pipe()
+	if pipeErr != nil {
+		return nil, nil, fmt.Errorf("could not create a pipe for %s %s: %w", s.name, streamName, pipeErr)
+	}
 	*cmdOutput = writer
 	forwarded := make(chan struct{})
 	go func() {
@@ -147,7 +156,7 @@ func (s *CommandService) forwardOutput(cmdOutput *io.Writer, dst io.Writer, stre
 		defer func() { _ = reader.Close() }()
 		forwardLines(reader, dst, streamName, s.log.WithValues("Service", s.name))
 	}()
-	return writer, forwarded
+	return writer, forwarded, nil
 }
 
 // awaitOutputForwarding waits until the output written by the exited command has been forwarded,
@@ -163,7 +172,7 @@ func (s *CommandService) awaitOutputForwarding(forwarded <-chan struct{}) {
 	select {
 	case <-forwarded:
 	case <-timer.C:
-		// The forwarding goroutine keeps going until the destination accepts the remaining output.
+		// The forwarding goroutine keeps going until everything written to the pipe has been forwarded.
 		s.log.V(1).Info("Timed out waiting for the command output to be forwarded, some of the output may be lost",
 			"Service", s.name,
 			"Timeout", s.outputDrainTimeout,
