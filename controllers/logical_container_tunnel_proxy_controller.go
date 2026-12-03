@@ -1503,7 +1503,7 @@ func prepareLogicalTunnel(
 	request := &dcptunproto.TunnelReq{ServerAddress: stdproto.String(server.Address), ServerPort: stdproto.Int32(server.Port),
 		ClientProxyPort: stdproto.Int32(server.Port), AllowClientProxyPortFallback: stdproto.Bool(true),
 		TunnelName: stdproto.String(name)}
-	prepared, prepareErr := client.PrepareTunnel(operationCtx, request)
+	prepared, prepareErr := client.PrepareTunnel(operationCtx, request, grpc.WaitForReady(true))
 	if prepareErr != nil {
 		return nil, prepareErr
 	}
@@ -1530,7 +1530,7 @@ func updateLogicalTunnel(ctx context.Context, client dcptunproto.TunnelControlCl
 		update.ServerAddress, update.ServerPort = stdproto.String(server.Address), stdproto.Int32(server.Port)
 	}
 
-	_, updateErr := client.UpdateTunnel(operationCtx, update)
+	_, updateErr := client.UpdateTunnel(operationCtx, update, grpc.WaitForReady(true))
 
 	return updateErr
 }
@@ -1544,7 +1544,7 @@ func deleteLogicalTunnel(ctx context.Context, client dcptunproto.TunnelControlCl
 		reference.TunnelId = stdproto.Uint32(id)
 	}
 
-	_, deleteErr := client.DeleteTunnel(operationCtx, reference)
+	_, deleteErr := client.DeleteTunnel(operationCtx, reference, grpc.WaitForReady(true))
 	if status.Code(deleteErr) == codes.NotFound {
 		return nil
 	}
