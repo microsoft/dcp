@@ -88,11 +88,9 @@ type LogicalContainerTunnelStatus struct {
 	State LogicalContainerTunnelState `json:"state"`
 	// ErrorMessage describes why the tunnel is not Ready, or why it failed.
 	ErrorMessage string `json:"errorMessage,omitempty"`
-	// ClientProxyAddresses are the listener addresses inside the container network.
-	// +listType=set
-	ClientProxyAddresses []string `json:"clientProxyAddresses,omitempty"`
-	// ClientProxyPort is the listener port inside the container network.
-	ClientProxyPort int32 `json:"clientProxyPort,omitempty"`
+	// ClientProxyAddresses are the listener addresses inside the container network and their individual ports.
+	// +listType=atomic
+	ClientProxyAddresses []ServiceAddress `json:"clientProxyAddresses,omitempty"`
 	// Timestamp records the last tunnel status change.
 	Timestamp metav1.MicroTime `json:"timestamp"`
 }

@@ -6459,27 +6459,19 @@ func schema_microsoft_dcp_api_v2_LogicalContainerTunnelStatus(ref common.Referen
 					"clientProxyAddresses": {
 						VendorExtensible: spec.VendorExtensible{
 							Extensions: spec.Extensions{
-								"x-kubernetes-list-type": "set",
+								"x-kubernetes-list-type": "atomic",
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "ClientProxyAddresses are the listener addresses inside the container network.",
+							Description: "ClientProxyAddresses are the listener addresses inside the container network and their individual ports.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
 									SchemaProps: spec.SchemaProps{
-										Type:   []string{"string"},
-										Format: "",
+										Ref: ref(v2.ServiceAddress{}.OpenAPIModelName()),
 									},
 								},
 							},
-						},
-					},
-					"clientProxyPort": {
-						SchemaProps: spec.SchemaProps{
-							Description: "ClientProxyPort is the listener port inside the container network.",
-							Type:        []string{"integer"},
-							Format:      "int32",
 						},
 					},
 					"timestamp": {
@@ -6493,7 +6485,7 @@ func schema_microsoft_dcp_api_v2_LogicalContainerTunnelStatus(ref common.Referen
 			},
 		},
 		Dependencies: []string{
-			metav1.MicroTime{}.OpenAPIModelName()},
+			v2.ServiceAddress{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
 	}
 }
 

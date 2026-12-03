@@ -1238,12 +1238,9 @@ func handleLogicalTunnelProxyRunning(
 			continue
 		}
 
-		var addresses []apiv2.ServiceAddress
-		for _, address := range record.status.ClientProxyAddresses {
-			addresses = append(addresses, apiv2.ServiceAddress{Address: address, Port: record.status.ClientProxyPort})
+		desired[logicalPortResourceName(proxy, tunnel.Name)] = apiv2.ServiceEndpointSpec{
+			ServiceRef: tunnel.ClientServiceRef, Addresses: slices.Clone(record.status.ClientProxyAddresses),
 		}
-
-		desired[logicalPortResourceName(proxy, tunnel.Name)] = apiv2.ServiceEndpointSpec{ServiceRef: tunnel.ClientServiceRef, Addresses: addresses}
 	}
 
 	if endpointErr := syncOwnedServiceEndpoints(ctx, r.Client, r.NoCacheClient, proxy, logicalTunnelProxyOwnerUIDField, &data.unobservedChildren, desired); endpointErr != nil {
@@ -1519,7 +1516,9 @@ func (r *LogicalContainerTunnelProxyReconciler) attemptLogicalTunnelPreparation(
 	slices.Sort(addresses)
 
 	record.status.TunnelID = prepared.GetTunnelRef().GetTunnelId()
-	record.status.ClientProxyAddresses, record.status.ClientProxyPort = slices.Compact(addresses), prepared.GetClientProxyPort()
+	record.status.ClientProxyAddresses = usvc_slices.Map[apiv2.ServiceAddress](slices.Compact(addresses), func(address string) apiv2.ServiceAddress {
+		return apiv2.ServiceAddress{Address: address, Port: prepared.GetClientProxyPort()}
+	})
 	record.attempts = 0
 
 	return nil

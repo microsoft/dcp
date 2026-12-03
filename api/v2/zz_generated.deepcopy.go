@@ -910,7 +910,7 @@ func (in *LogicalContainerTunnelStatus) DeepCopyInto(out *LogicalContainerTunnel
 	*out = *in
 	if in.ClientProxyAddresses != nil {
 		in, out := &in.ClientProxyAddresses, &out.ClientProxyAddresses
-		*out = make([]string, len(*in))
+		*out = make([]ServiceAddress, len(*in))
 		copy(*out, *in)
 	}
 	in.Timestamp.DeepCopyInto(&out.Timestamp)
