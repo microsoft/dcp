@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"os/exec"
 	"reflect"
 	"slices"
@@ -671,13 +672,13 @@ func (r *LogicalContainerTunnelProxyReconciler) launchLogicalTunnelServer(
 func (r *LogicalContainerTunnelProxyReconciler) startLogicalTunnelServer(
 	ctx context.Context, launch logicalTunnelServerLaunch, log logr.Logger,
 ) (logicalTunnelServer, string) {
-	stdoutFile, stdoutErr := usvc_io.CreateNewTempFile(fmt.Sprintf("logical-tunnel_out_%s", launch.proxyUID), osutil.PermissionOnlyOwnerReadWrite)
+	stdoutFile, stdoutErr := usvc_io.CreateNewFile(filepath.Join(r.config.BuildContextDir, fmt.Sprintf("logical-tunnel_out_%s", launch.proxyUID)), osutil.PermissionOnlyOwnerReadWrite)
 	if stdoutErr != nil {
 		log.Error(stdoutErr, "Failed to create tunnel server stdout file")
 		return logicalTunnelServer{}, fmt.Sprintf("Failed to create tunnel server stdout file: %v", stdoutErr)
 	}
 
-	stderrFile, stderrErr := usvc_io.CreateNewTempFile(fmt.Sprintf("logical-tunnel_err_%s", launch.proxyUID), osutil.PermissionOnlyOwnerReadWrite)
+	stderrFile, stderrErr := usvc_io.CreateNewFile(filepath.Join(r.config.BuildContextDir, fmt.Sprintf("logical-tunnel_err_%s", launch.proxyUID)), osutil.PermissionOnlyOwnerReadWrite)
 	if stderrErr != nil {
 		log.Error(stderrErr, "Failed to create tunnel server stderr file")
 		if cleanupErr := closeAndRemoveServerProxyOutputFiles(stdoutFile, nil); cleanupErr != nil {
@@ -791,11 +792,9 @@ func (r *LogicalContainerTunnelProxyReconciler) abortLogicalTunnelServerStartup(
 		log.Error(stopErr, "Failed to stop tunnel server after startup failure", "PID", run.handle.Pid)
 		return server, failure
 	}
-	if cleanupErr := closeAndRemoveServerProxyOutputFiles(stdoutFile, stderrFile); cleanupErr != nil {
-		log.Error(cleanupErr, "Failed to remove tunnel server output files")
-	}
 
-	return logicalTunnelServer{}, failure
+	// Releasing the stopped server removes its output and retries removal failures.
+	return logicalTunnelServer{run: run, exited: true, stdout: stdoutFile, stderr: stderrFile}, failure
 }
 
 // logicalTunnelServerExited releases the exited process's output handles and records unexpected exits.

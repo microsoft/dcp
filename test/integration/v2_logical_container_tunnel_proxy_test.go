@@ -232,6 +232,9 @@ func TestV2LogicalContainerTunnelProxyLifecycle(t *testing.T) {
 	require.Contains(t, hostServer.Cmd.Args, "--control-security-stdin")
 	require.NotContains(t, hostServer.Cmd.Args, "--control-security-file")
 	serverOutput := []string{hostServer.Cmd.Stdout.(*os.File).Name(), hostServer.Cmd.Stderr.(*os.File).Name()}
+	for _, path := range serverOutput {
+		require.Equal(t, environment.SessionFolder, filepath.Dir(path), "server output must be created in the build context directory")
+	}
 	require.Len(t, container.Spec.Container.CreateFiles, 1)
 	require.Len(t, container.Spec.Container.CreateFiles[0].Entries, 1)
 	clientSecurityPath := container.Spec.Container.CreateFiles[0].Entries[0].Source
@@ -733,8 +736,44 @@ func TestV2LogicalContainerTunnelProxyFollowsDeletedContainerOutcome(t *testing.
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, held)
 }
 
+// Verifies that LogicalContainerTunnelProxy reports FailedToStart when its host server does not report control readiness
+// in time, and that releasing the stopped server removes its output.
+func TestV2LogicalContainerTunnelProxyServerStartupTimeout(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	server, environment, proxy := startLogicalTunnelApplication(t, ctx, TestEnvironmentOptions{
+		ConfigureLogicalTunnelProxy: func(config *controllers.LogicalContainerTunnelProxyReconcilerConfig) {
+			config.ControlStartupTimeout = time.Second
+		},
+	})
+	installLogicalTunnelServer(t, ctx, environment, logicalTunnelServerBehavior{withholdReadiness: true})
+	require.NoError(t, server.Client.Create(ctx, proxy))
+	failed := waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+		return current.Status.Phase == apiv2.LogicalContainerTunnelProxyPhaseFailed &&
+			tunnelProxyReadyReason(current) == apiv2.LogicalContainerTunnelProxyReasonFailedToStart, nil
+	})
+	require.Contains(t, apimeta.FindStatusCondition(failed.Status.Conditions, string(apiv2.ConditionReady)).Message,
+		"The host tunnel server did not become ready")
+	executable, pathErr := dcppaths.GetDcpExePath()
+	require.NoError(t, pathErr)
+	executions := environment.TestProcessExecutor.FindAll([]string{executable, "tunnel-server"}, "", nil)
+	require.Len(t, executions, 1)
+	serverPID := int64(executions[0].PID)
+	waitLogicalTunnelServerStopped(t, ctx, environment, &serverPID)
+	serverOutput := []string{executions[0].Cmd.Stdout.(*os.File).Name(), executions[0].Cmd.Stderr.(*os.File).Name()}
+	require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, true, func(context.Context) (bool, error) {
+		for _, path := range serverOutput {
+			if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+				return false, nil
+			}
+		}
+		return true, nil
+	}), "releasing the stopped server must remove its output")
+}
+
 // Verifies that deleting a LogicalContainerTunnelProxy while its host server has not reported control readiness
-// cancels startup instead of waiting for the startup timeout, stops the server, and does not report FailedToStart.
+// cancels startup instead of waiting for the startup timeout, stops the server, removes its output, and does not report FailedToStart.
 func TestV2LogicalContainerTunnelProxyDeletionCancelsServerStartup(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -759,6 +798,7 @@ func TestV2LogicalContainerTunnelProxyDeletionCancelsServerStartup(t *testing.T)
 	executions := environment.TestProcessExecutor.FindAll([]string{executable, "tunnel-server"}, "", nil)
 	require.Len(t, executions, 1)
 	serverPID := int64(executions[0].PID)
+	serverOutput := []string{executions[0].Cmd.Stdout.(*os.File).Name(), executions[0].Cmd.Stderr.(*os.File).Name()}
 	require.NoError(t, server.Client.Delete(ctx, proxy))
 	released := waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
 		return slices.Equal(current.Finalizers, []string{hold}), nil
@@ -766,6 +806,9 @@ func TestV2LogicalContainerTunnelProxyDeletionCancelsServerStartup(t *testing.T)
 	require.NotEqual(t, apiv2.LogicalContainerTunnelProxyPhaseFailed, released.Status.Phase)
 	require.NotEqual(t, apiv2.LogicalContainerTunnelProxyReasonFailedToStart, tunnelProxyReadyReason(released))
 	waitLogicalTunnelServerStopped(t, ctx, environment, &serverPID)
+	for _, path := range serverOutput {
+		require.NoFileExists(t, path, "deletion must remove the cancelled server's output")
+	}
 	require.NoError(t, retryOnConflictEx(ctx, server.Client, proxy.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalContainerTunnelProxy) error {
 		current.Finalizers = nil
 		return server.Client.Update(updateCtx, current)
