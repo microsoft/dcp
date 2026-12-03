@@ -43,6 +43,10 @@ func observeProjectProcesses(executor process.Executor, status *apiv2.ProjectCom
 				continue
 			}
 			current := data.processes[handle]
+			if current.Phase == apiv2.ProjectDebugProcessExited {
+				// A confirmed exit is final; inspecting again could observe an unrelated process reusing the PID.
+				continue
+			}
 			runningErr := executor.CheckProcessRunning(handle)
 			switch {
 			case runningErr == nil:

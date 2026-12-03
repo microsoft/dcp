@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime/pprof"
@@ -49,7 +50,7 @@ func TestTarOperationsReleaseReaderWorkers(t *testing.T) {
 	require.NoError(t, openErr)
 	require.NoError(t, reader.Close())
 	writer := usvc_io.NewTarWriter()
-	require.NoError(t, writer.CopyDirectory(ctx, root, "adapter", 0, 0, nil))
+	require.NoError(t, writer.CopyDirectory(ctx, root, "adapter", 0, 0, nil, osutil.DefaultUmaskBitmask))
 	require.NoError(t, writer.Close())
 	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(context.Context) (bool, error) {
 		return countWorkers() <= initial, nil
@@ -78,45 +79,55 @@ func TestTarArchiveSourceVerification(t *testing.T) {
 	require.ErrorContains(t, changedErr, "SHA256 mismatch")
 }
 
-// Verifies that TarWriter.CopyDirectory streams nested files and empty directories with
-// preserved permissions and caller-selected ownership.
+// Verifies that TarWriter.CopyDirectory streams nested files and empty directories with caller-selected ownership,
+// and derives permissions from the umask instead of copying private source permissions.
 func TestTarDirectoryContents(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, 0)
-	defer cancel()
-	root := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(root, "bin", "empty"), 0755))
-	require.NoError(t, usvc_io.WriteFile(filepath.Join(root, "bin", "adapter"), []byte("binary"), 0755))
-	require.NoError(t, usvc_io.WriteFile(filepath.Join(root, "dependency.dll"), []byte("dependency"), 0644))
-	writer := usvc_io.NewTarWriter()
-	require.NoError(t, writer.CopyDirectory(ctx, root, "opt/adapter", 1000, 1001, nil))
-	buffer, finalizeErr := writer.Buffer()
-	require.NoError(t, finalizeErr)
-	reader := tar.NewReader(buffer)
-	headers := make(map[string]*tar.Header)
-	contents := make(map[string]string)
-	for {
-		header, nextErr := reader.Next()
-		if errors.Is(nextErr, io.EOF) {
-			break
+	for _, testCase := range []struct {
+		umask     fs.FileMode
+		directory int64
+		file      int64
+	}{
+		{umask: osutil.DefaultUmaskBitmask, directory: 0755, file: 0644},
+		{umask: 077, directory: 0700, file: 0600},
+	} {
+		ctx, cancel := testutil.GetTestContext(t, 0)
+		defer cancel()
+		root := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(root, "bin", "empty"), 0700))
+		require.NoError(t, usvc_io.WriteFile(filepath.Join(root, "bin", "adapter"), []byte("binary"), 0700))
+		require.NoError(t, usvc_io.WriteFile(filepath.Join(root, "dependency.dll"), []byte("dependency"), 0600))
+		writer := usvc_io.NewTarWriter()
+		require.NoError(t, writer.CopyDirectory(ctx, root, "opt/adapter", 1000, 1001, nil, testCase.umask))
+		buffer, finalizeErr := writer.Buffer()
+		require.NoError(t, finalizeErr)
+		reader := tar.NewReader(buffer)
+		headers := make(map[string]*tar.Header)
+		contents := make(map[string]string)
+		for {
+			header, nextErr := reader.Next()
+			if errors.Is(nextErr, io.EOF) {
+				break
+			}
+			require.NoError(t, nextErr)
+			payload, readErr := io.ReadAll(reader)
+			require.NoError(t, readErr)
+			headers[header.Name], contents[header.Name] = header, string(payload)
+			require.Equal(t, 1000, header.Uid)
+			require.Equal(t, 1001, header.Gid)
 		}
-		require.NoError(t, nextErr)
-		payload, readErr := io.ReadAll(reader)
-		require.NoError(t, readErr)
-		headers[header.Name], contents[header.Name] = header, string(payload)
-		require.Equal(t, 1000, header.Uid)
-		require.Equal(t, 1001, header.Gid)
-	}
-	require.Equal(t, "binary", contents["opt/adapter/bin/adapter"])
-	require.Equal(t, "dependency", contents["opt/adapter/dependency.dll"])
-	require.Equal(t, byte(tar.TypeDir), headers["opt/adapter/bin/empty"].Typeflag)
-	if !osutil.IsWindows() {
-		require.EqualValues(t, 0755, headers["opt/adapter/bin/adapter"].Mode)
+		require.Equal(t, "binary", contents["opt/adapter/bin/adapter"])
+		require.Equal(t, "dependency", contents["opt/adapter/dependency.dll"])
+		require.Equal(t, byte(tar.TypeDir), headers["opt/adapter/bin/empty"].Typeflag)
+		require.Equal(t, testCase.directory, headers["opt/adapter/bin"].Mode&0777, "umask %o", testCase.umask)
+		require.Equal(t, testCase.directory, headers["opt/adapter/bin/empty"].Mode&0777, "umask %o", testCase.umask)
+		require.Equal(t, testCase.file, headers["opt/adapter/bin/adapter"].Mode&0777, "umask %o", testCase.umask)
+		require.Equal(t, testCase.file, headers["opt/adapter/dependency.dll"].Mode&0777, "umask %o", testCase.umask)
 	}
 }
 
-// Verifies that executable-file declarations add execute bits only to selected tar entries,
-// preserve source permissions, and reject invalid, missing, directory, or symlink paths.
+// Verifies that executable-file declarations make only selected tar entries executable without modifying sources,
+// and reject invalid, missing, directory, or symlink paths.
 func TestTarDirectoryExecutableFiles(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range []string{"selected", "missing", "directory", "escape", "absolute", "Windows-path", "symlink", "symlink-parent"} {
@@ -152,7 +163,7 @@ func TestTarDirectoryExecutableFiles(t *testing.T) {
 				require.NoError(t, os.Symlink("bin", filepath.Join(root, "link")))
 				name = "link/adapter"
 			}
-			stream := usvc_io.OpenDirectoryTar(ctx, root, "adapter", 0, 0, []string{name})
+			stream := usvc_io.OpenDirectoryTar(ctx, root, "adapter", 0, 0, []string{name}, osutil.DefaultUmaskBitmask)
 			archive, readErr := io.ReadAll(stream)
 			closeErr := stream.Close()
 			if scenario != "selected" {
@@ -171,7 +182,7 @@ func TestTarDirectoryExecutableFiles(t *testing.T) {
 				}
 				require.NoError(t, nextErr)
 				if header.Name == "adapter/bin/adapter" {
-					require.EqualValues(t, before.Mode().Perm()|0111, header.Mode)
+					require.EqualValues(t, 0755, header.Mode)
 					found = true
 				} else if header.Typeflag == tar.TypeReg {
 					require.Zero(t, header.Mode&0111)
@@ -219,7 +230,7 @@ func TestTarDirectorySymlinks(t *testing.T) {
 			}
 			require.NoError(t, os.Symlink(target, filepath.Join(root, "bin", "link")))
 			writer := usvc_io.NewTarWriter()
-			copyErr := writer.CopyDirectory(ctx, root, "adapter", 0, 0, nil)
+			copyErr := writer.CopyDirectory(ctx, root, "adapter", 0, 0, nil, osutil.DefaultUmaskBitmask)
 			if scenario != "internal" && scenario != "composed-internal" {
 				require.ErrorContains(t, copyErr, "must be relative and remain within")
 				require.NoError(t, writer.Close())

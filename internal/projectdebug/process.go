@@ -41,9 +41,7 @@ func (writer *projectDebugStatusWriter) registerProcess(
 		session := &project.GetProjectStatus().Debug.Sessions[index]
 		if snapshot != nil {
 			for _, existing := range session.Processes {
-				if existing.ID == snapshot.ID || (existing.Attached == snapshot.Attached && existing.PID != nil && snapshot.PID != nil && existing.ContainerID == snapshot.ContainerID &&
-					!existing.IdentityTimestamp.IsZero() && osutil.MicroEqual(existing.IdentityTimestamp, snapshot.IdentityTimestamp) &&
-					*existing.PID == *snapshot.PID) {
+				if sameProcessRegistration(existing, *snapshot) {
 					return nil
 				}
 			}
@@ -65,6 +63,23 @@ func (writer *projectDebugStatusWriter) registerProcess(
 		}
 		return nil
 	})
+}
+
+// sameProcessRegistration reports whether a new registration repeats an existing report of the same process.
+// Registrations with captured identities match on that identity, so a reused PID remains a separate process; reports
+// without one, including all container targets, match on every adapter-reported detail.
+func sameProcessRegistration(existing, registration apiv2.ProjectDebugProcessStatus) bool {
+	if existing.ID == registration.ID {
+		return true
+	}
+	if existing.Attached != registration.Attached || existing.ContainerID != registration.ContainerID ||
+		(existing.PID == nil) != (registration.PID == nil) || (existing.PID != nil && *existing.PID != *registration.PID) {
+		return false
+	}
+	if existing.IdentityTimestamp.IsZero() || registration.IdentityTimestamp.IsZero() {
+		return existing.IdentityTimestamp.IsZero() && registration.IdentityTimestamp.IsZero() && existing.Name == registration.Name
+	}
+	return osutil.MicroEqual(existing.IdentityTimestamp, registration.IdentityTimestamp)
 }
 
 func (runtime *projectDebugRuntime) observeProcessMessage(project apiv2.ProjectObject, sessionID string, message dap.Message) error {

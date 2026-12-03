@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	usvc_io "github.com/microsoft/dcp/pkg/io"
+	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
@@ -50,7 +51,7 @@ func TestTarDirectoryJunctions(t *testing.T) {
 				createJunction(t, filepath.Join(source, "dependency"), outside)
 			}
 			writer := usvc_io.NewTarWriter()
-			copyErr := writer.CopyDirectory(ctx, source, "adapter", 0, 0, nil)
+			copyErr := writer.CopyDirectory(ctx, source, "adapter", 0, 0, nil, osutil.DefaultUmaskBitmask)
 			if scenario == "within-source" {
 				require.ErrorContains(t, copyErr, "unsupported directory entry")
 				require.NoError(t, writer.Close())

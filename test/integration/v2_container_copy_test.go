@@ -6,11 +6,15 @@
 package integration_test
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,8 +25,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
-	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/containers"
@@ -41,49 +43,68 @@ type archiveCopyOrchestrator struct {
 	copies     atomic.Int32
 }
 
-// Verifies that PhysicalContainer never deletes a directory supplied incorrectly as a tar source,
-// including after copy failure, initial stop, and deletion before preparation.
-func TestV2PhysicalContainerCopyCleanupPreservesDirectories(t *testing.T) {
+// Verifies that PhysicalContainer directory copies apply the declared default owner, group and umask, and that an
+// omitted umask yields 0755 directories and 0644 files regardless of private source permissions.
+func TestV2PhysicalContainerDirectoryCopyOwnershipAndPermissions(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"copy-failure", "early-stop", "delete"} {
-		t.Run(scenario, func(t *testing.T) {
-			t.Parallel()
-			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-			t.Cleanup(cancel)
-			server, _, startErr := StartTestEnvironment(t, ctx, PhysicalContainerController|PhysicalContainerImageController,
-				t.Name(), t.TempDir())
-			require.NoError(t, startErr)
-			namespace := createV2ExecNamespace(t, ctx, server.Client, "v2-copy-directory-"+scenario)
-			image := &apiv2.PhysicalContainerImage{ObjectMeta: metav1.ObjectMeta{Name: "image", Namespace: namespace.Name},
-				Spec: apiv2.PhysicalContainerImageSpec{Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name + "-image"}}}
-			require.NoError(t, server.Client.Create(ctx, image))
-			source := t.TempDir()
-			resource := &apiv2.PhysicalContainer{ObjectMeta: metav1.ObjectMeta{Name: "container", Namespace: namespace.Name},
-				Spec: apiv2.PhysicalContainerSpec{Stop: scenario == "early-stop", Container: &apiv2.PhysicalContainerConfig{
-					ImageRef: image.Name, ContainerName: namespace.Name,
-					CopyFiles: []apiv2.ContainerCopyFileContext{{Source: source, SHA256: strings.Repeat("0", 64), DeleteAfterCopy: true}},
-				}}}
-			require.NoError(t, server.Client.Create(ctx, resource))
-			if scenario == "copy-failure" {
-				failed := waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
-					return current.Status.Phase == apiv2.PhysicalContainerPhaseFailed, nil
-				})
-				require.Contains(t, failed.Status.Conditions[0].Message, "not a regular file")
-			} else if scenario == "early-stop" {
-				waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
-					for _, condition := range current.Status.Conditions {
-						if condition.Reason == string(apiv2.PhysicalContainerReasonStopRequested) {
-							return true, nil
-						}
-					}
-					return false, nil
-				})
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	t.Cleanup(cancel)
+	server, _, startErr := StartTestEnvironment(t, ctx, PhysicalContainerController|PhysicalContainerImageController, t.Name(), t.TempDir())
+	require.NoError(t, startErr)
+	namespace := createV2ExecNamespace(t, ctx, server.Client, "v2-copy-directory-ownership")
+	image := &apiv2.PhysicalContainerImage{ObjectMeta: metav1.ObjectMeta{Name: "image", Namespace: namespace.Name},
+		Spec: apiv2.PhysicalContainerImageSpec{Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name + "-image"}}}
+	require.NoError(t, server.Client.Create(ctx, image))
+	source := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(source, "private"), 0700))
+	require.NoError(t, usvc_io.WriteFile(filepath.Join(source, "private", "adapter.dll"), []byte("adapter"), 0600))
+	strictUmask := fs.FileMode(077)
+	resource := &apiv2.PhysicalContainer{ObjectMeta: metav1.ObjectMeta{Name: "container", Namespace: namespace.Name},
+		Spec: apiv2.PhysicalContainerSpec{Container: &apiv2.PhysicalContainerConfig{
+			ImageRef: image.Name, ContainerName: namespace.Name,
+			CopyFiles: []apiv2.ContainerCopyFileContext{
+				{Directory: source, Destination: "/opt/default", DefaultOwner: 1000, DefaultGroup: 1001},
+				{Directory: source, Destination: "/opt/strict", Umask: &strictUmask},
+			},
+		}}}
+	require.NoError(t, server.Client.Create(ctx, resource))
+	running := waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+		return current.Status.Phase == apiv2.PhysicalContainerPhaseRunning, nil
+	})
+	orchestrator := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
+	copied, copiedErr := orchestrator.GetCreatedFiles(running.Status.ContainerID)
+	require.NoError(t, copiedErr)
+	require.Len(t, copied, 2)
+	headers := make(map[string]*tar.Header)
+	for _, copy := range copied {
+		reader := tar.NewReader(bytes.NewReader(copy.Tar.Bytes()))
+		for {
+			header, nextErr := reader.Next()
+			if errors.Is(nextErr, io.EOF) {
+				break
 			}
-			require.NoError(t, server.Client.Delete(ctx, resource))
-			ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, resource)
-			require.DirExists(t, source)
-		})
+			require.NoError(t, nextErr)
+			headers[header.Name] = header
+		}
 	}
+	for _, expected := range []struct {
+		name       string
+		uid, gid   int
+		permission int64
+	}{
+		{name: "opt/default/private", uid: 1000, gid: 1001, permission: 0755},
+		{name: "opt/default/private/adapter.dll", uid: 1000, gid: 1001, permission: 0644},
+		{name: "opt/strict/private", permission: 0700},
+		{name: "opt/strict/private/adapter.dll", permission: 0600},
+	} {
+		header := headers[expected.name]
+		require.NotNil(t, header, expected.name)
+		require.Equal(t, expected.uid, header.Uid, expected.name)
+		require.Equal(t, expected.gid, header.Gid, expected.name)
+		require.Equal(t, expected.permission, header.Mode&0777, expected.name)
+	}
+	require.NoError(t, server.Client.Delete(ctx, resource))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, resource)
 }
 
 func (orchestrator *archiveCopyOrchestrator) CreateContainer(ctx context.Context, options containers.CreateContainerOptions) (string, error) {
@@ -109,12 +130,12 @@ func (orchestrator *archiveCopyOrchestrator) CopyFiles(ctx context.Context, opti
 	return orchestrator.ContainerOrchestrator.CopyFiles(ctx, options)
 }
 
-// Verifies that PhysicalContainer copies verified file and inline archives before startup, deletes opted-in sources
-// on success or terminal failure, and retains caller-owned sources and files that do not match the declared SHA256,
-// including a different file later written at an already-cleaned-up source path.
+// Verifies that PhysicalContainer copies verified file and inline archives before startup, fails for missing, mismatched,
+// or uncopyable archives without starting the container, skips copying when stop precedes creation, and never deletes
+// the caller-owned source archive.
 func TestV2PhysicalContainerCopyArchives(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"owned", "retained", "inline", "hash-failure", "copy-failure", "create-failure", "failure-retained", "early-stop", "already-gone", "replaced"} {
+	for _, scenario := range []string{"file", "inline", "hash-failure", "missing", "copy-failure", "create-failure", "early-stop"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -138,12 +159,13 @@ func TestV2PhysicalContainerCopyArchives(t *testing.T) {
 			source := filepath.Join(t.TempDir(), "copy.tar")
 			require.NoError(t, usvc_io.WriteFile(source, buffer.Bytes(), 0600))
 			hash := sha256.Sum256(buffer.Bytes())
-			copyContext := apiv2.ContainerCopyFileContext{Source: source, SHA256: fmt.Sprintf("%x", hash), DeleteAfterCopy: scenario != "retained" && scenario != "failure-retained"}
-			if scenario == "hash-failure" || scenario == "failure-retained" {
+			copyContext := apiv2.ContainerCopyFileContext{Source: source, SHA256: fmt.Sprintf("%x", hash)}
+			switch scenario {
+			case "hash-failure":
 				copyContext.SHA256 = strings.Repeat("0", 64)
-			} else if scenario == "already-gone" {
+			case "missing":
 				require.NoError(t, os.Remove(source))
-			} else if scenario == "inline" {
+			case "inline":
 				copyContext = apiv2.ContainerCopyFileContext{RawContents: base64.StdEncoding.EncodeToString(buffer.Bytes())}
 			}
 			resource := &apiv2.PhysicalContainer{ObjectMeta: metav1.ObjectMeta{Name: "container", Namespace: namespace.Name},
@@ -151,57 +173,38 @@ func TestV2PhysicalContainerCopyArchives(t *testing.T) {
 					ImageRef: image.Name, ContainerName: namespace.Name, CopyFiles: []apiv2.ContainerCopyFileContext{copyContext},
 				}}}
 			require.NoError(t, server.Client.Create(ctx, resource))
-			if scenario == "early-stop" {
-				waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(_ *apiv2.PhysicalContainer) (bool, error) {
-					_, statErr := os.Stat(source)
-					return os.IsNotExist(statErr), nil
-				})
+			phase := apiv2.PhysicalContainerPhaseRunning
+			switch scenario {
+			case "hash-failure", "missing", "copy-failure", "create-failure":
+				phase = apiv2.PhysicalContainerPhaseFailed
+			case "early-stop":
+				phase = apiv2.PhysicalContainerPhaseExited
+			}
+			observed := waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+				return current.Status.Phase == phase, nil
+			})
+			switch phase {
+			case apiv2.PhysicalContainerPhaseRunning:
+				require.EqualValues(t, 1, recording.copies.Load())
+				simulated := recording.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
+				copied, copiedErr := simulated.GetCreatedFiles(observed.Status.ContainerID)
+				require.NoError(t, copiedErr)
+				require.Len(t, copied, 1)
+				require.Equal(t, buffer.Bytes(), copied[0].Tar.Bytes())
+			case apiv2.PhysicalContainerPhaseExited:
 				require.Zero(t, recording.copies.Load())
-			} else {
-				phase := apiv2.PhysicalContainerPhaseRunning
-				if strings.HasSuffix(scenario, "-failure") || scenario == "failure-retained" || scenario == "already-gone" {
-					phase = apiv2.PhysicalContainerPhaseFailed
-				}
-				observed := waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
-					return current.Status.Phase == phase, nil
-				})
-				if phase == apiv2.PhysicalContainerPhaseRunning {
-					require.EqualValues(t, 1, recording.copies.Load())
-					simulated := recording.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
-					copied, copiedErr := simulated.GetCreatedFiles(observed.Status.ContainerID)
-					require.NoError(t, copiedErr)
-					require.Len(t, copied, 1)
-					require.Equal(t, buffer.Bytes(), copied[0].Tar.Bytes())
-				}
-			}
-			// A source that never matched its declared SHA256 is not provably the archive DCP was asked to clean up.
-			removed := copyContext.DeleteAfterCopy && scenario != "hash-failure"
-			if removed {
-				waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(_ *apiv2.PhysicalContainer) (bool, error) {
-					_, statErr := os.Stat(source)
-					return os.IsNotExist(statErr), nil
-				})
-			} else {
-				require.FileExists(t, source)
-			}
-			if scenario == "replaced" {
-				require.NoError(t, usvc_io.WriteFile(source, []byte("unrelated replacement"), 0600))
-				require.NoError(t, server.Client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
-				waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
-					return current.Status.Phase == apiv2.PhysicalContainerPhaseExited, nil
-				})
 			}
 			require.NoError(t, server.Client.Delete(ctx, resource))
 			ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, resource)
-			if !removed || scenario == "replaced" {
+			if scenario != "missing" && scenario != "inline" {
 				require.FileExists(t, source)
 			}
 		})
 	}
 }
 
-// Verifies that deletion settles an outstanding archive copy before removing its source,
-// and subsequent best-effort source deletion does not prevent the PhysicalContainer from disappearing.
+// Verifies that deleting a PhysicalContainer during an outstanding archive copy completes once the copy settles,
+// and leaves the caller-owned source archive in place.
 func TestV2PhysicalContainerDeletionSettlesArchiveCopy(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -229,7 +232,7 @@ func TestV2PhysicalContainerDeletionSettlesArchiveCopy(t *testing.T) {
 	hash := sha256.Sum256(buffer.Bytes())
 	resource := &apiv2.PhysicalContainer{ObjectMeta: metav1.ObjectMeta{Name: "container", Namespace: namespace.Name},
 		Spec: apiv2.PhysicalContainerSpec{Container: &apiv2.PhysicalContainerConfig{ImageRef: image.Name, ContainerName: namespace.Name,
-			CopyFiles: []apiv2.ContainerCopyFileContext{{Source: source, SHA256: fmt.Sprintf("%x", hash), DeleteAfterCopy: true}},
+			CopyFiles: []apiv2.ContainerCopyFileContext{{Source: source, SHA256: fmt.Sprintf("%x", hash)}},
 		}}}
 	require.NoError(t, server.Client.Create(ctx, resource))
 	select {
@@ -241,5 +244,5 @@ func TestV2PhysicalContainerDeletionSettlesArchiveCopy(t *testing.T) {
 	require.FileExists(t, source)
 	unblock()
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, resource)
-	require.NoFileExists(t, source)
+	require.FileExists(t, source)
 }

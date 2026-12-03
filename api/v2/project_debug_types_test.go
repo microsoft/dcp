@@ -7,6 +7,7 @@ package v2
 
 import (
 	"context"
+	"io/fs"
 	"testing"
 	"time"
 
@@ -76,6 +77,7 @@ func TestProjectContainerDebugAdapterValidation(t *testing.T) {
 	base := func() DebugAdapterConfig {
 		return DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}
 	}
+	validUmask, typedUmask := fs.FileMode(077), fs.ModeDir|022
 	withMode := func(mode DebugAdapterMode) DebugAdapterConfig {
 		config := base()
 		config.Mode = mode
@@ -89,6 +91,11 @@ func TestProjectContainerDebugAdapterValidation(t *testing.T) {
 		{name: "stdio", config: ContainerDebugAdapterConfig{DebugAdapterConfig: base()}},
 		{name: "executables", config: ContainerDebugAdapterConfig{DebugAdapterConfig: base(), ExecutableFiles: []string{"bin/adapter"}}},
 		{name: "escaping executable", config: ContainerDebugAdapterConfig{DebugAdapterConfig: base(), ExecutableFiles: []string{"../adapter"}}, field: "spec.debugAdapter.executableFiles[0]"},
+		{name: "ownership", config: ContainerDebugAdapterConfig{DebugAdapterConfig: base(), DefaultOwner: 1000, DefaultGroup: 1001}},
+		{name: "negative owner", config: ContainerDebugAdapterConfig{DebugAdapterConfig: base(), DefaultOwner: -1}, field: "spec.debugAdapter.defaultOwner"},
+		{name: "umask", config: ContainerDebugAdapterConfig{DebugAdapterConfig: base(), Umask: &validUmask}},
+		{name: "umask type bits", config: ContainerDebugAdapterConfig{DebugAdapterConfig: base(), Umask: &typedUmask}, field: "spec.debugAdapter.umask"},
+		{name: "negative group", config: ContainerDebugAdapterConfig{DebugAdapterConfig: base(), DefaultGroup: -1}, field: "spec.debugAdapter.defaultGroup"},
 		{name: "tcp default", config: ContainerDebugAdapterConfig{DebugAdapterConfig: withMode(DebugAdapterModeTCPConnect)}},
 		{name: "tcp explicit", config: ContainerDebugAdapterConfig{DebugAdapterConfig: withMode(DebugAdapterModeTCPConnect), TCP: &DebugAdapterTCPConfig{Port: 5678}}},
 		{name: "callback deferred", config: ContainerDebugAdapterConfig{DebugAdapterConfig: withMode(DebugAdapterModeTCPCallback)}, field: "spec.debugAdapter.mode"},

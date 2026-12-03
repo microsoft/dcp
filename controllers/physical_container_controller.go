@@ -345,9 +345,6 @@ func (r *PhysicalContainerReconciler) managePhysicalContainer(
 	}
 	initializer := getStateInitializer(physicalContainerDataInitializers, data.state, log)
 	change := initializer(ctx, r, container, data.state, data, log)
-	if !data.workInProgress && (container.Spec.Stop || physicalContainerArchiveCleanupRequired(data.state)) {
-		removeContainerCopySources(ctx, container.Spec.Container, log)
-	}
 	stateKey, _ := r.containerData.BorrowByNamespacedName(container.NamespacedName())
 	_ = r.containerData.Update(container.NamespacedName(), stateKey, data)
 	dataChange, delay, valid := data.applyTo(container)
@@ -1309,10 +1306,7 @@ func (r *PhysicalContainerReconciler) copyPhysicalContainerCreateFiles(
 	fileModTime time.Time,
 	log logr.Logger,
 ) {
-	defer func() {
-		removeContainerCopySources(ctx, container.Spec.Container, log)
-		r.queuePhysicalContainerDataResult(container, stateKey, data)
-	}()
+	defer r.queuePhysicalContainerDataResult(container, stateKey, data)
 	for _, createFileRequest := range container.Spec.Container.CreateFiles {
 		umask := osutil.DefaultUmaskBitmask
 		if createFileRequest.Umask != nil {
@@ -1347,7 +1341,12 @@ func (r *PhysicalContainerReconciler) copyPhysicalContainerCreateFiles(
 		var archive io.ReadCloser
 		var openErr error
 		if copyContext.Directory != "" {
-			archive = usvc_io.OpenDirectoryTar(ctx, copyContext.Directory, strings.TrimPrefix(path.Clean(destination), "/"), 0, 0, copyContext.ExecutableFiles)
+			umask := osutil.DefaultUmaskBitmask
+			if copyContext.Umask != nil {
+				umask = *copyContext.Umask
+			}
+			archive = usvc_io.OpenDirectoryTar(ctx, copyContext.Directory, strings.TrimPrefix(path.Clean(destination), "/"),
+				copyContext.DefaultOwner, copyContext.DefaultGroup, copyContext.ExecutableFiles, umask)
 			destination = "/"
 		} else if copyContext.Source != "" {
 			archive, openErr = usvc_io.OpenSHA256VerifiedFile(ctx, copyContext.Source, copyContext.SHA256)
@@ -1628,7 +1627,6 @@ func (r *PhysicalContainerReconciler) handleDeletionRequest(
 	log logr.Logger,
 ) (change objectChange, delay AdditionalReconciliationDelay) {
 	delay = StandardDelay
-	removeContainerCopySources(ctx, container.Spec.Container, log)
 	if data == nil {
 		defer logger.ReleaseResourceLog(container.GetResourceId())
 		return deleteFinalizer(container, physicalContainerFinalizer, log), delay

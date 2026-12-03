@@ -14,14 +14,20 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/microsoft/dcp/pkg/osutil"
 )
 
-// CopyDirectory writes a directory's contents beneath destination in the archive, preserving permissions.
+// CopyDirectory writes a directory's contents beneath destination in the archive. Source permissions are not copied:
+// directories receive osutil.DefaultFolderBitmask and files osutil.DefaultFileBitmask, each masked by umask.
 // Links in the source path itself are followed. Within the source, relative symlinks resolving inside it are
 // preserved; absolute, dangling or escaping symlinks, Windows junctions, and other special files are rejected.
-// executableFiles selects root-relative regular files that gain execute bits without modifying their sources.
-// uid and gid apply to every entry. The caller finalizes the archive with Close or Buffer.
-func (tw *TarWriter) CopyDirectory(ctx context.Context, source, destination string, uid, gid int32, executableFiles []string) (copyErr error) {
+// executableFiles selects root-relative regular files that receive osutil.DefaultFolderBitmask, masked by umask,
+// so they are executable. Sources are never modified. uid and gid apply to every entry. The caller finalizes the
+// archive with Close or Buffer.
+func (tw *TarWriter) CopyDirectory(
+	ctx context.Context, source, destination string, uid, gid int32, executableFiles []string, umask fs.FileMode,
+) (copyErr error) {
 	if cancellationErr := ctx.Err(); cancellationErr != nil {
 		return cancellationErr
 	}
@@ -96,16 +102,16 @@ func (tw *TarWriter) CopyDirectory(ctx context.Context, source, destination stri
 			}
 			return tw.WriteSymlink(name, archiveTarget, uid, gid, info.ModTime(), info.ModTime(), info.ModTime())
 		case info.IsDir():
-			return tw.WriteDir(name, uid, gid, info.Mode().Perm(), info.ModTime(), info.ModTime(), info.ModTime())
+			return tw.WriteDir(name, uid, gid, osutil.DefaultFolderBitmask&^umask, info.ModTime(), info.ModTime(), info.ModTime())
 		case info.Mode().IsRegular():
 			file, fileOpenErr := root.Open(filepath.FromSlash(relative))
 			if fileOpenErr != nil {
 				return fmt.Errorf("open directory entry %q: %w", current, fileOpenErr)
 			}
 			copyCtx, cancelCopy := context.WithCancel(ctx)
-			mode := info.Mode().Perm()
+			mode := osutil.DefaultFileBitmask &^ umask
 			if _, executable := executables[relative]; executable {
-				mode |= 0111
+				mode = osutil.DefaultFolderBitmask &^ umask
 			}
 			fileCopyErr := tw.CopyFile(NewContextReader(copyCtx, file, false), info.Size(), name, uid, gid, mode, info.ModTime(), info.ModTime(), info.ModTime())
 			cancelCopy()

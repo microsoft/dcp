@@ -942,6 +942,9 @@ func projectContainerSpec(resource *apiv2.ProjectContainer, data *projectContain
 			Directory:       resource.Spec.DebugAdapter.Directory,
 			Destination:     resource.Spec.DebugAdapter.GetContainerDirectory(),
 			ExecutableFiles: slices.Clone(resource.Spec.DebugAdapter.ExecutableFiles),
+			DefaultOwner:    resource.Spec.DebugAdapter.DefaultOwner,
+			DefaultGroup:    resource.Spec.DebugAdapter.DefaultGroup,
+			Umask:           resource.Spec.DebugAdapter.Umask,
 		})
 	}
 	entrypoint, command, env := desired.Entrypoint, desired.Command, desired.Env

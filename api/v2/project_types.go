@@ -6,6 +6,7 @@
 package v2
 
 import (
+	"io/fs"
 	"path"
 	"path/filepath"
 	"reflect"
@@ -118,6 +119,16 @@ type ContainerDebugAdapterConfig struct {
 	// Paths use forward slashes without "." or ".." components.
 	// +listType=atomic
 	ExecutableFiles []string `json:"executableFiles,omitempty"`
+	// The default UID applied to adapter files copied into the container.
+	// +optional
+	DefaultOwner int32 `json:"defaultOwner,omitempty"`
+	// The default GID applied to adapter files copied into the container.
+	// +optional
+	DefaultGroup int32 `json:"defaultGroup,omitempty"`
+	// Umask is removed from the default permissions (0777 for directories and executable files, 0666 for other files)
+	// of adapter files copied into the container, defaulting to 022.
+	// +optional
+	Umask *fs.FileMode `json:"umask,omitempty"`
 	// TCP configures the internal listener for tcp-connect adapters.
 	TCP *DebugAdapterTCPConfig `json:"tcp,omitempty"`
 }
@@ -213,6 +224,15 @@ func (config *ContainerDebugAdapterConfig) validate(configPath *field.Path) fiel
 	errorList = append(errorList, validateExecutableFiles(config.ExecutableFiles, configPath.Child("executableFiles"))...)
 	if config.ContainerDirectory != "" && (!path.IsAbs(config.ContainerDirectory) || strings.ContainsRune(config.ContainerDirectory, '\x00')) {
 		errorList = append(errorList, field.Invalid(configPath.Child("containerDirectory"), config.ContainerDirectory, "containerDirectory must be an absolute container path"))
+	}
+	if config.DefaultOwner < 0 {
+		errorList = append(errorList, field.Invalid(configPath.Child("defaultOwner"), config.DefaultOwner, "default owner must be a non-negative integer"))
+	}
+	if config.DefaultGroup < 0 {
+		errorList = append(errorList, field.Invalid(configPath.Child("defaultGroup"), config.DefaultGroup, "default group must be a non-negative integer"))
+	}
+	if config.Umask != nil && !(*config.Umask).IsRegular() {
+		errorList = append(errorList, field.Invalid(configPath.Child("umask"), *config.Umask, "umask must not include type bits"))
 	}
 	if config.EffectiveMode() == DebugAdapterModeTCPCallback {
 		errorList = append(errorList, field.Forbidden(configPath.Child("mode"), "container adapters do not support tcp-callback"))
@@ -340,7 +360,8 @@ type ProjectDebugSessionProgress struct {
 	ResourceTerminating bool `json:"resourceTerminating,omitempty"`
 	// DebuggeeExited records the adapter's exited event, not independently observed target termination.
 	DebuggeeExited bool `json:"debuggeeExited,omitempty"`
-	// DebuggeeExitCode is the exit code supplied in the adapter's exited event.
+	// DebuggeeExitCode is the exit code supplied in the adapter's exited event. Unsigned 32-bit codes keep their bit
+	// pattern; a missing or invalid code is reported as -1.
 	DebuggeeExitCode *int32 `json:"debuggeeExitCode,omitempty"`
 	// ClientDisconnected records that the client stream was lost or closed.
 	ClientDisconnected bool `json:"clientDisconnected,omitempty"`

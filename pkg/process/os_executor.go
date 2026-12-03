@@ -904,28 +904,21 @@ func (e *OSExecutor) WaitForProcessExit(ctx context.Context, handle ProcessHandl
 	if handleErr := handle.Validate(); handleErr != nil {
 		return handleErr
 	}
-	if contextErr := ctx.Err(); contextErr != nil {
-		return contextErr
-	}
 	watchCtx, cancelWatch := context.WithCancel(ctx)
 	defer cancelWatch()
 	stopLifetimeCancellation := context.AfterFunc(e.lifetimeCtx, cancelWatch)
 	defer stopLifetimeCancellation()
 	e.acquireLock()
-	tracked, found := e.procsWaiting[handle]
-	var waitable Waitable
-	if found {
-		waitable = tracked.waitable
-	}
-	trackable := waitable != nil
-	mustStartWaiting := trackable && !tracked.waitStarted
+	launched, found := e.procsWaiting[handle]
 	e.releaseLock()
-	if mustStartWaiting {
-		// An unstarted wait has not ended, so lock-time pruning cannot remove it before tryStartWaiting runs.
-		tracked, _ = e.tryStartWaiting(handle, waitable, waitReasonMonitoring)
-	}
-	if trackable {
-		return waitForTrackedProcessExit(watchCtx, handle.Pid, tracked, 0)
+	if found {
+		// A tracked process is waited on by its launcher; observers share that completion without starting or interpreting the wait.
+		select {
+		case <-watchCtx.Done():
+			return watchCtx.Err()
+		case <-launched.waitEndedCh:
+			return nil
+		}
 	}
 	timer := time.NewTimer(0)
 	defer timer.Stop()

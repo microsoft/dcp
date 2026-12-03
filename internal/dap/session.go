@@ -8,7 +8,10 @@ package dap
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sync"
+
+	"github.com/microsoft/dcp/pkg/process"
 )
 
 type ConnectionPhase int
@@ -128,13 +131,16 @@ func (tracker *sessionTracker) message(direction Direction, message Message) err
 				}
 			case "exited":
 				var body struct {
-					ExitCode *int32 `json:"exitCode"`
+					ExitCode *int64 `json:"exitCode"`
 				}
-				if decodeErr := json.Unmarshal(message["body"], &body); decodeErr != nil || body.ExitCode == nil {
-					return fmt.Errorf("invalid DAP exited event: exitCode is required and must fit int32")
+				exitCode := process.UnknownExitCode
+				if decodeErr := json.Unmarshal(message["body"], &body); decodeErr == nil && body.ExitCode != nil &&
+					*body.ExitCode >= math.MinInt32 && *body.ExitCode <= math.MaxUint32 {
+					// Windows reports unsigned exit codes such as 0xC0000005; the status keeps their 32-bit pattern.
+					exitCode = int32(uint32(*body.ExitCode))
 				}
 				if !state.DebuggeeExited {
-					state.DebuggeeExited, state.DebuggeeExitCode = true, body.ExitCode
+					state.DebuggeeExited, state.DebuggeeExitCode = true, &exitCode
 				}
 			}
 		}

@@ -26,7 +26,8 @@ import (
 )
 
 // Verifies that process registration deduplicates captured identities across API precision loss, preserves PID reuse,
-// isolates controller observations from session completion, and accepts late reports during stop.
+// merges repeated reports without a captured identity, isolates controller observations from session completion,
+// and accepts late reports during stop.
 func TestProjectDebugProcessFieldOwnership(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -77,6 +78,23 @@ func TestProjectDebugProcessFieldOwnership(t *testing.T) {
 	require.NoError(t, stoppingErr)
 	require.Len(t, stopping.GetProjectStatus().Debug.Sessions[0].Processes, 3)
 	require.True(t, stopping.GetProjectStatus().Debug.Sessions[0].ProcessTrackingUnconfirmed)
+	repeated := late.DeepCopy()
+	repeated.ID = "late-repeated"
+	merged, mergeErr := writer.registerProcess(ctx, project.NamespacedName(), project.UID, session.ID, repeated)
+	require.NoError(t, mergeErr)
+	require.Len(t, merged.GetProjectStatus().Debug.Sessions[0].Processes, 3)
+	containerTarget := &apiv2.ProjectDebugProcessStatus{ID: "container", PID: &pid, ContainerID: "container-id", Name: "target",
+		TrackingError: "Container-scoped target identity and liveness are unconfirmed."}
+	for _, id := range []string{"container", "container-repeated"} {
+		containerTarget.ID = id
+		_, containerErr := writer.registerProcess(ctx, project.NamespacedName(), project.UID, session.ID, containerTarget)
+		require.NoError(t, containerErr)
+	}
+	otherPID := pid + 1
+	containerTarget.ID, containerTarget.PID = "container-other", &otherPID
+	distinct, distinctErr := writer.registerProcess(ctx, project.NamespacedName(), project.UID, session.ID, containerTarget)
+	require.NoError(t, distinctErr)
+	require.Len(t, distinct.GetProjectStatus().Debug.Sessions[0].Processes, 5)
 	_, wrongUIDErr := writer.registerProcess(ctx, project.NamespacedName(), "replacement-uid", session.ID, late)
 	require.True(t, apierrors.IsConflict(wrongUIDErr))
 }

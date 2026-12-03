@@ -15,6 +15,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
@@ -152,6 +153,33 @@ func TestSessionTracksMonotonicObservations(t *testing.T) {
 	require.NoError(t, tracker.disconnect(false, "bridge closed adapter"))
 	require.True(t, tracker.state.AdapterDisconnected)
 	require.True(t, snapshots[len(snapshots)-1].StreamsConnected)
+}
+
+// Verifies that sessionTracker records exit codes from DAP exited events, keeps the bit pattern of unsigned
+// 32-bit codes, and records a missing or invalid code as unknown without failing the session.
+func TestSessionRecordsExitedEventExitCodes(t *testing.T) {
+	t.Parallel()
+	for _, testCase := range []struct {
+		name     string
+		body     string
+		expected int32
+	}{
+		{name: "signed", body: `{"exitCode":-5}`, expected: -5},
+		{name: "unsigned", body: `{"exitCode":3221225477}`, expected: -1073741819},
+		{name: "missing", body: `{}`, expected: process.UnknownExitCode},
+		{name: "out-of-range", body: `{"exitCode":4294967296}`, expected: process.UnknownExitCode},
+		{name: "invalid", body: `{"exitCode":"crashed"}`, expected: process.UnknownExitCode},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			tracker := &sessionTracker{publish: func(SessionState) error { return nil }}
+			require.NoError(t, tracker.message(AdapterToClient, Message{
+				"type": json.RawMessage(`"event"`), "event": json.RawMessage(`"exited"`), "body": json.RawMessage(testCase.body),
+			}))
+			require.True(t, tracker.state.DebuggeeExited)
+			require.Equal(t, testCase.expected, *tracker.state.DebuggeeExitCode)
+		})
+	}
 }
 
 // Verifies that Bridge answers a request refused by admission with a failed response correlated to the client's

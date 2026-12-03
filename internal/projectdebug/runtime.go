@@ -1073,7 +1073,9 @@ func debugAdapterEnvironment(config *apiv2.DebugAdapterConfig) []string {
 		}
 	}
 	for _, entry := range config.Env {
-		environment = append(environment, entry.Name+"="+entry.Value)
+		if !launchenv.IsSuppressedVar(entry.Name) {
+			environment = append(environment, entry.Name+"="+entry.Value)
+		}
 	}
 	return environment
 }

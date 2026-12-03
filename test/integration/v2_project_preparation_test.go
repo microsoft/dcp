@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"path/filepath"
 	"slices"
@@ -876,7 +877,7 @@ func TestV2ProjectContainerPinsEvaluatedSnapshotAcrossLostCreate(t *testing.T) {
 }
 
 // Verifies that ProjectContainer installs adapter files at the default or overridden destination before readiness,
-// applies declared execute bits, reports missing sources/files as preparation failures, and does not launch an adapter.
+// applies declared execute bits, ownership and umask, reports missing sources/files as preparation failures, and does not launch an adapter.
 func TestV2ProjectContainerAdapterDirectoryPreparation(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range []string{"default", "custom", "missing", "executable", "missing-executable"} {
@@ -902,6 +903,9 @@ func TestV2ProjectContainerAdapterDirectoryPreparation(t *testing.T) {
 				project.Spec.DebugAdapter.Directory = filepath.Join(source, "missing")
 			} else if scenario == "executable" {
 				project.Spec.DebugAdapter.ExecutableFiles = []string{"adapter"}
+				project.Spec.DebugAdapter.DefaultOwner, project.Spec.DebugAdapter.DefaultGroup = 1000, 1001
+				umask := fs.FileMode(027)
+				project.Spec.DebugAdapter.Umask = &umask
 			} else if scenario == "missing-executable" {
 				project.Spec.DebugAdapter.ExecutableFiles = []string{"missing"}
 			}
@@ -927,8 +931,10 @@ func TestV2ProjectContainerAdapterDirectoryPreparation(t *testing.T) {
 				require.Equal(t, source, physical.Spec.Container.CopyFiles[0].Directory)
 				require.Equal(t, destination, physical.Spec.Container.CopyFiles[0].Destination)
 				require.Equal(t, project.Spec.DebugAdapter.ExecutableFiles, physical.Spec.Container.CopyFiles[0].ExecutableFiles)
+				require.Equal(t, project.Spec.DebugAdapter.DefaultOwner, physical.Spec.Container.CopyFiles[0].DefaultOwner)
+				require.Equal(t, project.Spec.DebugAdapter.DefaultGroup, physical.Spec.Container.CopyFiles[0].DefaultGroup)
+				require.Equal(t, project.Spec.DebugAdapter.Umask, physical.Spec.Container.CopyFiles[0].Umask)
 				require.Empty(t, physical.Spec.Container.CopyFiles[0].Source)
-				require.False(t, physical.Spec.Container.CopyFiles[0].DeleteAfterCopy)
 				require.DirExists(t, source)
 
 				copied, copiedErr := containerOrchestrator.GetCreatedFiles(observed.Status.ContainerID)
@@ -944,7 +950,10 @@ func TestV2ProjectContainerAdapterDirectoryPreparation(t *testing.T) {
 					}
 					require.NoError(t, nextErr)
 					if header.Name == strings.TrimPrefix(destination, "/")+"/adapter" && scenario == "executable" {
-						require.EqualValues(t, 0111, header.Mode&0111)
+						// The declared umask 027 removes write for the group and all access for other users.
+						require.EqualValues(t, 0750, header.Mode&0777)
+						require.Equal(t, 1000, header.Uid)
+						require.Equal(t, 1001, header.Gid)
 						foundExecutable = true
 					}
 					if header.Name == strings.TrimPrefix(destination, "/")+"/dependency.dll" {

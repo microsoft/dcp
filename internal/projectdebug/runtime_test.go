@@ -19,6 +19,7 @@ import (
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	internaltest "github.com/microsoft/dcp/internal/testutil"
+	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
@@ -321,4 +322,21 @@ func TestRedialingAdapterConnectionCancelsBlockedReplay(t *testing.T) {
 			<-done
 		}
 	})
+}
+
+// Verifies that debugAdapterEnvironment removes DCP-only variables from both the inherited environment and
+// explicit adapter configuration while keeping other values.
+func TestDebugAdapterEnvironmentSuppressesDCPVariables(t *testing.T) {
+	t.Setenv("DCP_ADAPTER_ENV_TEST", "inherited")
+	t.Setenv("ADAPTER_ENV_TEST_INHERITED", "kept")
+	environment := debugAdapterEnvironment(&apiv2.DebugAdapterConfig{Env: []commonapi.EnvVar{
+		{Name: "DCP_SECURE_TOKEN", Value: "secret"},
+		{Name: "DEBUG_SESSION_PORT", Value: "1234"},
+		{Name: "ADAPTER_ENV_TEST_DECLARED", Value: "kept"},
+	}})
+	require.Contains(t, environment, "ADAPTER_ENV_TEST_INHERITED=kept")
+	require.Contains(t, environment, "ADAPTER_ENV_TEST_DECLARED=kept")
+	for _, entry := range environment {
+		require.NotRegexp(t, `^(?i)(DCP_|DEBUG_SESSION)`, entry)
+	}
 }

@@ -4471,7 +4471,7 @@ func schema_microsoft_dcp_api_v2_ContainerCopyFileContext(ref common.ReferenceCa
 					},
 					"directory": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Directory is an absolute host directory packaged as a tar stream during copy. Source permissions and relative internal symlinks are preserved; absolute, dangling or escaping links and junctions within the directory are rejected.",
+							Description: "Directory is an absolute host directory packaged as a tar stream during copy. Source ownership and permissions are not copied; DefaultOwner, DefaultGroup and Umask determine them. Relative internal symlinks are preserved; absolute, dangling or escaping links and junctions within the directory are rejected.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -4483,7 +4483,7 @@ func schema_microsoft_dcp_api_v2_ContainerCopyFileContext(ref common.ReferenceCa
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "ExecutableFiles lists regular files relative to Directory that gain execute permissions in the archive. Paths use forward slashes without \".\" or \"..\" components; source files are not modified.",
+							Description: "ExecutableFiles lists regular files relative to Directory that receive executable permissions in the archive. Paths use forward slashes without \".\" or \"..\" components; source files are not modified.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -4495,9 +4495,30 @@ func schema_microsoft_dcp_api_v2_ContainerCopyFileContext(ref common.ReferenceCa
 							},
 						},
 					},
+					"defaultOwner": {
+						SchemaProps: spec.SchemaProps{
+							Description: "The default UID applied to entries copied from Directory. Requires Directory.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"defaultGroup": {
+						SchemaProps: spec.SchemaProps{
+							Description: "The default GID applied to entries copied from Directory. Requires Directory.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"umask": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Umask is removed from the default permissions (0777 for directories and executable files, 0666 for other files) of entries copied from Directory, defaulting to 022. Requires Directory.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
 					"source": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Source is a host tar file. Mutually exclusive with Directory and RawContents.",
+							Description: "Source is a host tar file. Mutually exclusive with Directory and RawContents. DCP only reads Source during pre-start file copy and never deletes it; its producer owns the file and may remove it once the container's Ready condition reports a reason after CopyingFiles, the container reports a terminal phase, or the PhysicalContainer is deleted.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -4513,13 +4534,6 @@ func schema_microsoft_dcp_api_v2_ContainerCopyFileContext(ref common.ReferenceCa
 						SchemaProps: spec.SchemaProps{
 							Description: "RawContents contains a base64-encoded tar archive. Mutually exclusive with Directory and Source.",
 							Type:        []string{"string"},
-							Format:      "",
-						},
-					},
-					"deleteAfterCopy": {
-						SchemaProps: spec.SchemaProps{
-							Description: "DeleteAfterCopy deletes Source after copying or terminal failure, including stop/deletion. The file is retained while an operation is outstanding or a retry remains possible. DCP owns cleanup of Source until the container is deleted, so callers must not reuse the path before then; a file at Source that no longer matches SHA256 is left in place.",
-							Type:        []string{"boolean"},
 							Format:      "",
 						},
 					},
@@ -4621,6 +4635,27 @@ func schema_microsoft_dcp_api_v2_ContainerDebugAdapterConfig(ref common.Referenc
 									},
 								},
 							},
+						},
+					},
+					"defaultOwner": {
+						SchemaProps: spec.SchemaProps{
+							Description: "The default UID applied to adapter files copied into the container.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"defaultGroup": {
+						SchemaProps: spec.SchemaProps{
+							Description: "The default GID applied to adapter files copied into the container.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"umask": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Umask is removed from the default permissions (0777 for directories and executable files, 0666 for other files) of adapter files copied into the container, defaulting to 022.",
+							Type:        []string{"integer"},
+							Format:      "int64",
 						},
 					},
 					"tcp": {
@@ -10904,7 +10939,7 @@ func schema_microsoft_dcp_api_v2_ProjectDebugSessionProgress(ref common.Referenc
 					},
 					"debuggeeExitCode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "DebuggeeExitCode is the exit code supplied in the adapter's exited event.",
+							Description: "DebuggeeExitCode is the exit code supplied in the adapter's exited event. Unsigned 32-bit codes keep their bit pattern; a missing or invalid code is reported as -1.",
 							Type:        []string{"integer"},
 							Format:      "int32",
 						},
