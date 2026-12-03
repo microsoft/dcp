@@ -6451,7 +6451,7 @@ func schema_microsoft_dcp_api_v2_LogicalContainerTunnelStatus(ref common.Referen
 					},
 					"errorMessage": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ErrorMessage describes terminal preparation failure.",
+							Description: "ErrorMessage describes why the tunnel is not Ready, or why it failed.",
 							Type:        []string{"string"},
 							Format:      "",
 						},

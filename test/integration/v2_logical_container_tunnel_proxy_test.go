@@ -383,7 +383,7 @@ func TestV2LogicalContainerTunnelProxyFailsTunnelAfterPreparationAttempts(t *tes
 }
 
 // Verifies that LogicalContainerTunnelProxy keeps the runtime tunnel and its published listener when the server service
-// disappears, retrying a failed suspension of new streams, and that the same listener resumes forwarding to a replacement
+// disappears, reporting why the tunnel is not ready and retrying a failed suspension of new streams, and that the same listener resumes forwarding to a replacement
 // server service on a different port and republishes its endpoint.
 func TestV2LogicalContainerTunnelProxySuspendsAndResumesUnavailableTunnel(t *testing.T) {
 	t.Parallel()
@@ -434,6 +434,8 @@ func TestV2LogicalContainerTunnelProxySuspendsAndResumesUnavailableTunnel(t *tes
 	require.Equal(t, published.TunnelID, suspended.Status.TunnelStatuses[0].TunnelID)
 	require.Equal(t, published.ClientProxyPort, suspended.Status.TunnelStatuses[0].ClientProxyPort)
 	require.Equal(t, published.ClientProxyAddresses, suspended.Status.TunnelStatuses[0].ClientProxyAddresses)
+	require.Contains(t, suspended.Status.TunnelStatuses[0].ErrorMessage, "Tunnel services are unavailable",
+		"a NotReady tunnel must report why it is not ready")
 
 	port, portErr := networking.GetFreePort(commonapi.PortProtocolTCP, networking.IPv4LocalhostDefaultAddress, environment.Log)
 	require.NoError(t, portErr)
@@ -445,6 +447,7 @@ func TestV2LogicalContainerTunnelProxySuspendsAndResumesUnavailableTunnel(t *tes
 	})
 	require.Equal(t, published.TunnelID, resumed.Status.TunnelStatuses[0].TunnelID)
 	require.Equal(t, published.ClientProxyPort, resumed.Status.TunnelStatuses[0].ClientProxyPort, "the published listener must not change")
+	require.Empty(t, resumed.Status.TunnelStatuses[0].ErrorMessage)
 	accepting, found = environment.TunnelAccepting(published.TunnelID)
 	require.True(t, found)
 	require.True(t, accepting)
@@ -464,6 +467,26 @@ func TestV2LogicalContainerTunnelProxySuspendsAndResumesUnavailableTunnel(t *tes
 
 	require.NoError(t, server.Client.Delete(ctx, proxy))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, proxy)
+}
+
+// Verifies that LogicalContainerTunnelProxy keeps a tunnel whose client service is not Proxyless NotReady with that reason,
+// without preparing it or failing the running proxy pair.
+func TestV2LogicalContainerTunnelProxyReportsMisconfiguredClientService(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	server, environment, proxy := startLogicalTunnelApplication(t, ctx, TestEnvironmentOptions{})
+	proxied := &apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: "proxied-client", Namespace: proxy.Namespace}}
+	require.NoError(t, server.Client.Create(ctx, proxied))
+	proxy.Spec.Tunnels[0].ClientServiceRef = proxied.Name
+	require.NoError(t, server.Client.Create(ctx, proxy))
+	notReady := waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+		return len(current.Status.TunnelStatuses) == 1 && current.Status.TunnelStatuses[0].State == apiv2.LogicalContainerTunnelStateNotReady &&
+			strings.Contains(current.Status.TunnelStatuses[0].ErrorMessage, "tunnel client service must be Proxyless"), nil
+	})
+	require.Equal(t, apiv2.LogicalContainerTunnelProxyPhaseRunning, notReady.Status.Phase)
+	require.Zero(t, notReady.Status.TunnelStatuses[0].TunnelID)
+	require.False(t, environment.HasPreparedTunnel(proxy.Spec.Tunnels[0].Name))
 }
 
 type tunnelLostPreparationClient struct {

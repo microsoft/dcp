@@ -86,7 +86,7 @@ type LogicalContainerTunnelStatus struct {
 	TunnelID uint32 `json:"tunnelID,omitempty"`
 	// State describes listener availability.
 	State LogicalContainerTunnelState `json:"state"`
-	// ErrorMessage describes terminal preparation failure.
+	// ErrorMessage describes why the tunnel is not Ready, or why it failed.
 	ErrorMessage string `json:"errorMessage,omitempty"`
 	// ClientProxyAddresses are the listener addresses inside the container network.
 	// +listType=set
