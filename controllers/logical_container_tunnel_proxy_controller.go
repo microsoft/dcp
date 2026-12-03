@@ -12,8 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -49,6 +49,7 @@ import (
 	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/resiliency"
+	usvc_slices "github.com/microsoft/dcp/pkg/slices"
 )
 
 const (
@@ -163,7 +164,7 @@ func (r *LogicalContainerTunnelProxyReconciler) SetupWithManager(mgr ctrl.Manage
 				references = append(references, commonapi.AsNamespacedName(tunnel.ServerServiceRef, proxy.Namespace).String(),
 					commonapi.AsNamespacedName(tunnel.ClientServiceRef, proxy.Namespace).String())
 			}
-			return references
+			return usvc_slices.Unique(references)
 		},
 	} {
 		indexErr := mgr.GetFieldIndexer().IndexField(r.LifetimeCtx, &apiv2.LogicalContainerTunnelProxy{}, field, extractor)
