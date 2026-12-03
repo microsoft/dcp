@@ -23,6 +23,10 @@ import (
 	"github.com/microsoft/dcp/pkg/slices"
 )
 
+// TestContainerOrchestratorClient is a container orchestrator connected to the socket of a test container orchestrator.
+// The socket serves only RemoteContainerOrchestrator operations. Other operations return an error that wraps
+// errors.ErrUnsupported, so a controller host can use the client only if its controllers do not need
+// any container runtime resources (for example, in controller host lifecycle tests).
 type TestContainerOrchestratorClient struct {
 	log        logr.Logger
 	httpClient *http.Client
