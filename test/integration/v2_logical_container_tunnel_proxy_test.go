@@ -736,15 +736,20 @@ func TestV2LogicalContainerTunnelProxyFollowsDeletedContainerOutcome(t *testing.
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, held)
 }
 
-// Verifies that LogicalContainerTunnelProxy reports FailedToStart when its host server does not report control readiness
-// in time, and that releasing the stopped server removes its output.
+// Verifies that LogicalContainerTunnelProxy reports and logs FailedToStart when its host server does not report control
+// readiness in time, and that releasing the stopped server removes its output.
 func TestV2LogicalContainerTunnelProxyServerStartupTimeout(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
+	var startupFailureLogged atomic.Bool
 	server, environment, proxy := startLogicalTunnelApplication(t, ctx, TestEnvironmentOptions{
 		ConfigureLogicalTunnelProxy: func(config *controllers.LogicalContainerTunnelProxyReconcilerConfig) {
 			config.ControlStartupTimeout = time.Second
+		},
+		DecorateLogger: func(base logr.Logger) logr.Logger {
+			return logr.New(&stderrCaptureLogSink{inner: base.GetSink(), stderrFound: concurrency.NewValuePromise[string](),
+				errorLogged: func(message string) { startupFailureLogged.CompareAndSwap(false, message == "Tunnel server startup failed") }})
 		},
 	})
 	installLogicalTunnelServer(t, ctx, environment, logicalTunnelServerBehavior{withholdReadiness: true})
@@ -755,6 +760,7 @@ func TestV2LogicalContainerTunnelProxyServerStartupTimeout(t *testing.T) {
 	})
 	require.Contains(t, apimeta.FindStatusCondition(failed.Status.Conditions, string(apiv2.ConditionReady)).Message,
 		"The host tunnel server did not become ready")
+	require.True(t, startupFailureLogged.Load(), "a startup timeout must be logged as a startup failure")
 	executable, pathErr := dcppaths.GetDcpExePath()
 	require.NoError(t, pathErr)
 	executions := environment.TestProcessExecutor.FindAll([]string{executable, "tunnel-server"}, "", nil)
@@ -773,15 +779,21 @@ func TestV2LogicalContainerTunnelProxyServerStartupTimeout(t *testing.T) {
 }
 
 // Verifies that deleting a LogicalContainerTunnelProxy while its host server has not reported control readiness
-// cancels startup instead of waiting for the startup timeout, stops the server, removes its output, and does not report FailedToStart.
+// cancels startup instead of waiting for the startup timeout, stops the server, removes its output, and neither reports
+// nor logs a startup failure.
 func TestV2LogicalContainerTunnelProxyDeletionCancelsServerStartup(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
+	var startupFailureLogged atomic.Bool
 	server, environment, proxy := startLogicalTunnelApplication(t, ctx, TestEnvironmentOptions{
 		ConfigureLogicalTunnelProxy: func(config *controllers.LogicalContainerTunnelProxyReconcilerConfig) {
 			// The startup timeout outlasts the test context, so only cancellation can end the readiness wait.
 			config.ControlStartupTimeout = 10 * time.Minute
+		},
+		DecorateLogger: func(base logr.Logger) logr.Logger {
+			return logr.New(&stderrCaptureLogSink{inner: base.GetSink(), stderrFound: concurrency.NewValuePromise[string](),
+				errorLogged: func(message string) { startupFailureLogged.CompareAndSwap(false, message == "Tunnel server startup failed") }})
 		},
 	})
 	installLogicalTunnelServer(t, ctx, environment, logicalTunnelServerBehavior{withholdReadiness: true})
@@ -809,6 +821,7 @@ func TestV2LogicalContainerTunnelProxyDeletionCancelsServerStartup(t *testing.T)
 	for _, path := range serverOutput {
 		require.NoFileExists(t, path, "deletion must remove the cancelled server's output")
 	}
+	require.False(t, startupFailureLogged.Load(), "cancelled startup must not be logged as a startup failure")
 	require.NoError(t, retryOnConflictEx(ctx, server.Client, proxy.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalContainerTunnelProxy) error {
 		current.Finalizers = nil
 		return server.Client.Update(updateCtx, current)

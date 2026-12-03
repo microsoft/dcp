@@ -672,6 +672,11 @@ func (r *LogicalContainerTunnelProxyReconciler) launchLogicalTunnelServer(
 func (r *LogicalContainerTunnelProxyReconciler) startLogicalTunnelServer(
 	ctx context.Context, launch logicalTunnelServerLaunch, log logr.Logger,
 ) (logicalTunnelServer, string) {
+	// A launch cancelled while queued must not start a server; whoever cancelled it does not apply a startup failure.
+	if ctx.Err() != nil {
+		return logicalTunnelServer{}, ""
+	}
+
 	stdoutFile, stdoutErr := usvc_io.CreateNewFile(filepath.Join(r.config.BuildContextDir, fmt.Sprintf("logical-tunnel_out_%s", launch.proxyUID)), osutil.PermissionOnlyOwnerReadWrite)
 	if stdoutErr != nil {
 		log.Error(stdoutErr, "Failed to create tunnel server stdout file")
@@ -734,7 +739,7 @@ func (r *LogicalContainerTunnelProxyReconciler) startLogicalTunnelServer(
 
 	connection, startupErr := r.connectLogicalTunnelServer(ctx, run, stdoutFile.Name(), launch.security)
 	if startupErr != nil {
-		return r.abortLogicalTunnelServerStartup(server, startupErr, log)
+		return r.abortLogicalTunnelServerStartup(ctx, server, startupErr, log)
 	}
 
 	server.connection = connection
@@ -773,7 +778,7 @@ func (r *LogicalContainerTunnelProxyReconciler) connectLogicalTunnelServer(
 // abortLogicalTunnelServerStartup logs a failed startup, stops the server, and removes its output.
 // The returned server retains the process only when stopping it failed.
 func (r *LogicalContainerTunnelProxyReconciler) abortLogicalTunnelServerStartup(
-	server logicalTunnelServer, startupErr error, log logr.Logger,
+	ctx context.Context, server logicalTunnelServer, startupErr error, log logr.Logger,
 ) (logicalTunnelServer, string) {
 	run, stdoutFile, stderrFile := server.run, server.stdout, server.stderr
 
@@ -782,7 +787,9 @@ func (r *LogicalContainerTunnelProxyReconciler) abortLogicalTunnelServerStartup(
 		failure = fmt.Sprintf("%s %s", tunnelBackingExitMessage("Host server process", &exit.exitCode), failure)
 	}
 
-	if stderrExcerpt := readBoundedServerProxyStderr(stderrFile.Name()); stderrExcerpt != "" {
+	if ctx.Err() != nil {
+		log.V(1).Info("Tunnel server startup cancelled", "Error", startupErr.Error())
+	} else if stderrExcerpt := readBoundedServerProxyStderr(stderrFile.Name()); stderrExcerpt != "" {
 		log.Error(startupErr, "Tunnel server startup failed", "ServerStderr", stderrExcerpt)
 	} else {
 		log.Error(startupErr, "Tunnel server startup failed")

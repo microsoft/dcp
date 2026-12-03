@@ -6406,6 +6406,8 @@ func TestTunnelProxyConfigReadTimeoutRecoversAndInvalidPortFails(t *testing.T) {
 type stderrCaptureLogSink struct {
 	inner       logr.LogSink
 	stderrFound *concurrency.ValuePromise[string]
+	// errorLogged, if set, receives the message of every Error-level log entry.
+	errorLogged func(string)
 }
 
 func (s *stderrCaptureLogSink) Init(info logr.RuntimeInfo) {
@@ -6428,6 +6430,9 @@ func (s *stderrCaptureLogSink) Info(level int, msg string, keysAndValues ...any)
 }
 
 func (s *stderrCaptureLogSink) Error(err error, msg string, keysAndValues ...any) {
+	if s.errorLogged != nil {
+		s.errorLogged(msg)
+	}
 	for idx := 0; idx+1 < len(keysAndValues); idx += 2 {
 		if key, ok := keysAndValues[idx].(string); ok && key == "ServerStderr" {
 			if val, valOK := keysAndValues[idx+1].(string); valOK && val != "" {
@@ -6445,7 +6450,7 @@ func (s *stderrCaptureLogSink) WithValues(keysAndValues ...any) logr.LogSink {
 	if s.inner != nil {
 		nextInner = s.inner.WithValues(keysAndValues...)
 	}
-	return &stderrCaptureLogSink{inner: nextInner, stderrFound: s.stderrFound}
+	return &stderrCaptureLogSink{inner: nextInner, stderrFound: s.stderrFound, errorLogged: s.errorLogged}
 }
 
 func (s *stderrCaptureLogSink) WithName(name string) logr.LogSink {
@@ -6453,7 +6458,7 @@ func (s *stderrCaptureLogSink) WithName(name string) logr.LogSink {
 	if s.inner != nil {
 		nextInner = s.inner.WithName(name)
 	}
-	return &stderrCaptureLogSink{inner: nextInner, stderrFound: s.stderrFound}
+	return &stderrCaptureLogSink{inner: nextInner, stderrFound: s.stderrFound, errorLogged: s.errorLogged}
 }
 
 // Verifies that server-proxy output files are removed when a running proxy is deleted,
