@@ -60,6 +60,7 @@ type TestEnvironmentOptions struct {
 	ReconciliationTiming            *controllers.ReconciliationTiming
 	DecoratePhysicalProcessExecutor func(process.Executor) process.Executor
 	ConfigureTunnelProxy            func(*controllers.ContainerNetworkTunnelProxyReconcilerConfig)
+	ConfigureLogicalTunnelProxy     func(*controllers.LogicalContainerTunnelProxyReconcilerConfig)
 	DecorateTunnelProxyClient       func(ctrl_client.Client) ctrl_client.Client
 	DecorateTunnelProxyAPIReader    func(ctrl_client.Reader) ctrl_client.Reader
 	DecorateAPIClient               func(ctrl_client.Client) ctrl_client.Client
@@ -68,11 +69,12 @@ type TestEnvironmentOptions struct {
 	DecorateContainerOrchestrator   func(containers.ContainerOrchestrator, *statestore.Store) containers.ContainerOrchestrator
 	// DecorateAPIReader wraps the uncached API reader of one controller. It is called once for each included controller
 	// among LogicalContainer, LogicalContainerNetwork, LogicalProcess, PhysicalContainerImage, PhysicalContainer,
-	// PhysicalContainerExec, and LogicalContainerExec. Return the reader unchanged to leave a controller undecorated,
-	// and return the same decorator instance for controllers that must share decorator state.
+	// PhysicalContainerExec, LogicalContainerExec, and LogicalContainerTunnelProxy. Return the reader unchanged to leave
+	// a controller undecorated, and return the same decorator instance for controllers that must share decorator state.
 	// Returning nil fails the environment startup.
-	DecorateAPIReader         func(IncludedController, ctrl_client.Reader) ctrl_client.Reader
-	CreateLogicalServiceProxy proxy.ProxyFactory
+	DecorateAPIReader           func(IncludedController, ctrl_client.Reader) ctrl_client.Reader
+	CreateLogicalServiceProxy   proxy.ProxyFactory
+	DecorateTunnelControlClient func(dcptunproto.TunnelControlClient) dcptunproto.TunnelControlClient
 	// ConfigureCacheInformers registers handlers before the manager starts.
 	ConfigureCacheInformers func(context.Context, ctrl_cache.Informers) error
 }
@@ -143,6 +145,9 @@ func StartTestEnvironmentWithOptions(
 	inclCtrl |= NamespaceController
 	if inclCtrl&ContainerNetworkTunnelProxyController != 0 {
 		inclCtrl |= PhysicalContainerImageController | PhysicalContainerController | PhysicalContainerNetworkController
+	}
+	if inclCtrl&LogicalContainerTunnelProxyController != 0 {
+		inclCtrl |= PhysicalContainerImageController | PhysicalContainerController | PhysicalContainerNetworkController | LogicalContainerNetworkController
 	}
 
 	sessionFolder, sessionFolderErr := testutil.CreateTestSessionDir()
@@ -360,6 +365,7 @@ func StartTestEnvironmentWithOptions(
 	for _, controller := range []IncludedController{
 		LogicalContainerController, LogicalContainerNetworkController, LogicalProcessController, PhysicalContainerImageController,
 		PhysicalContainerController, PhysicalContainerExecController, LogicalContainerExecController, ProjectController,
+		LogicalContainerTunnelProxyController,
 	} {
 		if inclCtrl&controller == 0 {
 			continue
@@ -617,6 +623,17 @@ func StartTestEnvironmentWithOptions(
 	}
 
 	var tcc *ctrl_testutil.TestTunnelControlClient
+	var tunnelControlClient dcptunproto.TunnelControlClient
+	if inclCtrl&(ContainerNetworkTunnelProxyController|LogicalContainerTunnelProxyController) != 0 {
+		tcc = ctrl_testutil.NewTestTunnelControlClient()
+		tunnelControlClient = tcc
+		if options.DecorateTunnelControlClient != nil {
+			tunnelControlClient = options.DecorateTunnelControlClient(tunnelControlClient)
+			if tunnelControlClient == nil {
+				return nil, nil, fmt.Errorf("tunnel control client decorator returned nil")
+			}
+		}
+	}
 
 	if inclCtrl&ContainerNetworkTunnelProxyController != 0 {
 		tunnelProxyClient := mgr.GetClient()
@@ -626,11 +643,10 @@ func StartTestEnvironmentWithOptions(
 				return nil, nil, fmt.Errorf("tunnel proxy API client decorator returned nil")
 			}
 		}
-		tcc = ctrl_testutil.NewTestTunnelControlClient()
 		tprOpts := controllers.ContainerNetworkTunnelProxyReconcilerConfig{
 			ProcessExecutor:              pex,
 			BuildContextDir:              sessionFolder,
-			MakeTunnelControlClient:      func(_ grpc.ClientConnInterface) dcptunproto.TunnelControlClient { return tcc },
+			MakeTunnelControlClient:      func(_ grpc.ClientConnInterface) dcptunproto.TunnelControlClient { return tunnelControlClient },
 			MaxTunnelPreparationAttempts: 2,
 			// Keeps the shutdown drain well within the time shutdownTestEnvironment waits for test environment shutdown.
 			WorkQueueDrainTimeout: 5 * time.Second,
@@ -645,7 +661,6 @@ func StartTestEnvironmentWithOptions(
 				return nil, nil, fmt.Errorf("tunnel proxy API reader decorator returned nil")
 			}
 		}
-
 		tunnelProxyR := controllers.NewContainerNetworkTunnelProxyReconciler(
 			ctx,
 			tunnelProxyClient,
@@ -655,6 +670,24 @@ func StartTestEnvironmentWithOptions(
 		)
 		if err = tunnelProxyR.SetupWithManager(mgr, instanceTag+"-ContainerNetworkTunnelProxyReconciler"); err != nil {
 			return nil, nil, fmt.Errorf("failed to initialize ContainerNetworkTunnelProxy reconciler: %w", err)
+		}
+	}
+
+	if inclCtrl&LogicalContainerTunnelProxyController != 0 {
+		logicalTunnelConfig := controllers.LogicalContainerTunnelProxyReconcilerConfig{
+			ProcessExecutor: pex, BuildContextDir: sessionFolder, MaxTunnelPreparationAttempts: 2,
+			MakeTunnelControlClient: func(_ grpc.ClientConnInterface) dcptunproto.TunnelControlClient { return tunnelControlClient },
+		}
+		if options.ConfigureLogicalTunnelProxy != nil {
+			options.ConfigureLogicalTunnelProxy(&logicalTunnelConfig)
+		}
+		logicalTunnelR := controllers.NewLogicalContainerTunnelProxyReconciler(
+			ctx, mgr.GetClient(), controllerAPIReaders[LogicalContainerTunnelProxyController], log.WithName("LogicalContainerTunnelProxyReconciler"), logicalTunnelConfig)
+		if timingErr := logicalTunnelR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure LogicalContainerTunnelProxy reconciliation timing: %w", timingErr)
+		}
+		if setupErr := logicalTunnelR.SetupWithManager(mgr, instanceTag+"-LogicalContainerTunnelProxyReconciler"); setupErr != nil {
+			return nil, nil, fmt.Errorf("initialize LogicalContainerTunnelProxy reconciler: %w", setupErr)
 		}
 	}
 

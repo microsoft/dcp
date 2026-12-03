@@ -215,20 +215,7 @@ func (r *PhysicalContainerImageReconciler) Reconcile(ctx context.Context, req ct
 	}
 	getSucceededCounter.Add(ctx, 1)
 	log = log.WithValues(logger.RESOURCE_LOG_STREAM_ID, image.GetResourceId())
-	if owner := metav1.GetControllerOf(&image); owner != nil &&
-		owner.APIVersion == apiv2.GroupVersion.String() && (owner.Kind == "LogicalContainer" || owner.Kind == "ProjectContainer") && owner.UID != "" {
-		logicalOwner := &apiv2.LogicalContainer{ObjectMeta: metav1.ObjectMeta{UID: owner.UID}}
-		ownerStream := logicalOwner.GetResourceId()
-		if owner.Kind == "ProjectContainer" {
-			ownerStream = (&apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{UID: owner.UID}}).GetResourceId()
-		}
-		forwardedLog, forwardErr := logger.WithAdditionalResourceStream(log, ownerStream)
-		if forwardErr != nil {
-			log.Error(forwardErr, "Failed to attach owner system log stream")
-		} else {
-			log = forwardedLog
-		}
-	}
+	log = withOwnerResourceLog(log, &image, r.Scheme())
 
 	r.imageData.RunDeferredOps(req.NamespacedName, &image)
 	stateKey, data := r.imageData.BorrowByNamespacedName(image.NamespacedName())

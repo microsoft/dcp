@@ -61,6 +61,7 @@ const (
 	LogicalContainerExecController
 	LogicalServiceController
 	ProjectController
+	LogicalContainerTunnelProxyController
 	NoControllers  IncludedController = 0
 	AllControllers IncludedController = ^NoControllers
 )
