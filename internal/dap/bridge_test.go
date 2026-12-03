@@ -193,6 +193,29 @@ func TestBridgeRemapsBidirectionalRequests(t *testing.T) {
 	require.NoError(t, <-done)
 }
 
+// Verifies that Bridge forwards adapter responses and events that carry zero or missing sequence numbers,
+// renumbering them and restoring the client's request correlation.
+func TestBridgeForwardsUnnumberedAdapterMessages(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	client, adapter, done := bridgeEndpoints(t, ctx, time.Second, nil)
+	require.NoError(t, client.WriteMessage(testRequest(5, "initialize")))
+	forwarded, readErr := adapter.ReadMessage()
+	require.NoError(t, readErr)
+	require.NoError(t, adapter.WriteMessage(testResponse(0, forwarded.number("seq"), "initialize")))
+	response, responseErr := client.ReadMessage()
+	require.NoError(t, responseErr)
+	require.EqualValues(t, 1, response.number("seq"))
+	require.EqualValues(t, 5, response.number("request_seq"))
+	require.NoError(t, adapter.WriteMessage(Message{"type": json.RawMessage(`"event"`), "event": json.RawMessage(`"initialized"`)}))
+	event, eventErr := client.ReadMessage()
+	require.NoError(t, eventErr)
+	require.EqualValues(t, 2, event.number("seq"))
+	require.NoError(t, adapter.Close())
+	require.NoError(t, <-done)
+}
+
 // Verifies that Bridge translates progress and cancellation request references in both directions,
 // preserves opaque IDs, and retains request mappings until their out-of-order responses arrive.
 func TestBridgeRemapsProgressAndCancellation(t *testing.T) {

@@ -85,18 +85,13 @@ func ReadMessage(reader *bufio.Reader) (Message, error) {
 	if decodeErr := json.Unmarshal(payload, &message); decodeErr != nil {
 		return nil, fmt.Errorf("decode DAP message: %w", decodeErr)
 	}
-	if message.number("seq") <= 0 {
-		return nil, fmt.Errorf("invalid DAP sequence number")
-	}
+	// Sequence numbers are not validated, forwarded messages are renumbered.
 	switch message.text("type") {
 	case "request":
 		if message.text("command") == "" {
 			return nil, fmt.Errorf("missing DAP command")
 		}
 	case "response":
-		if message.number("request_seq") <= 0 {
-			return nil, fmt.Errorf("invalid DAP response correlation")
-		}
 	case "event":
 		if message.text("event") == "" {
 			return nil, fmt.Errorf("missing DAP event")
