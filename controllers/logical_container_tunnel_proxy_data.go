@@ -215,6 +215,7 @@ var logicalTunnelProxyProjections = physicalResourceProjectionTable[logicalTunne
 		logicalTunnelProxyStopping: {phase: apiv2.LogicalContainerTunnelProxyPhaseRunning, conditionStatus: metav1.ConditionFalse, conditionReason: apiv2.LogicalContainerTunnelProxyReasonStopping},
 		logicalTunnelProxyExited:   {phase: apiv2.LogicalContainerTunnelProxyPhaseExited, conditionStatus: metav1.ConditionFalse, conditionReason: apiv2.LogicalContainerTunnelProxyReasonCompleted},
 		logicalTunnelProxyFailed:   {phase: apiv2.LogicalContainerTunnelProxyPhaseFailed, conditionStatus: metav1.ConditionFalse, conditionReason: apiv2.LogicalContainerTunnelProxyReasonFailedToStart},
-		logicalTunnelProxyUnknown:  {phase: apiv2.LogicalContainerTunnelProxyPhaseUnknown, conditionStatus: metav1.ConditionFalse, conditionReason: apiv2.LogicalContainerTunnelProxyReasonLookupFailed},
+		logicalTunnelProxyUnknown: {phase: apiv2.LogicalContainerTunnelProxyPhaseUnknown, conditionStatus: metav1.ConditionFalse,
+			conditionReason: apiv2.LogicalContainerTunnelProxyReasonLookupFailed, requeue: true, requeueDelay: LongDelay},
 	},
 }

@@ -229,6 +229,7 @@ func TestPhysicalResourceProjections(t *testing.T) {
 	assertPhysicalResourceProjections(t, logicalProcessProjections)
 	assertPhysicalResourceProjections(t, physicalContainerExecProjections)
 	assertPhysicalResourceProjections(t, logicalContainerExecProjections)
+	assertPhysicalResourceProjections(t, logicalTunnelProxyProjections)
 	resolveProjection, valid := physicalContainerProjections.project(physicalContainerStateResolve)
 	require.True(t, valid)
 	require.Equal(t, apiv2.PhysicalContainerPhasePending, resolveProjection.phase)
@@ -262,6 +263,10 @@ func TestPhysicalResourceProjections(t *testing.T) {
 	require.True(t, processMissingFound)
 	require.Equal(t, apiv2.LogicalProcessPhaseFailed, processMissing.phase)
 	require.False(t, processMissing.requeue)
+	tunnelUnknown, tunnelUnknownFound := logicalTunnelProxyProjections.project(logicalTunnelProxyUnknown)
+	require.True(t, tunnelUnknownFound)
+	require.True(t, tunnelUnknown.requeue)
+	require.Equal(t, LongDelay, tunnelUnknown.requeueDelay)
 }
 
 // Verifies that every projected normal state has a reconciliation handler.
@@ -285,6 +290,9 @@ func TestV2ProjectedStatesHaveHandlers(t *testing.T) {
 	}
 	for state := range logicalProcessProjections.projections {
 		require.Contains(t, logicalProcessDataHandlers, state)
+	}
+	for state := range logicalTunnelProxyProjections.projections {
+		require.Contains(t, logicalTunnelProxyHandlers, state)
 	}
 }
 
