@@ -377,8 +377,9 @@ type dcpProcessOptions struct {
 	extraEnv []string
 }
 
-// startDcpProcess runs DCP with the given arguments in a new session folder, and collects the DCP stdout and stderr
-// until the test closes their readers. The process is killed when the test ends, if it is still running.
+// startDcpProcess runs DCP with the given arguments, in a new session folder and with no extensions, and collects
+// the DCP stdout and stderr until the test closes their readers. The process is killed when the test ends,
+// if it is still running.
 func startDcpProcess(t *testing.T, name string, args []string, opts dcpProcessOptions) *dcpProcess {
 	t.Helper()
 
@@ -389,6 +390,7 @@ func startDcpProcess(t *testing.T, name string, args []string, opts dcpProcessOp
 	sessionFolder, sessionFolderErr := os.MkdirTemp(testutil.TestTempDir(), "dcp-sigpipe-session-")
 	require.NoError(t, sessionFolderErr)
 	t.Cleanup(func() { _ = os.RemoveAll(sessionFolder) })
+	extensionsFolder := t.TempDir()
 
 	stdoutRead, stdoutWrite, stdoutPipeErr := os.Pipe()
 	require.NoError(t, stdoutPipeErr)
@@ -403,7 +405,7 @@ func startDcpProcess(t *testing.T, name string, args []string, opts dcpProcessOp
 
 	// Do not use exec.CommandContext(): it kills the process on context cancellation, preventing cleanup.
 	command := exec.Command(dcpPath, args...)
-	command.Env = dcpProcessEnv(sessionFolder, opts.extraEnv)
+	command.Env = dcpProcessEnv(sessionFolder, extensionsFolder, opts.extraEnv)
 	command.Stdout = stdoutWrite
 	command.Stderr = stderrWrite
 	require.NoError(t, command.Start())
@@ -442,9 +444,11 @@ func startDcpProcess(t *testing.T, name string, args []string, opts dcpProcessOp
 }
 
 // dcpProcessEnv returns the environment for a DCP process run by a test: the test process environment with the given
-// session folder, a state store in that folder, and the extra variables. Variables that would keep DCP from removing
-// its session folder, or from writing its console logs to stderr, or that set a workload ID, are not inherited.
-func dcpProcessEnv(sessionFolder string, extraEnv []string) []string {
+// session folder, a state store in that folder, the given extensions folder, and the extra variables.
+// The extensions folder replaces any inherited one, so that DCP does not load extensions installed on the machine.
+// Variables that would keep DCP from removing its session folder, or from writing its console logs to stderr,
+// or that set a workload ID, are not inherited.
+func dcpProcessEnv(sessionFolder string, extensionsFolder string, extraEnv []string) []string {
 	env := slices.DeleteFunc(os.Environ(), func(entry string) bool {
 		return strings.HasPrefix(entry, usvc_io.DCP_PRESERVE_EXECUTABLE_LOGS+"=") ||
 			strings.HasPrefix(entry, logger.DCP_LOG_SOCKET+"=") ||
@@ -453,6 +457,7 @@ func dcpProcessEnv(sessionFolder string, extraEnv []string) []string {
 	env = append(env,
 		fmt.Sprintf("%s=%s", usvc_io.DCP_SESSION_FOLDER, sessionFolder),
 		fmt.Sprintf("%s=%s", statestore.DCP_STATE_STORE_PATH, filepath.Join(sessionFolder, "state.sqlite3")),
+		fmt.Sprintf("%s=%s", dcppaths.DcpExtensionsPathEnv, extensionsFolder),
 	)
 	return append(env, extraEnv...)
 }

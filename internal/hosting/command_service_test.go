@@ -398,7 +398,9 @@ func Test_CommandService_ReportsExitWhileDescendantHoldsStderr(t *testing.T) {
 	cmd := exec.Command(delayPath, "--delay=10m", "--child-spec=1", "--hold-pipe", "--ready-file="+readyPath)
 
 	executor := newStartReportingExecutor()
-	defer executor.Dispose()
+	// Registered before the cleanup that kills the delay child, so that it runs after it (cleanups run in reverse order).
+	// On Windows, disposing the executor terminates the child asynchronously, and killing a terminating process fails.
+	t.Cleanup(executor.Dispose)
 	svc := NewCommandService(
 		commandServiceTestName,
 		cmd,
@@ -462,6 +464,8 @@ func Test_CommandService_ReportsExitWhileStderrForwardingIsBlocked(t *testing.T)
 }
 
 // startReportingExecutor is an OS process executor that reports the result of every process start.
+// When it is disposed, it stops the processes that it started, and their descendants, if they are still running,
+// so that a failing test does not leave them behind.
 type startReportingExecutor struct {
 	process.Executor
 	started chan processStartResult
@@ -487,7 +491,13 @@ func (e *startReportingExecutor) StartProcess(
 	creationFlags process.ProcessCreationFlag,
 	sysCreateProcess process.SysCreateProcessFunc,
 ) (process.ProcessHandle, func(), error) {
-	handle, startWaitForProcessExit, startErr := e.Executor.StartProcess(ctx, cmd, exitHandler, creationFlags, sysCreateProcess)
+	handle, startWaitForProcessExit, startErr := e.Executor.StartProcess(
+		ctx,
+		cmd,
+		exitHandler,
+		creationFlags|process.CreationFlagEnsureKillOnDispose,
+		sysCreateProcess,
+	)
 	e.started <- processStartResult{handle: handle, err: startErr}
 	return handle, startWaitForProcessExit, startErr
 }
