@@ -1420,7 +1420,7 @@ func (r *LogicalContainerTunnelProxyReconciler) reconcileLogicalTunnel(
 	ctx context.Context, client dcptunproto.TunnelControlClient, proxy *apiv2.LogicalContainerTunnelProxy,
 	tunnel apiv2.LogicalContainerTunnel, record *logicalTunnelRecord, log logr.Logger,
 ) objectChange {
-	server, serverErr := r.tunnelServices(ctx, proxy, tunnel)
+	server, serverErr := r.resolveTunnelServerAddress(ctx, proxy, tunnel)
 	reason := ""
 	if serverErr != nil {
 		reason = fmt.Sprintf("Tunnel services are unavailable: %v", serverErr)
@@ -1584,7 +1584,9 @@ func deleteLogicalTunnel(ctx context.Context, client dcptunproto.TunnelControlCl
 	return deleteErr
 }
 
-func (r *LogicalContainerTunnelProxyReconciler) tunnelServices(
+// resolveTunnelServerAddress returns the host service address the tunnel forwards new streams to, or an error describing
+// why the tunnel's services cannot be used.
+func (r *LogicalContainerTunnelProxyReconciler) resolveTunnelServerAddress(
 	ctx context.Context, proxy *apiv2.LogicalContainerTunnelProxy, tunnel apiv2.LogicalContainerTunnel,
 ) (apiv2.ServiceAddress, error) {
 	server, client := &apiv2.LogicalService{}, &apiv2.LogicalService{}
