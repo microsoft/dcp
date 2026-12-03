@@ -739,6 +739,7 @@ func TestV2PhysicalContainerImageControllerBuildsImage(t *testing.T) {
 	require.Contains(t, inspectedImages[0].Tags, "v2-pci-built-target-image")
 }
 
+// Verifies that PhysicalContainerImage reuses matching build inputs and rebuilds changed inputs.
 func TestV2PhysicalContainerImageControllerReusesBuildOutputWhenInputsMatch(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)

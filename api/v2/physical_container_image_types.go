@@ -136,7 +136,8 @@ type PhysicalContainerImageStatus struct {
 	// StderrFile is the captured pull/build standard-error path.
 	StderrFile string `json:"stderrFile,omitempty"`
 
-	// LogsComplete indicates that no further pull or build output is expected.
+	// LogsComplete indicates that acquisition has settled: no further pull or build output is expected,
+	// and the image no longer reads its build context. It is not reset once set.
 	LogsComplete bool `json:"logsComplete,omitempty"`
 
 	// Phase summarizes whether the image is available.

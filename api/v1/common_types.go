@@ -17,9 +17,6 @@ import (
 	"github.com/microsoft/dcp/pkg/commonapi"
 )
 
-// EnvVar represents an environment variable present in a Container or Executable.
-// Aliased to the shared type so that other packages can construct environment variables
-// without depending on a specific API version.
 type EnvVar = commonapi.EnvVar
 
 // To get consistent output from gob encoders, we need to introduce types in
