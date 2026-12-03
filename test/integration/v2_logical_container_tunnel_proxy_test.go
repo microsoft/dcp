@@ -380,6 +380,9 @@ func TestV2LogicalContainerTunnelProxyFailsTunnelAfterPreparationAttempts(t *tes
 	require.Contains(t, failed.Status.TunnelStatuses[0].ErrorMessage, "after 2 attempts")
 	require.Contains(t, failed.Status.TunnelStatuses[0].ErrorMessage, "injected tunnel preparation failure")
 	require.Equal(t, uint32(2), boundary.attempts.Load())
+	endpointName := types.NamespacedName{Namespace: proxy.Namespace, Name: "logical-" + string(failed.UID) + "-http"}
+	endpointErr := server.Client.Get(ctx, endpointName, &apiv2.ServiceEndpoint{})
+	require.True(t, apierrors.IsNotFound(endpointErr), "a failed tunnel must not publish its endpoint: %v", endpointErr)
 }
 
 // Verifies that LogicalContainerTunnelProxy keeps the runtime tunnel and its published listener when the server service
@@ -469,24 +472,42 @@ func TestV2LogicalContainerTunnelProxySuspendsAndResumesUnavailableTunnel(t *tes
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, proxy)
 }
 
-// Verifies that LogicalContainerTunnelProxy keeps a tunnel whose client service is not Proxyless NotReady with that reason,
-// without preparing it or failing the running proxy pair.
-func TestV2LogicalContainerTunnelProxyReportsMisconfiguredClientService(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-	server, environment, proxy := startLogicalTunnelApplication(t, ctx, TestEnvironmentOptions{})
-	proxied := &apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: "proxied-client", Namespace: proxy.Namespace}}
-	require.NoError(t, server.Client.Create(ctx, proxied))
-	proxy.Spec.Tunnels[0].ClientServiceRef = proxied.Name
-	require.NoError(t, server.Client.Create(ctx, proxy))
-	notReady := waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
-		return len(current.Status.TunnelStatuses) == 1 && current.Status.TunnelStatuses[0].State == apiv2.LogicalContainerTunnelStateNotReady &&
-			strings.Contains(current.Status.TunnelStatuses[0].ErrorMessage, "tunnel client service must be Proxyless"), nil
-	})
-	require.Equal(t, apiv2.LogicalContainerTunnelProxyPhaseRunning, notReady.Status.Phase)
-	require.Zero(t, notReady.Status.TunnelStatuses[0].TunnelID)
-	require.False(t, environment.HasPreparedTunnel(proxy.Spec.Tunnels[0].Name))
+// Verifies that LogicalContainerTunnelProxy keeps a tunnel whose client service is not Proxyless, or whose server service
+// does not use TCP, NotReady with that reason, without preparing it, publishing its endpoint, or failing the proxy pair.
+func TestV2LogicalContainerTunnelProxyReportsMisconfiguredServices(t *testing.T) {
+	for _, scenario := range []struct {
+		name   string
+		reason string
+	}{
+		{name: "client-not-proxyless", reason: "tunnel client service must be Proxyless"},
+		{name: "udp-server", reason: "tunnel services must use TCP"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+			defer cancel()
+			server, environment, proxy := startLogicalTunnelApplication(t, ctx, TestEnvironmentOptions{})
+			misconfigured := &apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: "misconfigured", Namespace: proxy.Namespace}}
+			if scenario.name == "udp-server" {
+				misconfigured.Spec.Protocol = commonapi.PortProtocolUDP
+				proxy.Spec.Tunnels[0].ServerServiceRef = misconfigured.Name
+			} else {
+				proxy.Spec.Tunnels[0].ClientServiceRef = misconfigured.Name
+			}
+			require.NoError(t, server.Client.Create(ctx, misconfigured))
+			require.NoError(t, server.Client.Create(ctx, proxy))
+			notReady := waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+				return len(current.Status.TunnelStatuses) == 1 && current.Status.TunnelStatuses[0].State == apiv2.LogicalContainerTunnelStateNotReady &&
+					strings.Contains(current.Status.TunnelStatuses[0].ErrorMessage, scenario.reason), nil
+			})
+			require.Equal(t, apiv2.LogicalContainerTunnelProxyPhaseRunning, notReady.Status.Phase)
+			require.Zero(t, notReady.Status.TunnelStatuses[0].TunnelID)
+			require.False(t, environment.HasPreparedTunnel(proxy.Spec.Tunnels[0].Name))
+			endpointName := types.NamespacedName{Namespace: proxy.Namespace, Name: "logical-" + string(notReady.UID) + "-http"}
+			endpointErr := server.Client.Get(ctx, endpointName, &apiv2.ServiceEndpoint{})
+			require.True(t, apierrors.IsNotFound(endpointErr), "a NotReady tunnel must not publish its endpoint: %v", endpointErr)
+		})
+	}
 }
 
 type tunnelLostPreparationClient struct {
