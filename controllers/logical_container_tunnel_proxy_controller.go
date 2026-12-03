@@ -784,7 +784,11 @@ func (r *LogicalContainerTunnelProxyReconciler) abortLogicalTunnelServerStartup(
 
 	failure := fmt.Sprintf("The host tunnel server did not become ready: %v", startupErr)
 	if exit, exited := run.getExit(); exited && exit.exitType == serverProxyExitTypeUnexpected {
-		failure = fmt.Sprintf("%s %s", tunnelBackingExitMessage("Host server process", &exit.exitCode), failure)
+		var exitCode *int32
+		if exit.err == nil && exit.exitCode != process.UnknownExitCode {
+			exitCode = &exit.exitCode
+		}
+		failure = fmt.Sprintf("%s %s", tunnelBackingExitMessage("Host server process", exitCode), failure)
 	}
 
 	if ctx.Err() != nil {

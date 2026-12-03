@@ -778,6 +778,38 @@ func TestV2LogicalContainerTunnelProxyServerStartupTimeout(t *testing.T) {
 	}), "releasing the stopped server must remove its output")
 }
 
+// Verifies that LogicalContainerTunnelProxy reports FailedToStart when its host server exits during startup without a known
+// exit code, describing the exit without reporting the unknown code.
+func TestV2LogicalContainerTunnelProxyServerStartupExitWithUnknownCode(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	server, environment, proxy := startLogicalTunnelApplication(t, ctx, TestEnvironmentOptions{
+		ConfigureLogicalTunnelProxy: func(config *controllers.LogicalContainerTunnelProxyReconcilerConfig) {
+			// The startup timeout outlasts the test context, so only the server exit can end the readiness wait.
+			config.ControlStartupTimeout = 10 * time.Minute
+		},
+	})
+	installLogicalTunnelServer(t, ctx, environment, logicalTunnelServerBehavior{withholdReadiness: true})
+	require.NoError(t, server.Client.Create(ctx, proxy))
+	waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+		condition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+		return condition != nil && condition.Message == "Waiting for the host tunnel server to report control readiness.", nil
+	})
+	executable, pathErr := dcppaths.GetDcpExePath()
+	require.NoError(t, pathErr)
+	executions := environment.TestProcessExecutor.FindAll([]string{executable, "tunnel-server"}, "", nil)
+	require.Len(t, executions, 1)
+	environment.SimulateProcessExit(t, executions[0].PID, process.UnknownExitCode)
+	failed := waitObjectAssumesStateEx(t, ctx, server.Client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+		return current.Status.Phase == apiv2.LogicalContainerTunnelProxyPhaseFailed &&
+			tunnelProxyReadyReason(current) == apiv2.LogicalContainerTunnelProxyReasonFailedToStart, nil
+	})
+	message := apimeta.FindStatusCondition(failed.Status.Conditions, string(apiv2.ConditionReady)).Message
+	require.True(t, strings.HasPrefix(message, "Host server process exited. "), "unexpected failure message %q", message)
+	require.NotContains(t, message, "code -1")
+}
+
 // Verifies that deleting a LogicalContainerTunnelProxy while its host server has not reported control readiness
 // cancels startup instead of waiting for the startup timeout, stops the server, removes its output, and neither reports
 // nor logs a startup failure.
