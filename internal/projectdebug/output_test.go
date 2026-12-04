@@ -219,7 +219,7 @@ func TestProjectDebugCompletionDoesNotWaitForForwarding(t *testing.T) {
 						startWait()
 						return exits, nil
 					}}
-					debugRuntime.findContainerRuntime = func(context.Context, string) (containerAdapterRuntime, error) {
+					debugRuntime.findContainerRuntime = func(string) (containerAdapterRuntime, error) {
 						return containerExec, nil
 					}
 				}

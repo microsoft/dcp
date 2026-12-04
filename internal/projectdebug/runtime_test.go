@@ -119,7 +119,6 @@ func TestProjectDebugAcquireFencesStoppingProvider(t *testing.T) {
 					require.Same(test, fenced, debugRuntime.providers[project.GetUID()])
 					require.Zero(test, fenced.refs)
 					require.Empty(test, executor.Executions)
-					require.Empty(test, debugRuntime.launches)
 				}
 				requestCtx, cancelRequest := context.WithCancel(ctx)
 				defer cancelRequest()
@@ -168,7 +167,6 @@ func TestProjectDebugAcquireFencesStoppingProvider(t *testing.T) {
 					test.Fatal("ready replacement did not release the waiting acquisition")
 				}
 				require.Empty(test, executor.Executions)
-				require.Empty(test, debugRuntime.launches)
 			})
 		})
 	}

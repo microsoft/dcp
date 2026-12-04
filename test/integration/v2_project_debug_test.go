@@ -350,7 +350,7 @@ func TestV2ProjectContainerAdapterEndpointsWithdrawWhenPausedWithRealOrchestrato
 					Name: "http", Service: &apiv2.LogicalServiceTemplate{Name: "http"},
 				}}},
 			},
-				// cat echoes client messages, so the client can supply the adapter's initialized event itself.
+				// cat echoes client messages, so the client can supply the adapter's initialized event and launch response itself.
 				DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"cat"}}},
 			}}
 		require.NoError(t, server.Client.Create(ctx, project))
@@ -366,6 +366,7 @@ func TestV2ProjectContainerAdapterEndpointsWithdrawWhenPausedWithRealOrchestrato
 			`{"seq":1,"type":"request","command":"initialize","arguments":{}}`,
 			`{"seq":2,"type":"event","event":"initialized"}`,
 			`{"seq":3,"type":"request","command":"launch","arguments":{"noDebug":true}}`,
+			`{"seq":4,"type":"response","request_seq":3,"command":"launch","success":true}`,
 		} {
 			sendProjectProtocolRequest(t, connection, message)
 			readProjectDebugMessage(t, connection)

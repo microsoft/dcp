@@ -45,12 +45,11 @@ type projectDebugRuntime struct {
 	executor             process.Executor
 	writer               *projectDebugStatusWriter
 	log                  logr.Logger
-	launches             chan struct{}
-	cleanups             chan struct{}
 	mu                   sync.Mutex
 	providers            map[types.UID]*projectDebugProvider
 	primaries            map[string]*containerAdapterPrimary
-	findContainerRuntime func(context.Context, string) (containerAdapterRuntime, error)
+	containerRuntimes    map[string]containerAdapterRuntime
+	findContainerRuntime func(string) (containerAdapterRuntime, error)
 }
 
 // containerAdapterRuntime starts a prepared container attached to its primary adapter or execs additional adapters.
@@ -128,14 +127,26 @@ func (writer adapterDiagnosticWriter) Write(payload []byte) (int, error) {
 }
 
 func newProjectDebugRuntime(ctx context.Context, executor process.Executor, writer *projectDebugStatusWriter, log logr.Logger) *projectDebugRuntime {
-	return &projectDebugRuntime{
+	runtime := &projectDebugRuntime{
 		ctx: ctx, executor: executor, writer: writer, log: log,
-		launches: make(chan struct{}, 8), cleanups: make(chan struct{}, 8), providers: make(map[types.UID]*projectDebugProvider),
-		primaries: make(map[string]*containerAdapterPrimary),
-		findContainerRuntime: func(lookupCtx context.Context, name string) (containerAdapterRuntime, error) {
-			return container_runtimes.FindContainerRuntime(lookupCtx, name, log, executor)
-		},
+		providers: make(map[types.UID]*projectDebugProvider), primaries: make(map[string]*containerAdapterPrimary),
+		containerRuntimes: make(map[string]containerAdapterRuntime),
 	}
+	// The controller already selected and checked the runtime; its operations report an unhealthy runtime.
+	runtime.findContainerRuntime = func(name string) (containerAdapterRuntime, error) {
+		runtime.mu.Lock()
+		defer runtime.mu.Unlock()
+		if orchestrator, found := runtime.containerRuntimes[name]; found {
+			return orchestrator, nil
+		}
+		orchestrator, runtimeErr := container_runtimes.NewContainerRuntime(name, log, executor)
+		if runtimeErr != nil {
+			return nil, runtimeErr
+		}
+		runtime.containerRuntimes[name] = orchestrator
+		return orchestrator, nil
+	}
+	return runtime
 }
 
 func (runtime *projectDebugRuntime) publish(
@@ -154,8 +165,6 @@ func (runtime *projectDebugRuntime) publish(
 
 func (execution *projectDebugExecution) stop() error {
 	execution.stopOnce.Do(func() {
-		execution.runtime.cleanups <- struct{}{}
-		defer func() { <-execution.runtime.cleanups }()
 		execution.stopErr = execution.stopExecution()
 	})
 	return execution.stopErr
@@ -221,12 +230,6 @@ func (execution *projectDebugExecution) stopExecution() error {
 func (runtime *projectDebugRuntime) launch(
 	setupCtx context.Context, project apiv2.ProjectObject, mode apiv2.DebugAdapterMode,
 ) (*projectDebugExecution, *projectDebugTransport, error) {
-	select {
-	case runtime.launches <- struct{}{}:
-		defer func() { <-runtime.launches }()
-	case <-setupCtx.Done():
-		return nil, nil, setupCtx.Err()
-	}
 	id, idErr := randdata.MakeRandomString(16)
 	if idErr != nil {
 		return nil, nil, idErr
@@ -453,7 +456,7 @@ func (runtime *projectDebugRuntime) launchContainer(
 		}
 		return nil, nil, errors.Join(launchErr, publishErr)
 	}
-	orchestrator, runtimeErr := runtime.findContainerRuntime(setupCtx, project.Status.ContainerRuntime)
+	orchestrator, runtimeErr := runtime.findContainerRuntime(project.Status.ContainerRuntime)
 	if runtimeErr != nil {
 		return fail(fmt.Errorf("resolve prepared container runtime: %w", runtimeErr))
 	}

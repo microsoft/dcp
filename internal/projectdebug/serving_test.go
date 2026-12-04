@@ -851,7 +851,7 @@ func (executor *adapterServingExecutor) CheckProcessRunning(handle process.Proce
 	return executor.TestProcessExecutor.CheckProcessRunning(handle)
 }
 
-func startDebugServingTest(t *testing.T, ctx context.Context, containerRuntime ...func(context.Context, string) (containerAdapterRuntime, error)) (ctrlclient.WithWatch, *clientrest.Config, *adapterServingExecutor) {
+func startDebugServingTest(t *testing.T, ctx context.Context, containerRuntime ...func(string) (containerAdapterRuntime, error)) (ctrlclient.WithWatch, *clientrest.Config, *adapterServingExecutor) {
 	t.Helper()
 	executor := newAdapterServingExecutor(ctx)
 	var clientConfig *clientrest.Config
@@ -1288,7 +1288,7 @@ func TestProjectDebugServingRejectsUnclaimedRunningTCPContainer(t *testing.T) {
 	defer listener.Close()
 	containerExec := &containerAdapterExecutor{tcpListener: listener, tcpComplete: make(chan int32, 1)}
 	apiClient, config, _ := startDebugServingTest(t, ctx,
-		func(context.Context, string) (containerAdapterRuntime, error) { return containerExec, nil })
+		func(string) (containerAdapterRuntime, error) { return containerExec, nil })
 	project := createDebugServingContainerProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
 	connection, connectErr := connectDebugServing(ctx, config, project)
 	if connection != nil {
@@ -1308,7 +1308,7 @@ func TestProjectDebugServingContainerStdioPrimary(t *testing.T) {
 	defer cancel()
 	containerExec := &containerAdapterExecutor{created: true}
 	apiClient, config, _ := startDebugServingTest(t, ctx,
-		func(context.Context, string) (containerAdapterRuntime, error) { return containerExec, nil })
+		func(string) (containerAdapterRuntime, error) { return containerExec, nil })
 	project := createDebugServingContainerProject(t, ctx, apiClient, apiv2.DebugAdapterModeStdio, "stdio")
 	primary, primaryErr := connectDebugServing(ctx, config, project)
 	require.NoError(t, primaryErr)
@@ -1401,7 +1401,7 @@ func TestProjectDebugServingRefusesExitedAdapterContainer(t *testing.T) {
 	defer cancel()
 	containerExec := &containerAdapterExecutor{created: true}
 	apiClient, config, _ := startDebugServingTest(t, ctx,
-		func(context.Context, string) (containerAdapterRuntime, error) { return containerExec, nil })
+		func(string) (containerAdapterRuntime, error) { return containerExec, nil })
 	project := createDebugServingContainerProject(t, ctx, apiClient, apiv2.DebugAdapterModeStdio, "stdio")
 	project.Status.Phase = apiv2.ProjectPhaseExited
 	project.Status.Conditions = []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: metav1.ConditionFalse,
@@ -1434,7 +1434,7 @@ func TestProjectDebugServingDirectContainerAdaptersExec(t *testing.T) {
 				containerExec.tcpListener, containerExec.tcpComplete = listener, make(chan int32, 1)
 			}
 			apiClient, config, _ := startDebugServingTest(t, ctx,
-				func(context.Context, string) (containerAdapterRuntime, error) { return containerExec, nil })
+				func(string) (containerAdapterRuntime, error) { return containerExec, nil })
 			project := createDebugServingContainerProject(t, ctx, apiClient, mode, "listen")
 			require.NoError(t, apiClient.Delete(ctx, project))
 			project.ResourceVersion, project.UID = "", ""
@@ -1482,6 +1482,8 @@ type containerAdapterExecutor struct {
 	tcpListener  net.Listener
 	tcpComplete  <-chan int32
 	run          func(context.Context, containers.ExecContainerOptions) (<-chan int32, error)
+	// inspected runs before each inspection with the caller's context, so tests can hold or fail session setup.
+	inspected func(context.Context) error
 }
 
 // Verifies that container TCP streams share one provider started as the container's attached primary adapter, keep sibling
@@ -1498,7 +1500,7 @@ func TestProjectDebugServingContainerTCPProvider(t *testing.T) {
 			completion := make(chan int32, 1)
 			containerExec := &containerAdapterExecutor{tcpListener: listener, tcpComplete: completion, created: true}
 			apiClient, config, hostExecutor := startDebugServingTest(t, ctx,
-				func(context.Context, string) (containerAdapterRuntime, error) { return containerExec, nil })
+				func(string) (containerAdapterRuntime, error) { return containerExec, nil })
 			project := createDebugServingContainerProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
 			if scenario == "failed-connect" {
 				completion <- process.UnknownExitCode
@@ -1625,7 +1627,12 @@ func TestProjectDebugServingContainerTCPProvider(t *testing.T) {
 	}
 }
 
-func (executor *containerAdapterExecutor) InspectContainers(_ context.Context, options containers.InspectContainersOptions) ([]containers.InspectedContainer, error) {
+func (executor *containerAdapterExecutor) InspectContainers(ctx context.Context, options containers.InspectContainersOptions) ([]containers.InspectedContainer, error) {
+	if executor.inspected != nil {
+		if inspectErr := executor.inspected(ctx); inspectErr != nil {
+			return nil, inspectErr
+		}
+	}
 	executor.mu.Lock()
 	defer executor.mu.Unlock()
 	inspected := make([]containers.InspectedContainer, 0, len(options.Containers))
@@ -1772,27 +1779,30 @@ func TestProjectDebugServingContainerAdapters(t *testing.T) {
 			containerExec := &containerAdapterExecutor{fail: scenario == "start-failure", noCompletion: scenario == "no-completion"}
 			var apiClient ctrlclient.WithWatch
 			var project apiv2.ProjectObject
-			lookup := func(lookupCtx context.Context, name string) (containerAdapterRuntime, error) {
+			lookup := func(name string) (containerAdapterRuntime, error) {
 				if name != "test-runtime" {
 					return nil, fmt.Errorf("wrong selected runtime %q", name)
 				}
 				if scenario == "lookup-failure" {
 					return nil, errors.New("injected runtime lookup failure")
 				}
+				return containerExec, nil
+			}
+			containerExec.inspected = func(setupCtx context.Context) error {
 				if scenario == "setup-timeout" {
-					<-lookupCtx.Done()
-					return nil, lookupCtx.Err()
+					<-setupCtx.Done()
+					return setupCtx.Err()
 				}
 				if scenario == "replace-before-exec" {
-					if patchErr := apiClient.Status().Patch(lookupCtx, project, ctrlclient.RawPatch(types.MergePatchType,
+					if patchErr := apiClient.Status().Patch(setupCtx, project, ctrlclient.RawPatch(types.MergePatchType,
 						[]byte(`{"status":{"containerID":"replacement"}}`))); patchErr != nil {
-						return nil, patchErr
+						return patchErr
 					}
-					<-lookupCtx.Done()
-					require.ErrorContains(t, context.Cause(lookupCtx), "prepared container identity changed")
-					return nil, lookupCtx.Err()
+					<-setupCtx.Done()
+					require.ErrorContains(t, context.Cause(setupCtx), "prepared container identity changed")
+					return setupCtx.Err()
 				}
-				return containerExec, nil
+				return nil
 			}
 			var config *clientrest.Config
 			var hostExecutor *adapterServingExecutor
