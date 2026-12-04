@@ -1484,6 +1484,8 @@ type containerAdapterExecutor struct {
 	run          func(context.Context, containers.ExecContainerOptions) (<-chan int32, error)
 	// inspected runs before each inspection with the caller's context, so tests can hold or fail session setup.
 	inspected func(context.Context) error
+	// exitDelay models the runtime CLI's exit latency after its stdio adapter's input closes.
+	exitDelay time.Duration
 }
 
 // Verifies that container TCP streams share one provider started as the container's attached primary adapter, keep sibling
@@ -1763,6 +1765,16 @@ func (executor *containerAdapterExecutor) serve(ctx context.Context, options con
 	go func() {
 		code := int32(process.UnknownExitCode)
 		serveTestDebugAdapter(options.StdInStream, options.StdOutStream, func() { code = 0 })
+		if executor.exitDelay > 0 {
+			select {
+			case <-time.After(executor.exitDelay):
+			case <-ctx.Done():
+			}
+		}
+		// A stdio adapter exits on its own when its input closes; only a cancelled attachment leaves completion unknown.
+		if ctx.Err() == nil {
+			code = 0
+		}
 		exits <- code
 		close(exits)
 	}()
@@ -1770,13 +1782,14 @@ func (executor *containerAdapterExecutor) serve(ctx context.Context, options con
 }
 
 // Verifies that container adapters execute through the selected runtime against a pinned container,
-// keep host handles separate, derive execution from the Project template and report uncertain cancellation explicitly.
+// keep host handles separate, derive execution from the Project template, record exec'd adapters that exit after
+// their session ends as Exited, and report uncertain setup outcomes explicitly.
 func TestProjectDebugServingContainerAdapters(t *testing.T) {
 	for _, scenario := range []string{"stdio", "host", "disconnect", "replace-live", "replace-before-exec", "lookup-failure", "setup-timeout", "start-failure", "no-completion"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := testutil.GetTestContext(t, time.Minute)
 			defer cancel()
-			containerExec := &containerAdapterExecutor{fail: scenario == "start-failure", noCompletion: scenario == "no-completion"}
+			containerExec := &containerAdapterExecutor{fail: scenario == "start-failure", noCompletion: scenario == "no-completion", exitDelay: 100 * time.Millisecond}
 			var apiClient ctrlclient.WithWatch
 			var project apiv2.ProjectObject
 			lookup := func(name string) (containerAdapterRuntime, error) {
@@ -1882,14 +1895,8 @@ func TestProjectDebugServingContainerAdapters(t *testing.T) {
 				return phase == apiv2.ProjectDebugPhaseExited || phase == apiv2.ProjectDebugPhaseFailed, nil
 			}))
 			completed := project.GetProjectStatus().Debug.Executions[0]
-			if scenario == "stdio" {
-				require.Equal(t, apiv2.ProjectDebugPhaseExited, completed.Phase)
-				require.NotNil(t, completed.ExitCode)
-			} else {
-				require.Equal(t, apiv2.ProjectDebugPhaseFailed, completed.Phase)
-				require.True(t, completed.FinishedAt.IsZero())
-				require.Equal(t, "ContainerAdapterCleanupUnconfirmed", completed.Conditions[0].Reason)
-			}
+			require.Equal(t, apiv2.ProjectDebugPhaseExited, completed.Phase, "an exec'd adapter that exits after its session ends is not unconfirmed cleanup")
+			require.NotNil(t, completed.ExitCode)
 			containerExec.mu.Lock()
 			invocations := append([]containers.ExecContainerOptions(nil), containerExec.options...)
 			containerExec.mu.Unlock()

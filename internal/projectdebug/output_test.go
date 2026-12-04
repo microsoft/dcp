@@ -204,7 +204,7 @@ func TestProjectDebugCompletionDoesNotWaitForForwarding(t *testing.T) {
 					containerProject.Status.ContainerID, containerProject.Status.ContainerRuntime = "native-cli-target", "native-cli-runtime"
 					require.NoError(t, apiClient.Status().Update(ctx, project))
 					containerExec := &containerAdapterExecutor{run: func(execCtx context.Context, options containers.ExecContainerOptions) (<-chan int32, error) {
-						require.IsType(t, (*io.PipeWriter)(nil), options.StdOutStream)
+						require.IsType(t, detachedOutputWriter{}, options.StdOutStream)
 						cmd := exec.Command(options.Command, options.Args...)
 						cmd.Stdin, cmd.Stdout, cmd.Stderr = options.StdInStream, options.StdOutStream, options.StdErrStream
 						exits := make(chan int32, 1)
@@ -232,9 +232,7 @@ func TestProjectDebugCompletionDoesNotWaitForForwarding(t *testing.T) {
 				t.Cleanup(func() {
 					require.NoError(t, adapterStream.Close())
 					stopErr := execution.stop()
-					if overflow && placement == "container" {
-						require.ErrorContains(t, stopErr, "in-container adapter termination is unconfirmed")
-					} else if overflow && errors.Is(stopErr, process.ErrIncompleteProcessTree) {
+					if overflow && errors.Is(stopErr, process.ErrIncompleteProcessTree) {
 						require.True(t, process.IsProcessGoneErr(executor.CheckProcessRunning(adapterHandle)))
 					} else {
 						require.NoError(t, stopErr)
@@ -302,9 +300,7 @@ func TestProjectDebugCompletionDoesNotWaitForForwarding(t *testing.T) {
 					<-floodDone
 					require.NoError(t, adapterStream.Close())
 					stopErr := execution.stop()
-					if placement == "container" {
-						require.ErrorContains(t, stopErr, "in-container adapter termination is unconfirmed")
-					} else if errors.Is(stopErr, process.ErrIncompleteProcessTree) {
+					if errors.Is(stopErr, process.ErrIncompleteProcessTree) {
 						require.True(t, process.IsProcessGoneErr(executor.CheckProcessRunning(adapterHandle)))
 					} else {
 						require.NoError(t, stopErr)
@@ -335,5 +331,83 @@ func TestProjectDebugCompletionDoesNotWaitForForwarding(t *testing.T) {
 				require.Zero(t, *project.GetProjectStatus().Debug.Executions[0].ExitCode)
 			})
 		}
+	}
+}
+
+// Verifies that host and container stdio adapters which write after their session stopped reading are recorded as
+// Exited with their exit code, instead of failing on the closed output pipe.
+func TestProjectDebugAdapterOutputAfterDetach(t *testing.T) {
+	for _, placement := range []string{"host", "container"} {
+		t.Run(placement, func(t *testing.T) {
+			t.Setenv("DCP_DISABLE_MONITOR_PROCESS", "true")
+			ctx, cancel := testutil.GetTestContext(t, 0)
+			t.Cleanup(cancel)
+			var containerStatusWriter *projectDebugStatusWriter
+			apiClient, statusWriter := startProjectDebugStatusServer(t, ctx, func(_ *tiltapiserver.Config, writer *projectDebugStatusWriter) {
+				if _, isContainer := writer.prototype.(*apiv2.ProjectContainer); isContainer {
+					containerStatusWriter = writer
+				}
+			})
+			executor := process.NewOSExecutor(logr.Discard())
+			t.Cleanup(executor.Dispose)
+			tool, toolErr := internaltest.GetTestToolPath("delay")
+			require.NoError(t, toolErr)
+			adapterConfig := apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{tool, "--dap-stdio"}}
+			meta := metav1.ObjectMeta{Name: "project", Namespace: "detached-output"}
+			common := apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}
+			var project apiv2.ProjectObject = &apiv2.ProjectProcess{ObjectMeta: meta, Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: common,
+				Process: apiv2.ProjectProcessTemplate{LogicalProcessConfig: apiv2.LogicalProcessConfig{ExecutablePath: "unused"}}, DebugAdapter: &adapterConfig}}
+			if placement == "container" {
+				statusWriter = containerStatusWriter
+				project = &apiv2.ProjectContainer{ObjectMeta: meta, Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: common,
+					Container:    apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{ImageRef: "unused"}},
+					DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: adapterConfig}}}
+			}
+			require.NoError(t, apiClient.Create(ctx, project))
+			debugRuntime := newProjectDebugRuntime(ctx, executor, statusWriter, logr.Discard())
+			if placement == "container" {
+				containerProject := project.(*apiv2.ProjectContainer)
+				containerProject.Status.ContainerID, containerProject.Status.ContainerRuntime = "native-cli-target", "native-cli-runtime"
+				require.NoError(t, apiClient.Status().Update(ctx, project))
+				containerExec := &containerAdapterExecutor{run: func(execCtx context.Context, options containers.ExecContainerOptions) (<-chan int32, error) {
+					cmd := exec.Command(options.Command, options.Args...)
+					cmd.Stdin, cmd.Stdout, cmd.Stderr = options.StdInStream, options.StdOutStream, options.StdErrStream
+					exits := make(chan int32, 1)
+					_, startWait, startErr := executor.StartProcess(execCtx, cmd, process.ProcessExitHandlerFunc(func(_ process.Pid_t, code int32, _ error) {
+						exits <- code
+						close(exits)
+					}), process.CreationFlagEnsureKillOnDispose, nil)
+					if startErr != nil {
+						return nil, startErr
+					}
+					startWait()
+					return exits, nil
+				}}
+				debugRuntime.findContainerRuntime = func(string) (containerAdapterRuntime, error) {
+					return containerExec, nil
+				}
+			}
+			execution, adapterStream, launchErr := debugRuntime.launch(ctx, project, apiv2.DebugAdapterModeStdio)
+			require.NoError(t, launchErr)
+
+			// The adapter answers disconnect only after the session has stopped reading its output.
+			require.NoError(t, dap.WriteMessage(adapterStream.Writer, dap.Message{
+				"seq": json.RawMessage("1"), "type": json.RawMessage(`"request"`), "command": json.RawMessage(`"disconnect"`),
+			}))
+			require.NoError(t, adapterStream.Close())
+			select {
+			case <-execution.done:
+			case <-ctx.Done():
+				t.Fatal("adapter did not exit after disconnect")
+			}
+			require.NoError(t, execution.stop())
+
+			execution.statusMu.Lock()
+			status := execution.status.DeepCopy()
+			execution.statusMu.Unlock()
+			require.Equal(t, apiv2.ProjectDebugPhaseExited, status.Phase)
+			require.NotNil(t, status.ExitCode)
+			require.Equal(t, int32(0), *status.ExitCode)
+		})
 	}
 }

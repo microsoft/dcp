@@ -330,6 +330,10 @@ func (session *bridgeSession) forwardAdapterToClient() bridgeResult {
 			return bridgeResult{endpoint: bridgeAdapter, err: remapErr}
 		}
 		if !forward {
+			if matched {
+				// Only a successful response to DCP's private disconnect is consumed without forwarding.
+				session.disconnectAcknowledged.Store(true)
+			}
 			continue
 		}
 		if message.text("type") != "response" || matched {

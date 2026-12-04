@@ -119,6 +119,18 @@ func (transport *projectDebugTransport) Close() error {
 	return transport.err
 }
 
+// detachedOutputWriter discards adapter output written after the session stopped reading, so late shutdown
+// output does not turn a normal adapter exit into a failed output copy.
+type detachedOutputWriter struct{ *io.PipeWriter }
+
+func (writer detachedOutputWriter) Write(payload []byte) (int, error) {
+	written, writeErr := writer.PipeWriter.Write(payload)
+	if errors.Is(writeErr, io.ErrClosedPipe) {
+		return len(payload), nil
+	}
+	return written, writeErr
+}
+
 type adapterDiagnosticWriter struct{ log logr.Logger }
 
 func (writer adapterDiagnosticWriter) Write(payload []byte) (int, error) {
@@ -333,7 +345,7 @@ func (runtime *projectDebugRuntime) launch(
 		}
 		reader, output := io.Pipe()
 		stdout = output
-		cmd.Stdout = stdout
+		cmd.Stdout = detachedOutputWriter{stdout}
 		transport = &projectDebugTransport{Reader: reader, Writer: stdin, close: func() error {
 			var closeErrors error
 			closeErrors = errors.Join(closeErrors, stdout.Close(), reader.Close())
@@ -433,10 +445,8 @@ func (runtime *projectDebugRuntime) launchContainer(
 			launchErr = errors.Join(launchErr, stdout.Close())
 		}
 		if started {
-			if execution.primary {
-				// A failed setup has no session that could end the primary adapter, so release the attachment immediately.
-				execution.cancel()
-			}
+			// A failed setup has no session that could end the adapter, so release the attachment immediately.
+			execution.cancel()
 			launchErr = errors.Join(launchErr, execution.stop())
 		} else {
 			execution.cancel()
@@ -489,7 +499,7 @@ func (runtime *projectDebugRuntime) launchContainer(
 		}
 		reader, output := io.Pipe()
 		stdout = output
-		options.StdInStream, options.StdOutStream = stdin, stdout
+		options.StdInStream, options.StdOutStream = stdin, detachedOutputWriter{stdout}
 		transport = &projectDebugTransport{Reader: reader, Writer: input, close: func() error {
 			closeErrors := errors.Join(stdout.Close(), reader.Close())
 			for _, closer := range []io.Closer{stdin, input} {
@@ -643,12 +653,10 @@ func (runtime *projectDebugRuntime) launchContainer(
 func (execution *projectDebugExecution) stopContainer() error {
 	cleanupCtx, cancel := process.WithDetachedStopTimeout(execution.runtime.ctx)
 	defer cancel()
-	if execution.primary {
-		// Ending the attachment cannot stop a primary adapter, so give it a chance to exit after its session ends.
-		select {
-		case <-execution.done:
-		case <-cleanupCtx.Done():
-		}
+	// Ending the attachment does not reliably stop an in-container adapter, so give it a chance to exit after its session ends.
+	select {
+	case <-execution.done:
+	case <-cleanupCtx.Done():
 	}
 	execution.cancel()
 	select {

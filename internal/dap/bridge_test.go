@@ -546,23 +546,43 @@ func TestBridgeTerminateAllowsDisconnect(t *testing.T) {
 	}
 }
 
-// Verifies that Bridge completes normally when the client closes after an acknowledged disconnect
-// while the adapter connection remains open.
+// Verifies that Bridge completes normally when the client closes after an acknowledged client or DCP-injected
+// disconnect while the adapter connection remains open.
 func TestBridgeClientClosureAfterAcknowledgedDisconnect(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, time.Minute)
-	defer cancel()
-	client, adapter, done := bridgeEndpoints(t, ctx, time.Second, nil)
-	require.NoError(t, client.WriteMessage(testRequest(40, "disconnect")))
-	request, requestErr := adapter.ReadMessage()
-	require.NoError(t, requestErr)
-	require.Equal(t, "disconnect", request.text("command"))
-	require.NoError(t, adapter.WriteMessage(testResponse(41, request.number("seq"), "disconnect")))
-	response, responseErr := client.ReadMessage()
-	require.NoError(t, responseErr)
-	require.EqualValues(t, 40, response.number("request_seq"))
-	require.NoError(t, client.Close())
-	require.NoError(t, <-done)
+	for _, initiator := range []string{"client", "resource"} {
+		t.Run(initiator, func(t *testing.T) {
+			t.Parallel()
+			lifetime, cancelLifetime := testutil.GetTestContext(t, time.Minute)
+			defer cancelLifetime()
+			ctx, cancel := context.WithCancelCause(lifetime)
+			defer cancel(nil)
+			client, adapter, done := bridgeEndpoints(t, ctx, time.Second, nil)
+			if initiator == "client" {
+				require.NoError(t, client.WriteMessage(testRequest(40, "disconnect")))
+			} else {
+				cancel(ErrShutdownRequested)
+			}
+			request, requestErr := adapter.ReadMessage()
+			require.NoError(t, requestErr)
+			require.Equal(t, "disconnect", request.text("command"))
+			require.NoError(t, adapter.WriteMessage(testResponse(41, request.number("seq"), "disconnect")))
+			if initiator == "client" {
+				response, responseErr := client.ReadMessage()
+				require.NoError(t, responseErr)
+				require.EqualValues(t, 40, response.number("request_seq"))
+			} else {
+				// The private response is not forwarded; a later event shows the bridge has consumed it.
+				require.NoError(t, adapter.WriteMessage(Message{
+					"seq": json.RawMessage("42"), "type": json.RawMessage(`"event"`), "event": json.RawMessage(`"terminated"`),
+				}))
+				event, eventErr := client.ReadMessage()
+				require.NoError(t, eventErr)
+				require.Equal(t, "terminated", event.text("event"))
+			}
+			require.NoError(t, client.Close())
+			require.NoError(t, <-done)
+		})
+	}
 }
 
 // Verifies that unexpected client closure is a session failure, not successful protocol shutdown.
