@@ -321,6 +321,38 @@ func TestRedialingAdapterConnectionCancelsBlockedReplay(t *testing.T) {
 	})
 }
 
+// Verifies that redialingAdapterConnection ends a read blocked on a connection that stays open without a response
+// when its context ends.
+func TestRedialingAdapterConnectionEndsHeldOpenRead(t *testing.T) {
+	synctest.Test(t, func(test *testing.T) {
+		ctx, cancel := context.WithCancel(test.Context())
+		defer cancel()
+		held, peer := net.Pipe()
+		defer peer.Close()
+		dial := func(dialCtx context.Context) (net.Conn, error) {
+			<-dialCtx.Done()
+			return nil, dialCtx.Err()
+		}
+		connection := &redialingAdapterConnection{ctx: ctx, cancel: cancel, dial: dial, connection: held}
+		done := make(chan error, 1)
+		go func() {
+			_, readErr := connection.Read(make([]byte, 1))
+			done <- readErr
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case readErr := <-done:
+			require.ErrorIs(test, readErr, context.Canceled)
+		default:
+			test.Error("read on a held-open connection did not end when the connection context was canceled")
+			require.NoError(test, held.Close())
+			<-done
+		}
+	})
+}
+
 // Verifies that debugAdapterEnvironment removes DCP-only variables from both the inherited environment and
 // explicit adapter configuration while keeping other values.
 func TestDebugAdapterEnvironmentSuppressesDCPVariables(t *testing.T) {

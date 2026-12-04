@@ -856,7 +856,10 @@ func (connection *redialingAdapterConnection) Read(payload []byte) (int, error) 
 			current = replacement
 		}
 		first = false
-		count, readErr = current.Read(payload)
+		reading := current
+		stopClose := context.AfterFunc(connection.ctx, func() { _ = reading.Close() })
+		count, readErr = reading.Read(payload)
+		stopClose()
 		if count > 0 {
 			connection.mu.Lock()
 			connection.proven, connection.replay = true, nil
