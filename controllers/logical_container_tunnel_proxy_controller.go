@@ -505,7 +505,7 @@ func (r *LogicalContainerTunnelProxyReconciler) ensurePhysicalContainer(
 			return nil, change
 		}
 		if network.Status.PhysicalNetworkRef == "" {
-			data.message = fmt.Sprintf("LogicalContainerNetwork %q has not published its backing physical network reference.", networkName)
+			data.message = fmt.Sprintf("LogicalContainerNetwork %q has not published its physical network reference.", networkName)
 			return nil, change
 		}
 

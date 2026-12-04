@@ -71,11 +71,11 @@ type LogicalContainerPhase string
 const (
 	// LogicalContainerReasonStarting qualifies Pending while prerequisites and startup are in progress.
 	LogicalContainerReasonStarting ConditionReason = "Starting"
-	// LogicalContainerReasonRunning indicates that the physical container is running.
+	// LogicalContainerReasonRunning indicates that the backing container is running.
 	LogicalContainerReasonRunning ConditionReason = "Running"
-	// LogicalContainerReasonPaused indicates that the physical container is paused.
+	// LogicalContainerReasonPaused indicates that the backing container is paused.
 	LogicalContainerReasonPaused ConditionReason = "Paused"
-	// LogicalContainerReasonCompleted indicates that the physical container exited on its own.
+	// LogicalContainerReasonCompleted indicates that the backing container exited on its own.
 	LogicalContainerReasonCompleted ConditionReason = "Completed"
 	// LogicalContainerReasonStopping indicates that container termination has been requested.
 	LogicalContainerReasonStopping ConditionReason = "Stopping"

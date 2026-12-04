@@ -167,7 +167,7 @@ func (data *logicalContainerData) updateLifecycleFromPhysicalContainer(physical 
 			data.state, data.reason = logicalContainerStateStopped, apiv2.LogicalContainerReasonStopped
 		}
 		if physical.Status.ExitCode != nil {
-			data.message = fmt.Sprintf("The physical container exited with code %d.", *physical.Status.ExitCode)
+			data.message = fmt.Sprintf("The backing container exited with code %d.", *physical.Status.ExitCode)
 		}
 	case logicalContainerStateFailed:
 		data.failMissing(data.message)

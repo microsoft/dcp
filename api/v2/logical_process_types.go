@@ -54,9 +54,9 @@ type LogicalProcessPhase string
 const (
 	// LogicalProcessReasonStarting qualifies Pending while prerequisites and startup are in progress.
 	LogicalProcessReasonStarting ConditionReason = "Starting"
-	// LogicalProcessReasonRunning indicates that the physical process is running.
+	// LogicalProcessReasonRunning indicates that the backing process is running.
 	LogicalProcessReasonRunning ConditionReason = "Running"
-	// LogicalProcessReasonCompleted indicates that the physical process exited on its own.
+	// LogicalProcessReasonCompleted indicates that the backing process exited on its own.
 	LogicalProcessReasonCompleted ConditionReason = "Completed"
 	// LogicalProcessReasonStopping indicates that process termination has been requested.
 	LogicalProcessReasonStopping ConditionReason = "Stopping"

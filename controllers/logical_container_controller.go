@@ -1168,9 +1168,9 @@ func (r *LogicalContainerReconciler) handleDeletionRequest(
 					} else if !hasFinalizer(physical, physicalContainerFinalizer) &&
 						(physical.Spec.Stop || (physical.Spec.Container != nil && !physical.Spec.Container.RetainRuntimeContainer)) {
 						data.state, data.reason, data.message = logicalContainerStateStopped, apiv2.LogicalContainerReasonStopped,
-							"DCP stopped the physical container for deletion."
+							"DCP stopped the backing container for deletion."
 						if physical.Status.ExitCode != nil {
-							data.message = fmt.Sprintf("DCP stopped the physical container with exit code %d.", *physical.Status.ExitCode)
+							data.message = fmt.Sprintf("DCP stopped the backing container with exit code %d.", *physical.Status.ExitCode)
 						}
 					}
 				}

@@ -50,7 +50,7 @@ type LogicalContainerNetworkPhase string
 const (
 	// LogicalContainerNetworkReasonStarting qualifies Pending while prerequisites and creation are in progress.
 	LogicalContainerNetworkReasonStarting ConditionReason = "Starting"
-	// LogicalContainerNetworkReasonReady indicates that the physical network is available.
+	// LogicalContainerNetworkReasonReady indicates that the backing network is available.
 	LogicalContainerNetworkReasonReady ConditionReason = "Ready"
 	// LogicalContainerNetworkReasonFailedToStart indicates that network preparation could not complete.
 	LogicalContainerNetworkReasonFailedToStart ConditionReason = "FailedToStart"

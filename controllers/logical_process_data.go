@@ -228,7 +228,7 @@ func (data *logicalProcessData) updateLifecycleFromPhysicalProcess(physical *api
 			data.reason = apiv2.LogicalProcessReasonStopped
 		}
 		if physical.Status.ExitCode != nil {
-			data.message = fmt.Sprintf("The physical process exited with code %d.", *physical.Status.ExitCode)
+			data.message = fmt.Sprintf("The backing process exited with code %d.", *physical.Status.ExitCode)
 		}
 	case logicalProcessStateMissing, logicalProcessStateRuntimeFailed:
 		data.failMissing(data.message)

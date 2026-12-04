@@ -200,7 +200,7 @@ func tunnelProxyReadyReason(proxy *apiv2.LogicalContainerTunnelProxy) apiv2.Cond
 	return apiv2.ConditionReason(condition.Reason)
 }
 
-// Verifies that LogicalContainerTunnelProxy owns namespaced physical backings, honors baseImage, launches the host server with
+// Verifies that LogicalContainerTunnelProxy owns namespaced physical resources, honors baseImage, launches the host server with
 // stdin credentials, publishes Proxyless service endpoints, supports tunnel removal and re-addition without replacing the proxy pair,
 // and stops the server and removes its output on deletion.
 func TestV2LogicalContainerTunnelProxyLifecycle(t *testing.T) {
@@ -1016,14 +1016,14 @@ func TestV2LogicalContainerTunnelProxyDeletionLifecycle(t *testing.T) {
 						condition.Message == "Client container exited with code 3.", nil
 				})
 			}
-			backingName := types.NamespacedName{Namespace: proxy.Namespace, Name: "logical-" + string(proxy.UID)}
+			physicalResourceName := types.NamespacedName{Namespace: proxy.Namespace, Name: "logical-" + string(proxy.UID)}
 			const hold = "test.dcp/hold-tunnel-workload"
-			require.NoError(t, retryOnConflictEx(ctx, server.Client, backingName, func(updateCtx context.Context, current *apiv2.PhysicalContainer) error {
+			require.NoError(t, retryOnConflictEx(ctx, server.Client, physicalResourceName, func(updateCtx context.Context, current *apiv2.PhysicalContainer) error {
 				current.Finalizers = append(current.Finalizers, hold)
 				return server.Client.Update(updateCtx, current)
 			}))
 			require.NoError(t, server.Client.Delete(ctx, proxy))
-			waitObjectAssumesStateEx(t, ctx, server.Client, backingName, func(current *apiv2.PhysicalContainer) (bool, error) {
+			waitObjectAssumesStateEx(t, ctx, server.Client, physicalResourceName, func(current *apiv2.PhysicalContainer) (bool, error) {
 				return !current.DeletionTimestamp.IsZero(), nil
 			})
 			releaseServerStop()
@@ -1042,7 +1042,7 @@ func TestV2LogicalContainerTunnelProxyDeletionLifecycle(t *testing.T) {
 				waitLogicalTunnelServerStopped(t, ctx, environment, initial.Status.PID)
 			}
 			image := &apiv2.PhysicalContainerImage{}
-			require.NoError(t, server.Client.Get(ctx, backingName, image))
+			require.NoError(t, server.Client.Get(ctx, physicalResourceName, image))
 			require.True(t, image.DeletionTimestamp.IsZero())
 			require.Zero(t, boundary.attempts.Load())
 			expectDeletionStop := scenario == "running" || scenario == "unknown"
@@ -1057,7 +1057,7 @@ func TestV2LogicalContainerTunnelProxyDeletionLifecycle(t *testing.T) {
 				runtime := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
 				require.NoError(t, runtime.SimulateContainerStatus(ctx, initial.Status.ContainerID, containers.ContainerStatusRunning))
 			}
-			require.NoError(t, retryOnConflictEx(ctx, server.Client, backingName, func(updateCtx context.Context, current *apiv2.PhysicalContainer) error {
+			require.NoError(t, retryOnConflictEx(ctx, server.Client, physicalResourceName, func(updateCtx context.Context, current *apiv2.PhysicalContainer) error {
 				current.Finalizers = slices.DeleteFunc(current.Finalizers, func(value string) bool { return value == hold })
 				return server.Client.Update(updateCtx, current)
 			}))
@@ -1074,7 +1074,7 @@ func TestV2LogicalContainerTunnelProxyDeletionLifecycle(t *testing.T) {
 	}
 }
 
-// Verifies that namespace cleanup deletes the tunnel proxy and all owned physical backings without deadlocking their logical holds.
+// Verifies that namespace cleanup deletes the tunnel proxy and all owned physical resources without deadlocking their logical holds.
 func TestV2LogicalContainerTunnelProxyNamespaceCleanup(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1243,7 +1243,7 @@ func TestV2LogicalContainerTunnelProxyBuildArchiveLifecycle(t *testing.T) {
 	}
 }
 
-// Verifies that LogicalContainerTunnelProxy recovers lost physical create responses without launching duplicate backings.
+// Verifies that LogicalContainerTunnelProxy recovers lost physical create responses without launching duplicate physical resources.
 func TestV2LogicalContainerTunnelProxyLostCreateResponse(t *testing.T) {
 	for _, kind := range []string{"PhysicalContainerImage", "PhysicalContainer"} {
 		t.Run(kind, func(t *testing.T) {
@@ -1478,7 +1478,7 @@ func TestV2LogicalContainerTunnelProxyNetworkFailure(t *testing.T) {
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, proxy)
 }
 
-// Verifies that absent physical backings report Failed with Missing and name every missing resource.
+// Verifies that absent physical resources report Failed with Missing and name every missing resource.
 // Tunnel availability is withdrawn, a surviving client container is stopped, and the host server is stopped.
 func TestV2LogicalContainerTunnelProxyMissingWhileRunning(t *testing.T) {
 	for _, scenario := range []struct {
@@ -1688,9 +1688,9 @@ func (boundary *tunnelChildVisibilityClient) List(ctx context.Context, objects c
 	return nil
 }
 
-// Verifies that LogicalContainerTunnelProxy reaches Running with its original owned backings after delayed visibility
+// Verifies that LogicalContainerTunnelProxy reaches Running with its original owned physical resources after delayed visibility
 // or incomplete Create responses, without duplicate physical resources, and remains deletable.
-func TestV2LogicalContainerTunnelProxyRecoversBackingVisibility(t *testing.T) {
+func TestV2LogicalContainerTunnelProxyRecoversPhysicalVisibility(t *testing.T) {
 	for _, scenario := range []struct {
 		name string
 		kind string
@@ -1735,9 +1735,9 @@ func TestV2LogicalContainerTunnelProxyRecoversBackingVisibility(t *testing.T) {
 			require.True(t, metav1.IsControlledBy(recovered, proxy))
 			for _, list := range []ctrl_client.ObjectList{&apiv2.PhysicalContainerImageList{}, &apiv2.PhysicalContainerList{}} {
 				require.NoError(t, server.Client.List(ctx, list, ctrl_client.InNamespace(proxy.Namespace)))
-				backings, extractErr := apimeta.ExtractList(list)
+				physicalResources, extractErr := apimeta.ExtractList(list)
 				require.NoError(t, extractErr)
-				require.Len(t, backings, 1)
+				require.Len(t, physicalResources, 1)
 			}
 			require.NoError(t, server.Client.Delete(ctx, proxy))
 			ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, proxy)
