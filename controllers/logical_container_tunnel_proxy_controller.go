@@ -383,7 +383,7 @@ func (r *LogicalContainerTunnelProxyReconciler) ensurePhysicalContainerImage(
 			}},
 		}
 
-		createdImage, createErr := createLogicalBacking(ctx, r.Client, r.NoCacheClient, proxy, desiredImage, physicalContainerImageFinalizer,
+		createdImage, createErr := createPhysicalResource(ctx, r.Client, r.NoCacheClient, proxy, desiredImage, physicalContainerImageFinalizer,
 			&data.imageUID, &data.unobservedChildren, func(existing *apiv2.PhysicalContainerImage) error {
 				expected := desiredImage.Spec.DeepCopy()
 				if existing.Spec.Image != nil && existing.Spec.Image.Build != nil {
@@ -505,7 +505,7 @@ func (r *LogicalContainerTunnelProxyReconciler) ensurePhysicalContainer(
 			return nil, change
 		}
 		if network.Status.PhysicalNetworkRef == "" {
-			data.message = fmt.Sprintf("LogicalContainerNetwork %q has not published its backing physical network reference.", networkName)
+			data.message = fmt.Sprintf("LogicalContainerNetwork %q has not published its physical network reference.", networkName)
 			return nil, change
 		}
 
@@ -545,7 +545,7 @@ func (r *LogicalContainerTunnelProxyReconciler) ensurePhysicalContainer(
 			}},
 		}
 
-		createdContainer, createErr := createLogicalBacking(ctx, r.Client, r.NoCacheClient, proxy, desiredContainer, physicalContainerFinalizer,
+		createdContainer, createErr := createPhysicalResource(ctx, r.Client, r.NoCacheClient, proxy, desiredContainer, physicalContainerFinalizer,
 			&data.containerUID, &data.unobservedChildren, nil)
 		if createErr != nil {
 			log.Error(createErr, "Failed to declare tunnel container")
@@ -1012,7 +1012,7 @@ func (r *LogicalContainerTunnelProxyReconciler) findPhysicalContainer(
 
 	if owned != nil {
 		data.unobservedChildren.observeCached(owned)
-		if (data.containerUID != "" && owned.UID != data.containerUID) || !hasFinalizer(owned, LogicalBackingFinalizer) {
+		if (data.containerUID != "" && owned.UID != data.containerUID) || !hasFinalizer(owned, LogicalPhysicalHoldFinalizer) {
 			identityErr := fmt.Errorf("physical container %q UID or logical hold changed", owned.NamespacedName())
 			data.failMissing(identityErr.Error())
 			return nil, identityErr
@@ -1052,7 +1052,7 @@ func (r *LogicalContainerTunnelProxyReconciler) findPhysicalContainerImage(
 
 	if owned != nil {
 		data.unobservedChildren.observeCached(owned)
-		if (data.imageUID != "" && owned.UID != data.imageUID) || !hasFinalizer(owned, LogicalBackingFinalizer) {
+		if (data.imageUID != "" && owned.UID != data.imageUID) || !hasFinalizer(owned, LogicalPhysicalHoldFinalizer) {
 			identityErr := fmt.Errorf("physical image %q UID or logical hold changed", owned.NamespacedName())
 			data.failMissing(identityErr.Error())
 			return nil, identityErr
@@ -1704,7 +1704,7 @@ func (r *LogicalContainerTunnelProxyReconciler) handleLogicalTunnelProxyDeletion
 			}
 
 			if !hasFinalizer(container, physicalContainerFinalizer) {
-				if containerReleaseErr := ReleaseLogicalBackingFinalizer(ctx, r.Client, container); containerReleaseErr != nil && !apierrors.IsNotFound(containerReleaseErr) {
+				if containerReleaseErr := ReleaseLogicalPhysicalHoldFinalizer(ctx, r.Client, container); containerReleaseErr != nil && !apierrors.IsNotFound(containerReleaseErr) {
 					log.Error(containerReleaseErr, "Failed to release logical tunnel container hold")
 				}
 			}
@@ -1737,7 +1737,7 @@ func (r *LogicalContainerTunnelProxyReconciler) handleLogicalTunnelProxyDeletion
 				}
 
 				if !hasFinalizer(image, physicalContainerImageFinalizer) {
-					if imageReleaseErr := ReleaseLogicalBackingFinalizer(ctx, r.Client, image); imageReleaseErr != nil && !apierrors.IsNotFound(imageReleaseErr) {
+					if imageReleaseErr := ReleaseLogicalPhysicalHoldFinalizer(ctx, r.Client, image); imageReleaseErr != nil && !apierrors.IsNotFound(imageReleaseErr) {
 						log.Error(imageReleaseErr, "Failed to release logical tunnel image hold")
 					}
 				}
