@@ -45,6 +45,7 @@ import (
 	"github.com/microsoft/dcp/internal/dap"
 	"github.com/microsoft/dcp/internal/dcppaths"
 	internaltest "github.com/microsoft/dcp/internal/testutil"
+	"github.com/microsoft/dcp/pkg/commonapi"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/kubeconfig"
 	"github.com/microsoft/dcp/pkg/process"
@@ -941,7 +942,8 @@ func createDebugServingContainerProject(t *testing.T, ctx context.Context, apiCl
 		Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()},
 			Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{ImageRef: "image"}},
 			DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{
-				Directory: t.TempDir(), Args: []string{"test-adapter", command, "{{port}}"}, Mode: mode}}}}
+				Directory: t.TempDir(), Args: []string{"test-adapter", command, "{{port}}"}, Mode: mode,
+				Env: []commonapi.EnvVar{{Name: "ADAPTER_SETTING", Value: "kept"}, {Name: "DCP_SECURE_TOKEN", Value: "secret"}}}}}}
 	require.NoError(t, apiClient.Create(ctx, project))
 	project.Status.ProjectCommonStatus = readyDebugServingStatus()
 	project.Status.ContainerID, project.Status.ContainerRuntime = "container-id", "test-runtime"
@@ -1020,6 +1022,7 @@ func TestProjectDebugServingAdapterCompletion(t *testing.T) {
 	require.NoError(t, connection.SetReadDeadline(deadline))
 	executions := executor.FindAll([]string{"test-adapter"}, "", nil)
 	require.Len(t, executions, 1)
+	require.Equal(t, project.Spec.DebugAdapter.Directory, executions[0].Cmd.Dir)
 	body := `{"seq":2,"type":"event","event":"terminated"}`
 	payload := fmt.Sprintf("Content-Length: %d\r\n\r\n%s", len(body), body)
 	_, writeErr := io.WriteString(executions[0].Cmd.Stdout, payload)
@@ -1407,6 +1410,7 @@ func TestProjectDebugServingDirectContainerAdaptersExec(t *testing.T) {
 			require.Len(t, invocations, 1)
 			require.Equal(t, "container-id", invocations[0].Container)
 			require.Equal(t, "test-adapter", invocations[0].Command)
+			require.Equal(t, apiv2.DefaultContainerDebugAdapterDirectory, invocations[0].WorkingDirectory)
 			if mode == apiv2.DebugAdapterModeTCPConnect {
 				require.Equal(t, []string{"listen", strconv.Itoa(int(apiv2.DefaultContainerDebugAdapterPort))}, invocations[0].Args)
 				require.Nil(t, invocations[0].StdInStream)
@@ -1790,7 +1794,8 @@ func TestProjectDebugServingContainerAdapters(t *testing.T) {
 			require.Equal(t, "container-id", options.Container)
 			require.Equal(t, "test-adapter", options.Command)
 			require.Equal(t, []string{"stdio", "{{port}}"}, options.Args)
-			require.Empty(t, options.Env, "container adapters must not inherit host environment")
+			require.Equal(t, []containers.EnvVar{{Name: "ADAPTER_SETTING", Value: "kept"}}, options.Env,
+				"container adapters receive only declared variables, without DCP-only variables or host environment")
 			require.NoError(t, dap.WriteMessage(options.StdOutStream, dap.Message{
 				"seq": json.RawMessage("50"), "type": json.RawMessage(`"event"`), "event": json.RawMessage(`"process"`),
 				"body": json.RawMessage(`{"name":"container-target","systemProcessId":1,"isLocalProcess":true}`),

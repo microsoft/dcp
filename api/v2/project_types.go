@@ -86,6 +86,7 @@ const (
 // +k8s:openapi-gen=true
 type DebugAdapterConfig struct {
 	// Directory is the absolute host directory containing the adapter and its dependencies.
+	// Host adapters run with it as their working directory.
 	Directory string `json:"directory"`
 	// Args contains the executable name or path followed by its arguments.
 	// TCP modes replace {{port}} with the selected listening port.
@@ -114,6 +115,7 @@ type ContainerDebugAdapterConfig struct {
 	// DebugAdapterConfig.Directory is copied from the DCP host into the container before the prepared container starts.
 	DebugAdapterConfig `json:",inline"`
 	// ContainerDirectory overrides the container installation directory, defaulting to /opt/dcp/debug-adapter.
+	// Adapters executed in a running container use it as their working directory.
 	ContainerDirectory string `json:"containerDirectory,omitempty"`
 	// ExecutableFiles lists regular files relative to Directory that gain execute permissions when copied into the container.
 	// Paths use forward slashes without "." or ".." components.

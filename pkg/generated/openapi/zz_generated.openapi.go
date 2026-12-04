@@ -4552,7 +4552,7 @@ func schema_microsoft_dcp_api_v2_ContainerDebugAdapterConfig(ref common.Referenc
 				Properties: map[string]spec.Schema{
 					"directory": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Directory is the absolute host directory containing the adapter and its dependencies.",
+							Description: "Directory is the absolute host directory containing the adapter and its dependencies. Host adapters run with it as their working directory.",
 							Default:     "",
 							Type:        []string{"string"},
 							Format:      "",
@@ -4613,7 +4613,7 @@ func schema_microsoft_dcp_api_v2_ContainerDebugAdapterConfig(ref common.Referenc
 					},
 					"containerDirectory": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ContainerDirectory overrides the container installation directory, defaulting to /opt/dcp/debug-adapter.",
+							Description: "ContainerDirectory overrides the container installation directory, defaulting to /opt/dcp/debug-adapter. Adapters executed in a running container use it as their working directory.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -4988,7 +4988,7 @@ func schema_microsoft_dcp_api_v2_DebugAdapterConfig(ref common.ReferenceCallback
 				Properties: map[string]spec.Schema{
 					"directory": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Directory is the absolute host directory containing the adapter and its dependencies.",
+							Description: "Directory is the absolute host directory containing the adapter and its dependencies. Host adapters run with it as their working directory.",
 							Default:     "",
 							Type:        []string{"string"},
 							Format:      "",

@@ -302,6 +302,7 @@ func (runtime *projectDebugRuntime) launch(
 		}
 	}
 	cmd = exec.Command(args[0], args[1:]...)
+	cmd.Dir = project.GetDebugAdapter().Directory
 	cmd.Env = debugAdapterEnvironment(project.GetDebugAdapter())
 	cmd.WaitDelay = 2 * time.Second
 	diagnostic := adapterDiagnosticWriter{log: runtime.log.WithValues(
@@ -446,7 +447,9 @@ func (runtime *projectDebugRuntime) launchContainer(
 	}
 	var environment []containers.EnvVar
 	for _, entry := range project.Spec.DebugAdapter.Env {
-		environment = append(environment, containers.EnvVar{Name: entry.Name, Value: entry.Value})
+		if !launchenv.IsSuppressedVar(entry.Name) {
+			environment = append(environment, containers.EnvVar{Name: entry.Name, Value: entry.Value})
+		}
 	}
 	diagnostic := adapterDiagnosticWriter{log: runtime.log.WithValues(
 		logger.RESOURCE_LOG_STREAM_ID, project.GetResourceId(), "Project", project.NamespacedName(), "Execution", execution.status.ID)}
@@ -458,7 +461,7 @@ func (runtime *projectDebugRuntime) launchContainer(
 		}
 	}
 	options := containers.ExecContainerOptions{
-		Container: execution.containerID, Env: environment,
+		Container: execution.containerID, Env: environment, WorkingDirectory: project.Spec.DebugAdapter.GetContainerDirectory(),
 		StreamCommandOptions: containers.StreamCommandOptions{StdOutStream: usvc_io.NopWriteCloser(diagnostic), StdErrStream: usvc_io.NopWriteCloser(diagnostic)},
 	}
 	if project.GetDebugAdapter().EffectiveMode() == apiv2.DebugAdapterModeStdio {
