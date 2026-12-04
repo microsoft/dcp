@@ -563,6 +563,13 @@ func (r *ProjectContainerReconciler) observeProjectContainer(
 		}
 		return nil, noChange, missingErr
 	}
+	return physical, r.applyProjectContainerPhysicalStatus(resource, data, physical), nil
+}
+
+// applyProjectContainerPhysicalStatus projects the observed owned container's status and log source onto the Project.
+func (r *ProjectContainerReconciler) applyProjectContainerPhysicalStatus(
+	resource *apiv2.ProjectContainer, data *projectContainerData, physical *apiv2.PhysicalContainer,
+) objectChange {
 	change := setValue(&resource.Status.ContainerID, physical.Status.ContainerID)
 	change |= setValue(&resource.Status.ContainerRuntime, r.containerRuntimeName)
 	change |= setValue(&resource.Status.ContainerName, physical.Status.ContainerName)
@@ -595,7 +602,7 @@ func (r *ProjectContainerReconciler) observeProjectContainer(
 		resource.Status.RuntimeLogs = source
 		change |= statusChanged
 	}
-	return physical, change, nil
+	return change
 }
 
 func (r *ProjectContainerReconciler) findProjectContainer(ctx context.Context, resource *apiv2.ProjectContainer, data *projectContainerData) (*apiv2.PhysicalContainer, error) {
@@ -724,41 +731,63 @@ func (r *ProjectContainerReconciler) handleDeletionRequest(
 	}
 
 	observeProjectProcesses(r.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
-	cleaned, cleanupErr := r.cleanupProjectPhysicalResources(ctx, resource, data, log)
+	cleaned, cleanupChange, cleanupErr := r.cleanupProjectPhysicalResources(ctx, resource, data, log)
 	if cleanupErr != nil {
 		delay = LongDelay
-		return additionalReconciliationNeeded, delay
+		return cleanupChange | additionalReconciliationNeeded, delay
 	}
 	if !cleaned || !endpointsDeleted || endpointDeleteErr != nil {
-		return additionalReconciliationNeeded, delay
+		return cleanupChange | additionalReconciliationNeeded, delay
 	}
 
+	r.discardProjectData(resource.NamespacedName())
+	data = nil
 	return deleteFinalizer(resource, projectContainerFinalizer, log), delay
+}
+
+// discardProjectData removes controller state for a Project whose deletion has completed.
+func (r *ProjectContainerReconciler) discardProjectData(name types.NamespacedName) {
+	uid, data := r.projects.BorrowByNamespacedName(name)
+	if data == nil {
+		return
+	}
+	defer logger.ReleaseResourceLog((&apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{UID: uid}}).GetResourceId())
+	r.projects.DeleteByNamespacedName(name)
 }
 
 func (r *ProjectContainerReconciler) cleanupProjectPhysicalResources(
 	ctx context.Context, resource *apiv2.ProjectContainer, data *projectContainerData, log logr.Logger,
-) (bool, error) {
+) (bool, objectChange, error) {
 	options := []ctrl_client.ListOption{ctrl_client.InNamespace(resource.Namespace),
 		ctrl_client.MatchingFields{projectContainerOwnerUIDField: string(resource.UID)}}
 
 	var physicals apiv2.PhysicalContainerList
 	if listErr := r.List(ctx, &physicals, options...); listErr != nil {
 		log.Error(listErr, "Failed to list Project physical containers before deletion")
-		return false, listErr
+		return false, noChange, listErr
 	}
 	if resolveErr := resolveUnobservedLogicalChildren(ctx, r.NoCacheClient, resource, data.unobservedChildren, &physicals.Items); resolveErr != nil {
 		log.Error(resolveErr, "Failed to resolve unobserved Project physical containers before deletion")
-		return false, resolveErr
+		return false, noChange, resolveErr
 	}
+	change := noChange
 	if len(physicals.Items) != 0 {
+		if len(physicals.Items) == 1 && data.physicalUID == "" {
+			data.physicalUID, data.physicalName = physicals.Items[0].UID, physicals.Items[0].Name
+		}
 		waiting := false
 		for i := range physicals.Items {
 			physical := &physicals.Items[i]
-			if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeDirect &&
-				(data.physicalUID == "" || data.physicalUID == physical.UID) {
-				data.finishedAt = physical.Status.FinishedAt
-				data.exitCode = cloneInt32Pointer(physical.Status.ExitCode)
+			if physical.UID == data.physicalUID {
+				change |= r.applyProjectContainerPhysicalStatus(resource, data, physical)
+				if !data.terminal() {
+					if physical.DeletionTimestamp.IsZero() {
+						data.updateLifecycleFromContainer(resource, physical)
+					} else if !hasFinalizer(physical, physicalContainerFinalizer) {
+						data.state, data.reason, data.message = projectStateStopped, apiv2.ProjectReasonStopped,
+							"DCP stopped the physical container for deletion."
+					}
+				}
 			}
 			if deleteErr := r.deleteProjectPhysicalResource(ctx, physical); deleteErr != nil {
 				log.Error(deleteErr, "Failed to request Project physical container deletion", "PhysicalContainer", physical.NamespacedName())
@@ -777,17 +806,17 @@ func (r *ProjectContainerReconciler) cleanupProjectPhysicalResources(
 				}
 			}
 		}
-		return false, nil
+		return false, change, nil
 	}
 
 	var images apiv2.PhysicalContainerImageList
 	if listErr := r.List(ctx, &images, options...); listErr != nil {
 		log.Error(listErr, "Failed to list Project physical images before deletion")
-		return false, listErr
+		return false, noChange, listErr
 	}
 	if resolveErr := resolveUnobservedLogicalChildren(ctx, r.NoCacheClient, resource, data.unobservedChildren, &images.Items); resolveErr != nil {
 		log.Error(resolveErr, "Failed to resolve unobserved Project physical images before deletion")
-		return false, resolveErr
+		return false, noChange, resolveErr
 	}
 	if len(images.Items) != 0 {
 		waiting := false
@@ -810,9 +839,9 @@ func (r *ProjectContainerReconciler) cleanupProjectPhysicalResources(
 				}
 			}
 		}
-		return false, nil
+		return false, change, nil
 	}
-	return true, nil
+	return true, change, nil
 }
 
 func (r *ProjectContainerReconciler) deleteProjectPhysicalResource(ctx context.Context, resource ctrl_client.Object) error {

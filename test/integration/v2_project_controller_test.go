@@ -12,6 +12,7 @@ import (
 	"maps"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv1 "github.com/microsoft/dcp/api/v1"
@@ -994,6 +996,85 @@ func TestV2ProjectContainerDirectExecution(t *testing.T) {
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, physical)
 	waitContainerMissing(t, ctx, running.Status.ContainerID)
+}
+
+// Verifies that deleting a running direct Project projects the physical resource's stop and completed runtime log source
+// while its physical cleanup is pending, then removes the Project once the physical resource is gone.
+func TestV2ProjectDeletionProjectsPhysicalStop(t *testing.T) {
+	t.Parallel()
+	const holdFinalizer = "test.dcp.microsoft.com/hold"
+	for _, kind := range []string{"process", "container"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+			t.Cleanup(cancel)
+			namespace := createActiveV2Namespace(t, ctx, "v2-project-delete-stop-"+kind)
+			var resource apiv2.ProjectObject
+			var physical types.NamespacedName
+			var setHold func(func([]string) []string) error
+			if kind == "process" {
+				process := serviceProjectProcess("project", namespace.Name, t.TempDir(), nil, nil)
+				process.Spec.LaunchMode = apiv2.ProjectLaunchModeDirect
+				process.Spec.DebugAdapter = &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{namespace.Name + "-adapter"}}
+				require.NoError(t, client.Create(ctx, process))
+				running := waitProjectPhase(t, ctx, client, process, apiv2.ProjectPhaseActive)
+				resource, physical = process, types.NamespacedName{Namespace: namespace.Name, Name: running.Status.PhysicalProcessRef}
+				setHold = func(update func([]string) []string) error {
+					return retryOnConflictEx(ctx, client, physical, func(updateCtx context.Context, current *apiv2.PhysicalProcess) error {
+						current.Finalizers = update(current.Finalizers)
+						return client.Update(updateCtx, current)
+					})
+				}
+			} else {
+				container := serviceProjectContainer("project", namespace.Name, t.TempDir(), nil, nil)
+				container.Spec.LaunchMode = apiv2.ProjectLaunchModeDirect
+				container.Spec.Container.Entrypoint = "application"
+				container.Spec.DebugAdapter = &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}
+				require.NoError(t, client.Create(ctx, container))
+				running := waitProjectPhase(t, ctx, client, container, apiv2.ProjectPhaseActive)
+				resource, physical = container, types.NamespacedName{Namespace: namespace.Name, Name: running.Status.PhysicalContainerRef}
+				setHold = func(update func([]string) []string) error {
+					return retryOnConflictEx(ctx, client, physical, func(updateCtx context.Context, current *apiv2.PhysicalContainer) error {
+						current.Finalizers = update(current.Finalizers)
+						return client.Update(updateCtx, current)
+					})
+				}
+			}
+			require.NoError(t, setHold(func(finalizers []string) []string { return append(finalizers, holdFinalizer) }))
+
+			require.NoError(t, client.Delete(ctx, resource))
+			// The test hold keeps the physical resource after its own cleanup, so the Project's deletion-time status stays observable.
+			expectedPhase := apiv2.ProjectPhaseStopped
+			if kind == "process" {
+				expectedPhase = apiv2.ProjectPhaseExited
+			}
+			require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, true, func(pollCtx context.Context) (bool, error) {
+				current := resource.DeepCopyObject().(apiv2.ProjectObject)
+				if getErr := client.Get(pollCtx, ctrl_client.ObjectKeyFromObject(resource), current); getErr != nil {
+					return false, getErr
+				}
+				status := current.GetProjectStatus()
+				ready := apimeta.FindStatusCondition(status.Conditions, string(apiv2.ConditionReady))
+				var runtimeLogs *apiv2.LogSource
+				switch typed := current.(type) {
+				case *apiv2.ProjectProcess:
+					runtimeLogs = typed.Status.RuntimeLogs
+				case *apiv2.ProjectContainer:
+					runtimeLogs = typed.Status.RuntimeLogs
+				}
+				return status.Phase == expectedPhase && ready != nil && ready.Status == metav1.ConditionFalse &&
+					ready.Reason == string(apiv2.ProjectReasonStopped) && runtimeLogs != nil && runtimeLogs.Complete, nil
+			}))
+
+			require.NoError(t, setHold(func(finalizers []string) []string {
+				return slices.DeleteFunc(finalizers, func(finalizer string) bool { return finalizer == holdFinalizer })
+			}))
+			require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, true, func(pollCtx context.Context) (bool, error) {
+				getErr := client.Get(pollCtx, ctrl_client.ObjectKeyFromObject(resource), resource.DeepCopyObject().(apiv2.ProjectObject))
+				return apierrors.IsNotFound(getErr), nil
+			}))
+		})
+	}
 }
 
 // Verifies that direct ProjectContainer execution waits for start, runs the configured command

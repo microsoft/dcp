@@ -340,6 +340,12 @@ func (r *ProjectProcessReconciler) cleanupProjectProcesses(
 		if physical.Name == projectProcessPhysicalName(resource) && (data.physicalUID == "" || data.physicalUID == physical.UID) {
 			data.physicalUID, data.physicalName = physical.UID, physical.Name
 			data.observePhysical(physical)
+			if !data.terminal() {
+				data.updateLifecycleFromProcess(physical)
+				if data.state == projectStateExited && !physical.DeletionTimestamp.IsZero() {
+					data.reason = apiv2.ProjectReasonStopped
+				}
+			}
 		}
 		if physical.DeletionTimestamp.IsZero() {
 			uid := physical.UID
@@ -588,11 +594,13 @@ func (r *ProjectProcessReconciler) handleDeletionRequest(
 		r.projects.Store(resource.NamespacedName(), resource.UID, data.Clone())
 	}
 	defer func() {
-		_ = r.projects.Update(resource.NamespacedName(), resource.UID, data)
-		projectionChange, _, valid := data.applyTo(resource)
-		change |= projectionChange
-		if !valid {
-			log.Error(fmt.Errorf("invalid ProjectProcess state %v", data.state), "ProjectProcess reached invalid reconciliation state")
+		if data != nil {
+			_ = r.projects.Update(resource.NamespacedName(), resource.UID, data)
+			projectionChange, _, valid := data.applyTo(resource)
+			change |= projectionChange
+			if !valid {
+				log.Error(fmt.Errorf("invalid ProjectProcess state %v", data.state), "ProjectProcess reached invalid reconciliation state")
+			}
 		}
 	}()
 	// Endpoints are withdrawn before waiting for debug sessions so deletion stops routing immediately.
@@ -608,7 +616,19 @@ func (r *ProjectProcessReconciler) handleDeletionRequest(
 	if !cleaned || cleanupErr != nil || !endpointsDeleted || endpointDeleteErr != nil {
 		return additionalReconciliationNeeded, delay
 	}
+	r.discardProjectData(resource.NamespacedName())
+	data = nil
 	return deleteFinalizer(resource, projectProcessFinalizer, log), delay
+}
+
+// discardProjectData removes controller state for a Project whose deletion has completed.
+func (r *ProjectProcessReconciler) discardProjectData(name types.NamespacedName) {
+	uid, data := r.projects.BorrowByNamespacedName(name)
+	if data == nil {
+		return
+	}
+	defer logger.ReleaseResourceLog((&apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{UID: uid}}).GetResourceId())
+	r.projects.DeleteByNamespacedName(name)
 }
 
 type projectProcessData struct {
