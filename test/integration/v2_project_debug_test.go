@@ -582,9 +582,9 @@ func TestV2ProjectProcessDebugSessionsAcrossNamespaces(t *testing.T) {
 	})
 }
 
-// Verifies that the ProjectProcess controller publishes service endpoints only after a ready debug session
-// requests launch, including a noDebug launch whose adapter omits initialized, and withdraws them when
-// that session disconnects, ending the run, or the ProjectProcess is deleted.
+// Verifies that the ProjectProcess controller publishes service endpoints only after a ready debug session's adapter
+// reports a successful launch, including a noDebug launch whose adapter omits initialized, never for a rejected launch,
+// and withdraws them when that session disconnects, ending the run, or the ProjectProcess is deleted.
 func TestV2ProjectProcessEndpointsFollowLaunchedSession(t *testing.T) {
 	t.Parallel()
 	for _, ending := range []string{"disconnect", "delete", "uninitialized-launch"} {
@@ -622,7 +622,16 @@ func TestV2ProjectProcessEndpointsFollowLaunchedSession(t *testing.T) {
 			require.NoError(t, client.List(ctx, &endpoints, ctrl_client.InNamespace(namespace.Name)))
 			require.Empty(t, endpoints.Items, "endpoints must not be published before launch")
 
-			sendProjectProtocolRequest(t, connection, `{"seq":3,"type":"request","command":"launch","arguments":{"noDebug":true}}`)
+			sendProjectProtocolRequest(t, connection, `{"seq":3,"type":"request","command":"launch","arguments":{"noDebug":true,"_testResponse":"reject"}}`)
+			readProjectDebugMessage(t, connection)
+			waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
+				return current.Status.Debug != nil && len(current.Status.Debug.Sessions) == 1 && current.Status.Debug.Sessions[0].Progress != nil &&
+					current.Status.Debug.Sessions[0].Progress.LaunchRequested && !current.Status.Debug.Sessions[0].Progress.LaunchSucceeded, nil
+			})
+			require.NoError(t, client.List(ctx, &endpoints, ctrl_client.InNamespace(namespace.Name)))
+			require.Empty(t, endpoints.Items, "endpoints must not be published after a rejected launch")
+
+			sendProjectProtocolRequest(t, connection, `{"seq":4,"type":"request","command":"launch","arguments":{"noDebug":true}}`)
 			readProjectDebugMessage(t, connection)
 			require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
 				listErr := client.List(pollCtx, &endpoints, ctrl_client.InNamespace(namespace.Name))

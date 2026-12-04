@@ -1335,7 +1335,7 @@ func TestProjectDebugServingContainerStdioPrimary(t *testing.T) {
 }
 
 // Verifies that ProjectDebugStorage answers a direct-mode Project's launch request with a DAP error without forwarding it,
-// keeps the session open for a following attach, and records the rejection in the session's progress.
+// keeps the session open for a following attach, and records the rejection without tracking the launch as requested.
 func TestProjectDebugServingDirectModeRejectsLaunch(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -1389,7 +1389,7 @@ func TestProjectDebugServingDirectModeRejectsLaunch(t *testing.T) {
 			return false, nil
 		}
 		progress := debug.Sessions[0].Progress
-		return progress.AttachRequested && progress.LaunchRequested && !progress.LaunchSucceeded, nil
+		return progress.AttachRequested && !progress.LaunchRequested && !progress.LaunchSucceeded, nil
 	}))
 	closeDebugServing(t, connection)
 }

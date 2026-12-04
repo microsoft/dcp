@@ -439,7 +439,7 @@ const (
 type ProjectProcessTemplate struct {
 	LogicalProcessConfig `json:",inline"`
 	// Ports declares named service-backed endpoints for the process.
-	// Endpoints are published while a direct application is running or a ready debug session has requested launch.
+	// Endpoints are published while a direct application is running or a ready debug session's launch succeeded.
 	// +listType=atomic
 	Ports []LogicalProcessPort `json:"ports,omitempty"`
 }
@@ -449,7 +449,7 @@ type ProjectProcessTemplate struct {
 type ProjectContainerTemplate struct {
 	LogicalContainerConfig `json:",inline"`
 	// Ports declares named service-backed endpoints for the container.
-	// Endpoints are published while a direct application is running or a ready debug session has requested launch.
+	// Endpoints are published while a direct application is running or a ready debug session's launch succeeded.
 	// +listType=atomic
 	Ports []LogicalContainerPort `json:"ports,omitempty"`
 }

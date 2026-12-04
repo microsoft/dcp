@@ -256,13 +256,13 @@ func prepareProjectValues(
 	return ports, resolvedArgs, resolvedEnv, nil
 }
 
-// projectLaunchedSessionReady reports whether a connected session is ready and has requested launch.
+// projectLaunchedSessionReady reports whether a connected session is ready and its adapter reported a successful launch.
 func projectLaunchedSessionReady(status *apiv2.ProjectCommonStatus) bool {
 	if status.Debug == nil {
 		return false
 	}
 	for _, session := range status.Debug.Sessions {
-		if session.Phase == apiv2.ProjectDebugPhaseRunning && session.Progress != nil && session.Progress.LaunchRequested &&
+		if session.Phase == apiv2.ProjectDebugPhaseRunning && session.Progress != nil && session.Progress.LaunchSucceeded &&
 			apimeta.IsStatusConditionTrue(session.Conditions, string(apiv2.ConditionReady)) {
 			return true
 		}

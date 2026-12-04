@@ -293,13 +293,10 @@ func (session *bridgeSession) forwardClientToAdapter() bridgeResult {
 	}
 }
 
-// rejectClientRequest records a request refused by admission and answers it with a failed response,
-// returning a result only when the session can no longer continue.
+// rejectClientRequest records the rejection of a request refused by admission, without tracking the request itself,
+// and answers it with a failed response, returning a result only when the session can no longer continue.
 func (session *bridgeSession) rejectClientRequest(request Message, rejection error) *bridgeResult {
 	command := request.text("command")
-	if progressErr := session.tracker.message(ClientToAdapter, request); progressErr != nil {
-		return &bridgeResult{endpoint: bridgeClient, progressErr: progressErr}
-	}
 	if progressErr := session.tracker.update(func(state *SessionState) error {
 		state.Message = fmt.Sprintf("Rejected %s: %s", command, rejection.Error())
 		return nil

@@ -183,7 +183,7 @@ func TestSessionRecordsExitedEventExitCodes(t *testing.T) {
 }
 
 // Verifies that Bridge answers a request refused by admission with a failed response correlated to the client's
-// sequence, never forwards it, records the rejection in session state, and keeps forwarding later requests.
+// sequence, never forwards or tracks it as requested, records the rejection message, and keeps forwarding later requests.
 func TestBridgeAdmissionRejectsRequestWithoutForwarding(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, 0)
@@ -242,7 +242,7 @@ func TestBridgeAdmissionRejectsRequestWithoutForwarding(t *testing.T) {
 			break
 		}
 	}
-	require.True(t, rejection.LaunchRequested)
+	require.False(t, rejection.LaunchRequested)
 	require.Equal(t, "Rejected launch: launch is not permitted", rejection.Message)
 	require.True(t, snapshots[len(snapshots)-1].AttachRequested)
 }
