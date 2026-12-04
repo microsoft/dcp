@@ -83,7 +83,7 @@ const (
 	LogicalContainerReasonStopped ConditionReason = "Stopped"
 	// LogicalContainerReasonFailedToStart indicates that startup could not complete.
 	LogicalContainerReasonFailedToStart ConditionReason = "FailedToStart"
-	// LogicalContainerReasonMissing indicates that a previously running backing is unavailable or no longer owned.
+	// LogicalContainerReasonMissing indicates that a previously running physical resource is unavailable or no longer owned.
 	LogicalContainerReasonMissing ConditionReason = "Missing"
 	// LogicalContainerReasonLookupFailed indicates that current state cannot be confirmed.
 	LogicalContainerReasonLookupFailed ConditionReason = "LookupFailed"
@@ -311,7 +311,7 @@ type LogicalContainerStatus struct {
 	// StartupLogs identifies output from the physical image dependency.
 	StartupLogs *LogSource `json:"startupLogs,omitempty"`
 
-	// RuntimeLogs identifies output from the backing physical container.
+	// RuntimeLogs identifies output from the physical container.
 	RuntimeLogs *LogSource `json:"runtimeLogs,omitempty"`
 
 	// Phase summarizes the container lifecycle.
@@ -319,7 +319,7 @@ type LogicalContainerStatus struct {
 	// +optional
 	Phase LogicalContainerPhase `json:"phase,omitempty"`
 
-	// PhysicalContainerRef identifies the backing PhysicalContainer using <name> or <namespace>/<name>.
+	// PhysicalContainerRef identifies the PhysicalContainer using <name> or <namespace>/<name>.
 	// Cross-namespace references are not supported.
 	PhysicalContainerRef string `json:"physicalContainerRef,omitempty"`
 
@@ -388,7 +388,7 @@ func (c *LogicalContainer) GetResourceId() string {
 	return fmt.Sprintf("logicalcontainer-%s", c.UID)
 }
 
-// GetLogSource describes the runtime capture observed for the backing physical container.
+// GetLogSource describes the runtime capture observed for the physical container.
 func (c *LogicalContainer) GetLogSource() *LogSource {
 	return c.Status.RuntimeLogs
 }
