@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -49,6 +50,7 @@ type delayFlagData struct {
 	readyFile      string
 	dapStdio       bool
 	echoStdio      bool
+	stderrBytes    int
 }
 
 var (
@@ -67,6 +69,10 @@ const (
 	readyFileFlag      = "ready-file"
 	dapStdioFlag       = "dap-stdio"
 	echoStdioFlag      = "echo-stdio"
+	stderrBytesFlag    = "stderr-bytes"
+
+	// The length of each line written to stderr when --stderr-bytes is specified, including the line terminator.
+	stderrLineSize = 1024
 )
 
 func newMainCommand(log *logger.Logger) *cobra.Command {
@@ -94,6 +100,7 @@ You can also ask it to exit with a specific exit code.`,
 	cmd.Flags().StringVar(&flags.readyFile, readyFileFlag, "", "Create this file after all direct children have started. The file must not already exist. This option is not passed to children.")
 	cmd.Flags().BoolVar(&flags.dapStdio, dapStdioFlag, false, "Serve minimal DAP responses on stdin/stdout and exit after disconnect. This option is not passed to children.")
 	cmd.Flags().BoolVar(&flags.echoStdio, echoStdioFlag, false, "Echo raw stdin to stdout until EOF and announce readiness on stderr. This option is not passed to children.")
+	cmd.Flags().IntVar(&flags.stderrBytes, stderrBytesFlag, 0, "Write at least this many bytes of output, in 1 KiB lines, to stderr after starting children, before reporting readiness. Writing blocks while stderr is a full pipe. This option is not passed to children.")
 
 	return cmd
 }
@@ -116,14 +123,17 @@ func runMain(log logr.Logger) error {
 	if flags.holdPipe && flags.childSpec == "" {
 		return fmt.Errorf("the %s flag requires %s", holdPipeFlag, childSpecFlag)
 	}
+	if flags.stderrBytes < 0 {
+		return fmt.Errorf("the %s value cannot be negative", stderrBytesFlag)
+	}
 	if flags.dapStdio {
-		if flags.childSpec != "" || flags.reportReady || flags.readyFile != "" || flags.echoStdio {
+		if flags.childSpec != "" || flags.reportReady || flags.readyFile != "" || flags.echoStdio || flags.stderrBytes != 0 {
 			return fmt.Errorf("DAP mode cannot be combined with child or readiness output")
 		}
 		return serveDAP(os.Stdin, os.Stdout)
 	}
 	if flags.echoStdio {
-		if flags.childSpec != "" || flags.reportReady || flags.readyFile != "" {
+		if flags.childSpec != "" || flags.reportReady || flags.readyFile != "" || flags.stderrBytes != 0 {
 			return fmt.Errorf("stdio echo mode cannot be combined with child or readiness output")
 		}
 		return echoStdio(os.Stdin, os.Stdout, os.Stderr)
@@ -158,6 +168,11 @@ func runMain(log logr.Logger) error {
 	err := runChildrenAsNeeded()
 	if err != nil {
 		return err
+	}
+	if flags.stderrBytes > 0 {
+		if writeErr := writeStderrOutput(flags.stderrBytes); writeErr != nil {
+			return writeErr
+		}
 	}
 	if flags.reportReady {
 		fmt.Fprintf(os.Stdout, "Ready: %d\n", os.Getpid())
@@ -266,5 +281,17 @@ func runChildrenAsNeeded() error {
 		}(cmd)
 	}
 
+	return nil
+}
+
+// writeStderrOutput writes at least size bytes of output to stderr, in lines of stderrLineSize bytes.
+func writeStderrOutput(size int) error {
+	line := append(bytes.Repeat([]byte{'x'}, stderrLineSize-1), '\n')
+	block := bytes.Repeat(line, 64)
+	for written := 0; written < size; written += len(block) {
+		if _, writeErr := os.Stderr.Write(block); writeErr != nil {
+			return fmt.Errorf("could not write output to stderr: %w", writeErr)
+		}
+	}
 	return nil
 }

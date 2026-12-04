@@ -19,6 +19,7 @@ import (
 
 	"github.com/microsoft/dcp/internal/apiserver"
 	"github.com/microsoft/dcp/internal/appmgmt"
+	container_flags "github.com/microsoft/dcp/internal/containers/flags"
 	"github.com/microsoft/dcp/internal/dcppaths"
 	"github.com/microsoft/dcp/internal/hosting"
 	"github.com/microsoft/dcp/internal/notifications"
@@ -267,6 +268,9 @@ func newRunControllersService(appRootDir string, invocationFlags []string, log l
 		return nil, fmt.Errorf("could not identify controller host parent: %w", identityErr)
 	}
 	allArgs = append(allArgs, "--monitor-identity-time", monitorHandle.IdentityTime.Format(osutil.RFC3339MiliTimestampFormat))
+
+	// Only the built-in controller host supports the test container orchestrator.
+	allArgs = append(allArgs, container_flags.GetTestContainerOrchestratorSocketInvocationFlag()...)
 
 	dcpPath, dcpPathErr := dcppaths.GetDcpExePath()
 	if dcpPathErr != nil {
