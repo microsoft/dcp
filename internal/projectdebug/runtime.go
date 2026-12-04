@@ -33,6 +33,7 @@ import (
 	"github.com/microsoft/dcp/pkg/commonapi"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/logger"
+	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/randdata"
 	"github.com/microsoft/dcp/pkg/resiliency"
@@ -164,9 +165,19 @@ func (execution *projectDebugExecution) stopExecution() error {
 	if execution.containerID != "" {
 		return execution.stopContainer()
 	}
-	cleanupCtx, cancel := process.WithDetachedStopTimeout(execution.runtime.ctx)
-	defer cancel()
-	stopErr := execution.runtime.executor.StopProcess(cleanupCtx, execution.handle)
+	var cleanupCtx context.Context
+	var cancel context.CancelFunc
+	var stopErr error
+	if osutil.IsWindows() {
+		// Windows stops through an out-of-process monitor so it can attach to the adapter's console.
+		cleanupCtx, cancel = process.WithDetachedMonitoredProcessStopTimeout(execution.runtime.ctx)
+		defer cancel()
+		stopErr = dcpproc.StopProcessTree(cleanupCtx, execution.runtime.executor, execution.handle, execution.runtime.log)
+	} else {
+		cleanupCtx, cancel = process.WithDetachedStopTimeout(execution.runtime.ctx)
+		defer cancel()
+		stopErr = execution.runtime.executor.StopProcess(cleanupCtx, execution.handle)
+	}
 	if process.IsProcessGoneErr(stopErr) && !errors.Is(stopErr, process.ErrIncompleteProcessTree) {
 		stopErr = nil
 	}
@@ -304,6 +315,10 @@ func (runtime *projectDebugRuntime) launch(
 	cmd = exec.Command(args[0], args[1:]...)
 	cmd.Dir = project.GetDebugAdapter().Directory
 	cmd.Env = debugAdapterEnvironment(project.GetDebugAdapter())
+	if osutil.IsWindows() {
+		// A separate console keeps console control events sent by the adapter or its debuggees away from DCP.
+		process.ForkFromParent(cmd)
+	}
 	cmd.WaitDelay = 2 * time.Second
 	diagnostic := adapterDiagnosticWriter{log: runtime.log.WithValues(
 		logger.RESOURCE_LOG_STREAM_ID, project.GetResourceId(), "Project", project.NamespacedName(), "Execution", string(id))}

@@ -31,10 +31,7 @@ func TestProjectDebugReleasePreservesDescendantCleanupWarning(t *testing.T) {
 	defer cancel()
 	apiClient, writer := startProjectDebugStatusServer(t, ctx)
 	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
-	executor := &adapterServingExecutor{
-		TestProcessExecutor: internaltest.NewTestProcessExecutor(context.WithoutCancel(ctx)),
-		stops:               make(map[process.Pid_t]func()),
-	}
+	executor := newAdapterServingExecutor(ctx)
 	t.Cleanup(executor.Dispose)
 	debugRuntime := newProjectDebugRuntime(ctx, executor, writer, logr.Discard())
 	execution, transport, release, acquireErr := debugRuntime.acquire(ctx, project)

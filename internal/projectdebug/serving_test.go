@@ -44,10 +44,12 @@ import (
 	"github.com/microsoft/dcp/internal/containers"
 	"github.com/microsoft/dcp/internal/dap"
 	"github.com/microsoft/dcp/internal/dcppaths"
+	"github.com/microsoft/dcp/internal/dcpproc"
 	internaltest "github.com/microsoft/dcp/internal/testutil"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/kubeconfig"
+	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
@@ -98,8 +100,7 @@ func TestProjectDebugMonitorsAdapterBeforeRunningPublication(t *testing.T) {
 	require.NoError(t, pathErr)
 	apiClient, writer := startProjectDebugStatusServer(t, ctx)
 	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeStdio, "stdio")
-	executor := &adapterServingExecutor{TestProcessExecutor: internaltest.NewTestProcessExecutor(context.WithoutCancel(ctx)),
-		stops: make(map[process.Pid_t]func())}
+	executor := newAdapterServingExecutor(ctx)
 	t.Cleanup(executor.Dispose)
 	var monitored atomic.Bool
 	writer.storage = &adapterRunningStatusInterceptor{Updater: writer.storage, intercept: func(execution *apiv2.ProjectDebugExecutionStatus) error {
@@ -420,7 +421,8 @@ func TestProjectDebugServingConcurrentProviderAcquisition(t *testing.T) {
 }
 
 // Verifies that Project stop terminates active adapter sessions and processes independently of
-// application status, without waiting for the client to close its WebSocket.
+// application status, without waiting for the client to close its WebSocket; on Windows, adapters stop through the
+// dcp stop-process-tree subcommand.
 func TestProjectDebugServingParentStop(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -448,6 +450,12 @@ func TestProjectDebugServingParentStop(t *testing.T) {
 	executions := executor.FindAll([]string{"test-adapter"}, "", nil)
 	require.Len(t, executions, 1)
 	require.True(t, process.IsProcessGoneErr(executor.CheckProcessRunning(process.NewHandle(executions[0].PID, executions[0].StartedAt))))
+	if osutil.IsWindows() {
+		dcpPath, dcpPathErr := dcppaths.GetDcpExePath()
+		require.NoError(t, dcpPathErr)
+		stops := executor.FindAll([]string{dcpPath, "stop-process-tree", "--pid", strconv.FormatInt(int64(executions[0].PID), 10)}, "", nil)
+		require.Len(t, stops, 1, "Windows adapters stop through the out-of-process tree stop")
+	}
 }
 
 // Verifies that a direct application's exit refuses a waiting debug request without starting an adapter,
@@ -795,6 +803,47 @@ func (executor *adapterServingExecutor) StopProcess(ctx context.Context, handle 
 	return stopErr
 }
 
+// newAdapterServingExecutor creates a test executor whose exit callbacks outlive ctx, so they remain deliverable
+// during server shutdown cleanup.
+func newAdapterServingExecutor(ctx context.Context) *adapterServingExecutor {
+	dcppaths.EnableTestPathProbing()
+	executor := &adapterServingExecutor{TestProcessExecutor: internaltest.NewTestProcessExecutor(context.WithoutCancel(ctx)), stops: make(map[process.Pid_t]func())}
+	// Windows stops adapters through the dcp stop-process-tree subcommand, which this executor simulates.
+	executor.InstallAutoExecution(internaltest.AutoExecution{
+		Condition:  internaltest.ProcessSearchCriteria{Command: []string{"dcp", "stop-process-tree"}},
+		RunCommand: executor.simulateStopProcessTree,
+	})
+	return executor
+}
+
+// simulateStopProcessTree stops the requested adapter through this executor's injected stop behavior and reports
+// the outcome with the dcp stop-process-tree exit codes.
+func (executor *adapterServingExecutor) simulateStopProcessTree(execution *internaltest.ProcessExecution) int32 {
+	index := slices.Index(execution.Cmd.Args, "--pid")
+	if index < 0 || index+1 >= len(execution.Cmd.Args) {
+		return 1
+	}
+	pid, pidErr := process.StringToPidT(execution.Cmd.Args[index+1])
+	if pidErr != nil {
+		return 1
+	}
+	handle, handleErr := executor.FindProcessHandle(pid)
+	if handleErr != nil {
+		return dcpproc.StopProcessTreeProcessGoneExitCode
+	}
+	stopErr := executor.StopProcess(context.Background(), handle)
+	switch {
+	case stopErr == nil:
+		return 0
+	case errors.Is(stopErr, process.ErrIncompleteProcessTree):
+		return dcpproc.StopProcessTreeIncompleteExitCode
+	case process.IsProcessGoneErr(stopErr):
+		return dcpproc.StopProcessTreeProcessGoneExitCode
+	default:
+		return 1
+	}
+}
+
 func (executor *adapterServingExecutor) CheckProcessRunning(handle process.ProcessHandle) error {
 	if executor.unconfirmed.Load() {
 		return nil
@@ -804,8 +853,7 @@ func (executor *adapterServingExecutor) CheckProcessRunning(handle process.Proce
 
 func startDebugServingTest(t *testing.T, ctx context.Context, containerRuntime ...func(context.Context, string) (containerAdapterRuntime, error)) (ctrlclient.WithWatch, *clientrest.Config, *adapterServingExecutor) {
 	t.Helper()
-	// Exit callbacks must remain deliverable while the server is performing shutdown cleanup.
-	executor := &adapterServingExecutor{TestProcessExecutor: internaltest.NewTestProcessExecutor(context.WithoutCancel(ctx)), stops: make(map[process.Pid_t]func())}
+	executor := newAdapterServingExecutor(ctx)
 	var clientConfig *clientrest.Config
 	apiClient, _ := startProjectDebugStatusServer(t, ctx, func(config *tiltapiserver.Config, writer *projectDebugStatusWriter) {
 		clientConfig = clientrest.CopyConfig(config.GenericConfig.LoopbackClientConfig)
