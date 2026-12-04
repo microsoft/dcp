@@ -154,7 +154,6 @@ func (r *ProjectProcessReconciler) manageProject(
 	change := noChange
 	if resource.Spec.Stop {
 		data.enterStopping()
-		change |= r.forwardProjectStop(ctx, resource, data, log)
 	}
 	stateHandler := getStateInitializer(projectProcessDataHandlers, data.state, log)
 	change |= stateHandler(ctx, r, resource, data.state, data, log)
@@ -523,38 +522,23 @@ func handleProjectProcessStopping(
 		data.state, data.message = projectStateStopped, message
 	case logicalProcessStateMissing, logicalProcessStateRuntimeFailed:
 		data.failMissing(message)
+	default:
+		return change | reconciler.requestPhysicalStop(ctx, physical, data, log)
 	}
 	return change | additionalReconciliationNeeded
 }
 
-// forwardProjectStop writes stop to the owned physical process once debug sessions have had a chance to shut down
-// gracefully. Like LogicalProcess, only Project deletion removes the physical process; stopping an already
-// terminal physical process does not change its outcome.
-func (r *ProjectProcessReconciler) forwardProjectStop(
-	ctx context.Context, resource *apiv2.ProjectProcess, data *projectProcessData, log logr.Logger,
+func (r *ProjectProcessReconciler) requestPhysicalStop(
+	ctx context.Context, physical *apiv2.PhysicalProcess, data *projectProcessData, log logr.Logger,
 ) objectChange {
-	if projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) {
-		return additionalReconciliationNeeded
-	}
-	// Discovery uses a copy so identity problems are reported by reconciliation rather than the stop request.
-	lookupData := data.Clone()
-	physical, lookupErr := r.findProjectProcess(ctx, resource, lookupData)
-	if lookupErr != nil {
-		if apierrors.IsNotFound(lookupErr) || (lookupData.state == projectStateFailed && lookupData.message != data.message) {
-			return noChange
+	if !physical.Spec.Stop {
+		patch := ctrl_client.MergeFromWithOptions(physical.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
+		update := physical.DeepCopy()
+		update.Spec.Stop = true
+		if stopErr := r.Patch(ctx, update, patch); stopErr != nil {
+			log.Error(stopErr, "Failed to forward Project stop request")
+			data.message = fmt.Sprintf("Failed to forward Project stop request: %v", stopErr)
 		}
-		log.Error(lookupErr, "Failed to find Project process for stop")
-		return additionalReconciliationNeeded
-	}
-	if physical == nil || physical.Spec.Stop {
-		return noChange
-	}
-	patch := ctrl_client.MergeFromWithOptions(physical.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
-	update := physical.DeepCopy()
-	update.Spec.Stop = true
-	if stopErr := r.Patch(ctx, update, patch); stopErr != nil {
-		// The retry is reported through logs so a terminal Project keeps its outcome message.
-		log.Error(stopErr, "Failed to forward Project stop request")
 	}
 	return additionalReconciliationNeeded
 }

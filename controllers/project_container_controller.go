@@ -195,7 +195,6 @@ func (r *ProjectContainerReconciler) manageProject(
 	change := noChange
 	if resource.Spec.Stop {
 		data.enterStopping()
-		change |= r.forwardProjectStop(ctx, resource, data, log)
 	}
 	stateHandler := getStateInitializer(projectContainerDataHandlers, data.state, log)
 	change |= stateHandler(ctx, r, resource, data.state, data, log)
@@ -891,37 +890,20 @@ func handleProjectContainerStopping(
 		data.failMissing(message)
 		return change | additionalReconciliationNeeded
 	}
-	return change | additionalReconciliationNeeded
+	return change | reconciler.requestPhysicalStop(ctx, physical, data, log)
 }
 
-// forwardProjectStop writes stop to the owned physical container once debug sessions have had a chance to shut down
-// gracefully. Like LogicalContainer, only Project deletion removes the physical container; stopping an already
-// terminal physical container does not change its outcome.
-func (r *ProjectContainerReconciler) forwardProjectStop(
-	ctx context.Context, resource *apiv2.ProjectContainer, data *projectContainerData, log logr.Logger,
+func (r *ProjectContainerReconciler) requestPhysicalStop(
+	ctx context.Context, physical *apiv2.PhysicalContainer, data *projectContainerData, log logr.Logger,
 ) objectChange {
-	if projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) {
-		return additionalReconciliationNeeded
-	}
-	// Discovery uses a copy so identity problems are reported by reconciliation rather than the stop request.
-	lookupData := data.Clone()
-	physical, getErr := r.findProjectContainer(ctx, resource, lookupData)
-	if getErr != nil {
-		if lookupData.state == projectStateFailed && lookupData.message != data.message {
-			return noChange
+	if !physical.Spec.Stop {
+		patch := ctrl_client.MergeFromWithOptions(physical.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
+		update := physical.DeepCopy()
+		update.Spec.Stop = true
+		if stopErr := r.Patch(ctx, update, patch); stopErr != nil {
+			log.Error(stopErr, "Failed to forward Project stop request")
+			data.message = fmt.Sprintf("Failed to forward Project stop request: %v", stopErr)
 		}
-		log.Error(getErr, "Failed to find Project container for stop")
-		return additionalReconciliationNeeded
-	}
-	if physical == nil || physical.Spec.Stop {
-		return noChange
-	}
-	patch := ctrl_client.MergeFromWithOptions(physical.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
-	update := physical.DeepCopy()
-	update.Spec.Stop = true
-	if stopErr := r.Patch(ctx, update, patch); stopErr != nil {
-		// The retry is reported through logs so a terminal Project keeps its outcome message.
-		log.Error(stopErr, "Failed to forward Project stop request")
 	}
 	return additionalReconciliationNeeded
 }
