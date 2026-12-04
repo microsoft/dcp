@@ -128,6 +128,6 @@ func (data *projectContainerData) applyTo(resource *apiv2.ProjectContainer) (obj
 			change |= statusChanged
 		}
 	}
-	commonChange, delay, valid := data.applyCommonTo(resource, projectContainerPortRequests(resource), false)
+	commonChange, delay, valid := data.applyCommonTo(resource, projectContainerPortRequests(resource))
 	return change | commonChange, delay, valid
 }

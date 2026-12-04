@@ -9949,7 +9949,7 @@ func schema_microsoft_dcp_api_v2_ProjectCommonStatus(ref common.ReferenceCallbac
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "EffectiveEnv contains the observed container environment, including image-provided values, or the prepared process launch environment, including permitted host inheritance.",
+							Description: "EffectiveEnv contains the evaluated application launch environment, including permitted host inheritance for processes, for the client to supply in its DAP launch request. It never includes debug adapter configuration.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -10280,7 +10280,7 @@ func schema_microsoft_dcp_api_v2_ProjectContainerStatus(ref common.ReferenceCall
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "EffectiveEnv contains the observed container environment, including image-provided values, or the prepared process launch environment, including permitted host inheritance.",
+							Description: "EffectiveEnv contains the evaluated application launch environment, including permitted host inheritance for processes, for the client to supply in its DAP launch request. It never includes debug adapter configuration.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -11339,7 +11339,7 @@ func schema_microsoft_dcp_api_v2_ProjectProcessStatus(ref common.ReferenceCallba
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "EffectiveEnv contains the observed container environment, including image-provided values, or the prepared process launch environment, including permitted host inheritance.",
+							Description: "EffectiveEnv contains the evaluated application launch environment, including permitted host inheritance for processes, for the client to supply in its DAP launch request. It never includes debug adapter configuration.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{

@@ -27,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
+	"github.com/microsoft/dcp/internal/launchenv"
 	"github.com/microsoft/dcp/internal/version"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/logger"
@@ -574,10 +575,6 @@ func (r *ProjectContainerReconciler) applyProjectContainerPhysicalStatus(
 	change |= setValue(&resource.Status.ContainerRuntime, r.containerRuntimeName)
 	change |= setValue(&resource.Status.ContainerName, physical.Status.ContainerName)
 	change |= setValue(&resource.Status.Image, physical.Status.Image)
-	if !slices.Equal(resource.Status.EffectiveEnv, physical.Status.EffectiveEnv) {
-		resource.Status.EffectiveEnv = slices.Clone(physical.Status.EffectiveEnv)
-		change |= statusChanged
-	}
 	change |= setTimestamp(&resource.Status.CreatedAt, physical.Status.CreatedAt)
 	change |= setTimestamp(&resource.Status.StartedAt, physical.Status.StartedAt)
 	data.finishedAt = physical.Status.FinishedAt
@@ -929,6 +926,20 @@ func (r *ProjectContainerReconciler) forwardProjectStop(
 	return additionalReconciliationNeeded
 }
 
+// projectAdapterContainerEnv combines application and adapter variables for a container whose primary process is
+// the adapter. Adapter values replace application values of the same name, and DCP-only variables are dropped.
+func projectAdapterContainerEnv(application, adapter []commonapi.EnvVar) []commonapi.EnvVar {
+	combined := slices.Clone(application)
+	for _, entry := range adapter {
+		if launchenv.IsSuppressedVar(entry.Name) {
+			continue
+		}
+		combined = slices.DeleteFunc(combined, func(existing commonapi.EnvVar) bool { return existing.Name == entry.Name })
+		combined = append(combined, entry)
+	}
+	return combined
+}
+
 func projectContainerPhysicalName(resource *apiv2.ProjectContainer) string {
 	return "project-" + string(resource.UID)
 }
@@ -989,7 +1000,7 @@ func projectContainerSpec(resource *apiv2.ProjectContainer, data *projectContain
 			}
 		}
 		entrypoint, command = args[0], args[1:]
-		env = append(slices.Clone(env), adapter.Env...)
+		env = projectAdapterContainerEnv(env, adapter.Env)
 		openStdin = adapter.EffectiveMode() == apiv2.DebugAdapterModeStdio
 		start = new(bool)
 	}

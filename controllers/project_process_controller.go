@@ -677,6 +677,6 @@ func (data *projectProcessData) applyTo(resource *apiv2.ProjectProcess) (objectC
 		resource.Status.RuntimeLogs = source.DeepCopy()
 		change |= statusChanged
 	}
-	commonChange, delay, valid := data.applyCommonTo(resource, projectProcessPortRequests(resource), true)
+	commonChange, delay, valid := data.applyCommonTo(resource, projectProcessPortRequests(resource))
 	return change | commonChange, delay, valid
 }

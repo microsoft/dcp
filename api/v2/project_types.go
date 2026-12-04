@@ -513,8 +513,8 @@ type ProjectCommonStatus struct {
 	// EffectiveArgs contains evaluated application launch arguments.
 	// +listType=atomic
 	EffectiveArgs []string `json:"effectiveArgs,omitempty"`
-	// EffectiveEnv contains the observed container environment, including image-provided values,
-	// or the prepared process launch environment, including permitted host inheritance.
+	// EffectiveEnv contains the evaluated application launch environment, including permitted host inheritance for
+	// processes, for the client to supply in its DAP launch request. It never includes debug adapter configuration.
 	// +listType=map
 	// +listMapKey=name
 	EffectiveEnv []commonapi.EnvVar `json:"effectiveEnv,omitempty"`

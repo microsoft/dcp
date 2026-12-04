@@ -130,9 +130,9 @@ func (data *projectData) portDataFor(owner ctrl_client.Object, requests []logica
 	return ports
 }
 
-// applyCommonTo projects shared Project status; the launch environment is projected only when processEnvironment is set.
+// applyCommonTo projects shared Project status, including the evaluated application launch values.
 func (data *projectData) applyCommonTo(
-	resource apiv2.ProjectObject, requests []logicalPortRequest, processEnvironment bool,
+	resource apiv2.ProjectObject, requests []logicalPortRequest,
 ) (objectChange, AdditionalReconciliationDelay, bool) {
 	status := resource.GetProjectStatus()
 	change := projectLogicalPorts(data.portDataFor(resource, requests), &status.Ports)
@@ -141,7 +141,7 @@ func (data *projectData) applyCommonTo(
 		status.EffectiveArgs = slices.Clone(data.effectiveArgs)
 		change |= statusChanged
 	}
-	if processEnvironment && !slices.Equal(status.EffectiveEnv, data.effectiveEnv) {
+	if !slices.Equal(status.EffectiveEnv, data.effectiveEnv) {
 		status.EffectiveEnv = slices.Clone(data.effectiveEnv)
 		change |= statusChanged
 	}

@@ -57,9 +57,10 @@ func (orchestrator *projectContainerEnvironmentOrchestrator) InspectContainers(
 	return inspected, nil
 }
 
-// Verifies that ProjectContainer reports the inspected environment, including image defaults
-// and explicit overrides, without changing its declared inputs or losing observations on stop.
-func TestV2ProjectContainerReportsObservedContainerEnvironment(t *testing.T) {
+// Verifies that ProjectContainer reports only the evaluated application environment, without image defaults or
+// adapter configuration, while an adapter-mode container receives the adapter's variables with adapter values
+// replacing same-named application values and DCP-only variables removed.
+func TestV2ProjectContainerReportsApplicationEnvironment(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
@@ -68,21 +69,29 @@ func TestV2ProjectContainerReportsObservedContainerEnvironment(t *testing.T) {
 			return &projectContainerEnvironmentOrchestrator{ContainerOrchestrator: orchestrator}
 		}})
 	require.NoError(t, startupErr)
-	namespace := createV2ExecNamespace(t, ctx, server.Client, "v2-project-observed-env")
+	namespace := createV2ExecNamespace(t, ctx, server.Client, "v2-project-application-env")
 	resource := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
 		Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Container: apiv2.ProjectContainerTemplate{
 			LogicalContainerConfig: apiv2.LogicalContainerConfig{
 				Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name + "-image"},
-				Env:   []commonapi.EnvVar{{Name: "OVERRIDE", Value: `{{printf "configured-value"}}`}},
-			}}, DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}}
+				Env: []commonapi.EnvVar{
+					{Name: "OVERRIDE", Value: `{{printf "configured-value"}}`},
+					{Name: "SHARED", Value: "application"},
+				},
+			}}, DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{
+			Directory: t.TempDir(), Args: []string{"adapter"},
+			Env: []commonapi.EnvVar{{Name: "SHARED", Value: "adapter"}, {Name: "ADAPTER_ONLY", Value: "adapter"}, {Name: "DCP_SECURE_TOKEN", Value: "secret"}},
+		}}}}
 	require.NoError(t, server.Client.Create(ctx, resource))
 	prepared := waitProjectPhase(t, ctx, server.Client, resource, apiv2.ProjectPhaseReady)
-	expected := []commonapi.EnvVar{{Name: "IMAGE_DEFAULT", Value: "from-image"}, {Name: "OVERRIDE", Value: "configured-value"}}
+	expected := []commonapi.EnvVar{{Name: "OVERRIDE", Value: "configured-value"}, {Name: "SHARED", Value: "application"}}
 	require.Equal(t, expected, prepared.Status.EffectiveEnv)
 	physical := &apiv2.PhysicalContainer{}
 	require.NoError(t, server.Client.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: prepared.Status.PhysicalContainerRef}, physical))
-	require.Equal(t, expected, physical.Status.EffectiveEnv)
-	require.Equal(t, []commonapi.EnvVar{{Name: "OVERRIDE", Value: "configured-value"}}, physical.Spec.Container.Env)
+	require.Equal(t, []commonapi.EnvVar{
+		{Name: "OVERRIDE", Value: "configured-value"}, {Name: "SHARED", Value: "adapter"}, {Name: "ADAPTER_ONLY", Value: "adapter"},
+	}, physical.Spec.Container.Env)
+	require.Contains(t, physical.Status.EffectiveEnv, commonapi.EnvVar{Name: "IMAGE_DEFAULT", Value: "from-image"})
 	require.NoError(t, server.Client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType,
 		[]byte(`{"metadata":{"annotations":{"environment-projection":"repeat"}},"spec":{"stop":true}}`))))
 	stopped := waitProjectPhase(t, ctx, server.Client, resource, apiv2.ProjectPhaseStopped)
