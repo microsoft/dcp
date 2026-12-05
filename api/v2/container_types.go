@@ -6,10 +6,13 @@
 package v2
 
 import (
+	"encoding/base64"
 	"fmt"
 	"io/fs"
 	"path"
+	"path/filepath"
 	"slices"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
@@ -286,6 +289,121 @@ type ContainerBuildContextArchive struct {
 
 	// Base64-encoded tar file contents. Mutually exclusive with Source.
 	RawContents string `json:"rawContents,omitempty"`
+}
+
+// ContainerCopyFileContext describes a tar archive to extract into a container before startup.
+// Exactly one of Directory, Source and RawContents is required.
+// +k8s:openapi-gen=true
+type ContainerCopyFileContext struct {
+	// Destination is the absolute container destination, defaulting to "/".
+	// File and inline archives require an existing destination. Directory copies write only the directory's contents:
+	// an existing destination keeps its ownership and permissions, and a missing one is created by the runtime.
+	Destination string `json:"destination,omitempty"`
+	// Directory is an absolute host directory packaged as a tar stream during copy. Source ownership and permissions are
+	// not copied; DefaultOwner, DefaultGroup and Umask determine them. Relative internal symlinks are preserved; absolute, dangling or escaping links and junctions
+	// within the directory are rejected.
+	Directory string `json:"directory,omitempty"`
+	// ExecutableFiles lists regular files relative to Directory that receive executable permissions in the archive.
+	// Paths use forward slashes without "." or ".." components; source files are not modified.
+	// +listType=atomic
+	ExecutableFiles []string `json:"executableFiles,omitempty"`
+	// The default UID applied to entries copied from Directory. Requires Directory.
+	// +optional
+	DefaultOwner int32 `json:"defaultOwner,omitempty"`
+	// The default GID applied to entries copied from Directory. Requires Directory.
+	// +optional
+	DefaultGroup int32 `json:"defaultGroup,omitempty"`
+	// Umask is removed from the default permissions (0777 for directories and executable files, 0666 for other files)
+	// of entries copied from Directory, defaulting to 022. Requires Directory.
+	// +optional
+	Umask *fs.FileMode `json:"umask,omitempty"`
+	// Source is an absolute host tar file path. Mutually exclusive with Directory and RawContents. DCP copies and verifies
+	// Source into a temporary file before extracting it, so later changes to Source do not affect the copy. DCP only reads Source during pre-start
+	// file copy and never deletes it; its producer owns the file and may remove it once the container's Ready condition
+	// reports a reason after CopyingFiles, the container reports a terminal phase, or the PhysicalContainer is deleted.
+	Source string `json:"source,omitempty"`
+	// SHA256 verifies the archive at Source. Required when Source is set.
+	SHA256 string `json:"sha256,omitempty"`
+	// RawContents contains a base64-encoded tar archive. Mutually exclusive with Directory and Source.
+	RawContents string `json:"rawContents,omitempty"`
+}
+
+func validateCopyFiles(contexts []ContainerCopyFileContext, contextsPath *field.Path) field.ErrorList {
+	var errorList field.ErrorList
+	for index, copyContext := range contexts {
+		contextPath := contextsPath.Index(index)
+		if copyContext.Destination != "" && !path.IsAbs(copyContext.Destination) {
+			errorList = append(errorList, field.Invalid(contextPath.Child("destination"), copyContext.Destination, "destination must be absolute"))
+		}
+		inputs := 0
+		for _, input := range []string{copyContext.Directory, copyContext.Source, copyContext.RawContents} {
+			if input != "" {
+				inputs++
+			}
+		}
+		if inputs != 1 {
+			errorList = append(errorList, field.Invalid(contextPath, nil, "exactly one of directory, source, or rawContents is required"))
+		}
+		if copyContext.Source != "" && !filepath.IsAbs(copyContext.Source) {
+			errorList = append(errorList, field.Invalid(contextPath.Child("source"), copyContext.Source, "source must be an absolute host path"))
+		}
+		if copyContext.Directory != "" && !filepath.IsAbs(copyContext.Directory) {
+			errorList = append(errorList, field.Invalid(contextPath.Child("directory"), copyContext.Directory, "directory must be an absolute host path"))
+		}
+		if len(copyContext.ExecutableFiles) != 0 && copyContext.Directory == "" {
+			errorList = append(errorList, field.Forbidden(contextPath.Child("executableFiles"), "executableFiles requires directory"))
+		}
+		if copyContext.DefaultOwner != 0 && copyContext.Directory == "" {
+			errorList = append(errorList, field.Forbidden(contextPath.Child("defaultOwner"), "defaultOwner requires directory"))
+		}
+		if copyContext.DefaultOwner < 0 {
+			errorList = append(errorList, field.Invalid(contextPath.Child("defaultOwner"), copyContext.DefaultOwner, "default owner must be a non-negative integer"))
+		}
+		if copyContext.DefaultGroup != 0 && copyContext.Directory == "" {
+			errorList = append(errorList, field.Forbidden(contextPath.Child("defaultGroup"), "defaultGroup requires directory"))
+		}
+		if copyContext.DefaultGroup < 0 {
+			errorList = append(errorList, field.Invalid(contextPath.Child("defaultGroup"), copyContext.DefaultGroup, "default group must be a non-negative integer"))
+		}
+		if copyContext.Umask != nil && copyContext.Directory == "" {
+			errorList = append(errorList, field.Forbidden(contextPath.Child("umask"), "umask requires directory"))
+		}
+		if copyContext.Umask != nil && !(*copyContext.Umask).IsRegular() {
+			errorList = append(errorList, field.Invalid(contextPath.Child("umask"), *copyContext.Umask, "umask must not include type bits"))
+		}
+		errorList = append(errorList, validateExecutableFiles(copyContext.ExecutableFiles, contextPath.Child("executableFiles"))...)
+		if copyContext.Source != "" && copyContext.SHA256 == "" {
+			errorList = append(errorList, field.Required(contextPath.Child("sha256"), "sha256 is required with source"))
+		}
+		if copyContext.Source == "" && copyContext.SHA256 != "" {
+			errorList = append(errorList, field.Forbidden(contextPath.Child("sha256"), "sha256 requires source"))
+		}
+		if copyContext.SHA256 != "" {
+			hash := copyContext.SHA256
+			if strings.HasPrefix(strings.ToLower(hash), "sha256:") {
+				hash = hash[len("sha256:"):]
+			}
+			if !validSHA256HexRegexp.MatchString(hash) {
+				errorList = append(errorList, field.Invalid(contextPath.Child("sha256"), copyContext.SHA256, "sha256 must be a 64-character hex string, optionally prefixed with sha256:"))
+			}
+		}
+		if copyContext.RawContents != "" {
+			if _, decodeErr := base64.StdEncoding.DecodeString(copyContext.RawContents); decodeErr != nil {
+				errorList = append(errorList, field.Invalid(contextPath.Child("rawContents"), "<base64 data>", decodeErr.Error()))
+			}
+		}
+	}
+	return errorList
+}
+
+func validateExecutableFiles(files []string, filesPath *field.Path) field.ErrorList {
+	var errorList field.ErrorList
+	for index, name := range files {
+		if name == "." || !fs.ValidPath(name) || strings.ContainsAny(name, "\\:\x00") {
+			errorList = append(errorList, field.Invalid(filesPath.Index(index), name, "must be a root-relative file path using forward slashes without '.' or '..' components"))
+		}
+	}
+	return errorList
 }
 
 type ImagePullPolicy string

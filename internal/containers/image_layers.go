@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -51,9 +52,9 @@ type ImageLayer struct {
 
 // ApplyImageLayersImpl builds a derived container image by applying additional tar layers
 // on top of a base image. It streams a build context tar (containing a generated Dockerfile
-// and the layer tars) to `docker build` via stdin, avoiding any temporary files on disk.
-// Source-file layers are streamed directly from disk into the tar without buffering
-// their full contents in memory.
+// and the layer tars) to `docker build` via stdin. Source-file layers are first copied into
+// verified temporary files (removed when the build finishes), then streamed from those copies
+// into the tar without buffering their full contents in memory.
 func ApplyImageLayersImpl(
 	ctx context.Context,
 	log logr.Logger,
@@ -70,15 +71,28 @@ func ApplyImageLayersImpl(
 		timeout = defaultApplyImageLayersTimeout
 	}
 
-	// Source layers are hash-verified here so the second pass can stream them
-	// directly into the tar without buffering their full contents.
+	// Source layers are copied and hash-verified here so the second pass streams exactly the verified bytes
+	// into the tar without buffering their full contents in memory.
+	verifiedSources := make([]fs.File, len(options.Layers))
+	defer func() {
+		for i, verifiedSource := range verifiedSources {
+			if verifiedSource == nil {
+				continue
+			}
+			if closeErr := verifiedSource.Close(); closeErr != nil {
+				log.Error(closeErr, "Could not remove verified image layer copy", "Source", options.Layers[i].Source)
+			}
+		}
+	}()
 	for i := range options.Layers {
 		layer := &options.Layers[i]
 
 		if layer.Source != "" {
-			if verifyErr := verifyLayerSourceHash(layer); verifyErr != nil {
+			verifiedSource, verifyErr := usvc_io.OpenSHA256VerifiedFile(ctx, layer.Source, layer.SHA256)
+			if verifyErr != nil {
 				return "", fmt.Errorf("verifying image layer %d: %w", i, verifyErr)
 			}
+			verifiedSources[i] = verifiedSource
 			log.V(1).Info("Layer source SHA256 verified", "Source", layer.Source, "Digest", layer.Digest)
 		}
 	}
@@ -107,8 +121,8 @@ func ApplyImageLayersImpl(
 			layer := &options.Layers[i]
 			layerFileName := imageLayerFileName(i)
 
-			if layer.Source != "" {
-				if streamErr := streamLayerFromSource(tw, layer, layerFileName, now); streamErr != nil {
+			if verifiedSources[i] != nil {
+				if streamErr := streamVerifiedLayerSource(tw, verifiedSources[i], layer, layerFileName, now); streamErr != nil {
 					tarErr = fmt.Errorf("streaming image layer %d to build context: %w", i, streamErr)
 					pw.CloseWithError(tarErr)
 					return
@@ -245,7 +259,7 @@ func applyImageLayersFromDirectoryWithCleanup(
 	}
 
 	dockerfilePath := filepath.Join(contextDirectory, "Dockerfile")
-	if dockerfileErr := writeBuildContextFile(ctx, dockerfilePath, strings.NewReader(dockerfile), nil); dockerfileErr != nil {
+	if dockerfileErr := writeBuildContextFile(ctx, dockerfilePath, strings.NewReader(dockerfile)); dockerfileErr != nil {
 		return "", fmt.Errorf("writing Dockerfile to image layer build context: %w", dockerfileErr)
 	}
 
@@ -263,7 +277,7 @@ func applyImageLayersFromDirectoryWithCleanup(
 			log.V(1).Info("Layer source SHA256 verified", "Source", layer.Source, "Digest", layer.Digest)
 		} else {
 			decoder := base64.NewDecoder(base64.StdEncoding, strings.NewReader(layer.RawContents))
-			if stageErr := writeBuildContextFile(ctx, layerPath, decoder, nil); stageErr != nil {
+			if stageErr := writeBuildContextFile(ctx, layerPath, decoder); stageErr != nil {
 				return "", fmt.Errorf("staging base64 rawContents for layer %d (%q): %w", layerIndex, layer.Digest, stageErr)
 			}
 		}
@@ -403,18 +417,13 @@ func cleanupBuildWorkspace(
 	return nil
 }
 
-func writeBuildContextFile(ctx context.Context, name string, source io.Reader, observer io.Writer) error {
+func writeBuildContextFile(ctx context.Context, name string, source io.Reader) error {
 	file, createErr := usvc_io.CreateNewFile(name, osutil.PermissionOnlyOwnerReadWrite)
 	if createErr != nil {
 		return fmt.Errorf("creating build context file %q: %w", name, createErr)
 	}
 
-	destination := io.Writer(file)
-	if observer != nil {
-		destination = io.MultiWriter(file, observer)
-	}
-
-	_, copyErr := copyBuildContextContents(ctx, destination, source)
+	_, copyErr := copyBuildContextContents(ctx, file, source)
 	closeErr := file.Close()
 	if copyErr != nil {
 		return errors.Join(
@@ -465,31 +474,26 @@ func copyBuildContextContents(ctx context.Context, destination io.Writer, source
 	}
 }
 
+// stageImageLayerSource copies a source-file layer into the build context while verifying its SHA256, so the
+// staged file holds exactly the verified bytes.
 func stageImageLayerSource(ctx context.Context, destination string, layer *ImageLayer) error {
-	sourceFile, openErr := usvc_io.OpenFileReadOnly(layer.Source)
-	if openErr != nil {
-		return fmt.Errorf("opening layer source file %q: %w", layer.Source, openErr)
+	file, createErr := usvc_io.CreateNewFile(destination, osutil.PermissionOnlyOwnerReadWrite)
+	if createErr != nil {
+		return fmt.Errorf("creating build context file %q: %w", destination, createErr)
 	}
 
-	hasher := sha256.New()
-	stageErr := writeBuildContextFile(ctx, destination, sourceFile, hasher)
-	closeErr := sourceFile.Close()
-	if stageErr != nil {
-		return errors.Join(stageErr, wrapImageLayerSourceCloseError(layer.Source, closeErr))
+	copyErr := usvc_io.CopySHA256VerifiedFile(ctx, layer.Source, layer.SHA256, file)
+	closeErr := file.Close()
+	if copyErr != nil {
+		return errors.Join(
+			fmt.Errorf("writing build context file %q: %w", destination, copyErr),
+			wrapImageLayerFileCloseError(destination, closeErr),
+		)
 	}
 	if closeErr != nil {
-		return fmt.Errorf("closing layer source file %q: %w", layer.Source, closeErr)
+		return fmt.Errorf("closing build context file %q: %w", destination, closeErr)
 	}
-
-	actualHashHex := hex.EncodeToString(hasher.Sum(nil))
-	return verifySHA256Hash(actualHashHex, layer.SHA256)
-}
-
-func wrapImageLayerSourceCloseError(source string, closeErr error) error {
-	if closeErr == nil {
-		return nil
-	}
-	return fmt.Errorf("closing layer source file %q: %w", source, closeErr)
+	return nil
 }
 
 // ReadImageIDFile reads and validates a bounded SHA256 image ID from a regular file.
@@ -545,59 +549,19 @@ func validateBuiltImageID(imageID string) error {
 	return nil
 }
 
-// verifyLayerSourceHash streams the source file through a SHA256 hasher
-// and verifies the hash matches, without buffering the full file in memory.
-func verifyLayerSourceHash(layer *ImageLayer) error {
-	f, openErr := usvc_io.OpenFileReadOnly(layer.Source)
-	if openErr != nil {
-		return fmt.Errorf("opening layer source file %q: %w", layer.Source, openErr)
-	}
-	defer f.Close()
-
-	if verifyErr := verifySHA256(f, layer.SHA256); verifyErr != nil {
-		return fmt.Errorf("verifying layer source %q: %w", layer.Source, verifyErr)
-	}
-
-	return nil
-}
-
-// verifySHA256 hashes everything readable from r and compares it against expectedSHA256,
-// which may be a bare hex digest or one carrying the "sha256:" prefix.
-func verifySHA256(r io.Reader, expectedSHA256 string) error {
-	hasher := sha256.New()
-	if _, copyErr := io.Copy(hasher, r); copyErr != nil {
-		return fmt.Errorf("hashing contents: %w", copyErr)
-	}
-
-	actualHashHex := hex.EncodeToString(hasher.Sum(nil))
-	return verifySHA256Hash(actualHashHex, expectedSHA256)
-}
-
-func verifySHA256Hash(actualHashHex, expectedSHA256 string) error {
-	expectedHash := strings.TrimSpace(expectedSHA256)
-	if strings.HasPrefix(strings.ToLower(expectedHash), "sha256:") {
-		expectedHash = expectedHash[len("sha256:"):]
-	}
-	if !strings.EqualFold(actualHashHex, expectedHash) {
-		return fmt.Errorf("SHA256 mismatch: expected %s, got %s", expectedSHA256, actualHashHex)
-	}
-
-	return nil
-}
-
-// streamLayerFromSource streams a source-file layer directly into the tar writer
+// streamVerifiedLayerSource streams the verified copy of a source-file layer directly into the tar writer
 // without buffering the full file contents in memory.
-func streamLayerFromSource(tw *usvc_io.TarWriter, layer *ImageLayer, tarName string, modTime time.Time) error {
-	f, openErr := usvc_io.OpenFileReadOnly(layer.Source)
-	if openErr != nil {
-		return fmt.Errorf("opening layer source file %q: %w", layer.Source, openErr)
-	}
-	defer f.Close()
-
-	info, statErr := f.Stat()
+func streamVerifiedLayerSource(
+	tw *usvc_io.TarWriter,
+	verifiedSource fs.File,
+	layer *ImageLayer,
+	tarName string,
+	modTime time.Time,
+) error {
+	info, statErr := verifiedSource.Stat()
 	if statErr != nil {
-		return fmt.Errorf("getting size of layer source file %q: %w", layer.Source, statErr)
+		return fmt.Errorf("getting size of verified copy of layer source file %q: %w", layer.Source, statErr)
 	}
 
-	return tw.CopyFile(f, info.Size(), tarName, 0, 0, 0644, modTime, modTime, modTime)
+	return tw.CopyFile(verifiedSource, info.Size(), tarName, 0, 0, 0644, modTime, modTime, modTime)
 }

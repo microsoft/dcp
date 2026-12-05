@@ -28,6 +28,7 @@ import (
 
 	apiv1 "github.com/microsoft/dcp/api/v1"
 	"github.com/microsoft/dcp/internal/health"
+	"github.com/microsoft/dcp/internal/launchenv"
 	"github.com/microsoft/dcp/internal/logs"
 	"github.com/microsoft/dcp/internal/networking"
 	"github.com/microsoft/dcp/internal/statestore"
@@ -1247,12 +1248,6 @@ func (r *ExecutableReconciler) validateExistingEndpoints(
 	return existing, nil, nil
 }
 
-// Environment variables starting with these prefixes will never be applied to Executables.
-var suppressVarPrefixes = []string{
-	"DEBUG_SESSION",
-	"DCP_",
-}
-
 // Computes the effective set of environment variables for the Executable run and stores it in Status.EffectiveEnv.
 func (r *ExecutableReconciler) computeEffectiveEnvironment(
 	ctx context.Context,
@@ -1311,7 +1306,7 @@ func (r *ExecutableReconciler) computeEffectiveEnvironment(
 		envMap.Set(key, effectiveValue)
 	}
 
-	for _, prefix := range suppressVarPrefixes {
+	for _, prefix := range launchenv.SuppressedVarPrefixes {
 		envMap.DeletePrefix(prefix)
 	}
 

@@ -93,7 +93,7 @@ func (wco *WslcCliOrchestrator) watchEvents(
 		watcherCtx,
 		command,
 		exitHandler,
-		process.CreationFlagsNone,
+		process.CreationFlagEnsureKillOnDispose,
 		nil,
 	)
 	if startErr != nil {

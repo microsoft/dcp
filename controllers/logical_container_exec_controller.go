@@ -234,10 +234,6 @@ func (r *LogicalContainerExecReconciler) resolveExecutionTarget(
 		data.fail(apiv2.LogicalContainerExecReasonFailedToStart, "The target LogicalContainer has exited, failed, or is being deleted.")
 		return nil, nil
 	}
-	if target.Spec.Stop {
-		data.fail(apiv2.LogicalContainerExecReasonFailedToStart, "The target LogicalContainer is stopping.")
-		return nil, nil
-	}
 	if condition == nil || condition.Status != metav1.ConditionTrue ||
 		target.Status.Phase != apiv2.LogicalContainerPhaseRunning || target.Status.PhysicalContainerRef == "" {
 		data.reason, data.message = apiv2.LogicalContainerExecReasonStarting, "Waiting for logical container readiness."

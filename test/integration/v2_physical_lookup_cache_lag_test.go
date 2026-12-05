@@ -115,3 +115,34 @@ func TestV2LogicalContainerNetworkResolvesPhysicalNetworkMissingFromCache(t *tes
 	ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, network)
 	ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, physical)
 }
+
+// Verifies that ProjectContainer resolves created physical resources the cache has not observed, so a direct
+// application runs and a later stop reaches the physical container instead of reporting it missing.
+func TestV2ProjectContainerResolvesPhysicalResourcesMissingFromCache(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	t.Cleanup(cancel)
+	apiClient := startOwnerCacheLagEnvironment(t, ctx, projectTestControllers, ".metadata.projectContainerOwnerUID")
+	namespace := createV2ExecNamespace(t, ctx, apiClient, "v2-project-container-cache-lag")
+	resource := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
+		Spec: apiv2.ProjectContainerSpec{
+			ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir(), LaunchMode: apiv2.ProjectLaunchModeDirect},
+			Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{
+				Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name + "-image"}, Entrypoint: "application",
+			}},
+			DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}},
+		}}
+	require.NoError(t, apiClient.Create(ctx, resource))
+	running := waitProjectPhase(t, ctx, apiClient, resource, apiv2.ProjectPhaseActive)
+	require.NoError(t, apiClient.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
+	waitObjectAssumesStateEx(t, ctx, apiClient, resource.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
+		require.NotEqual(t, apiv2.ProjectPhaseFailed, current.Status.Phase)
+		return current.Status.Phase == apiv2.ProjectPhaseStopped, nil
+	})
+	physical := &apiv2.PhysicalContainer{}
+	require.NoError(t, apiClient.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: running.Status.PhysicalContainerRef}, physical))
+	require.True(t, physical.Spec.Stop)
+	require.NoError(t, apiClient.Delete(ctx, resource))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, resource)
+	ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, physical)
+}

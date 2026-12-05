@@ -44,9 +44,9 @@ func TestNamespaceResourcesIncludeAllNamespacedV2Kinds(t *testing.T) {
 	}
 }
 
-// Verifies that NamespaceResources cleans LogicalProcess resources before PhysicalProcess resources,
-// logical workloads before ServiceEndpoint resources, containers before LogicalContainerNetwork resources,
-// and tunnel proxies before their physical dependencies and endpoints.
+// Verifies that NamespaceResources cleans executions and Projects before their physical dependencies,
+// logical workloads before endpoints, logical processes before physical processes, containers before their
+// networks and volumes, and tunnel proxies before their physical dependencies and endpoints.
 func TestNamespaceResourcesCleanLogicalResourcesBeforePhysicalDependencies(t *testing.T) {
 	namespaceResourcesByGVR := cleanupResourcesByGVR(NamespaceResources)
 	containerGVR := (&apiv2.LogicalContainer{}).GetGroupVersionResource()
@@ -60,7 +60,7 @@ func TestNamespaceResourcesCleanLogicalResourcesBeforePhysicalDependencies(t *te
 	logicalProcessGVR := (&apiv2.LogicalProcess{}).GetGroupVersionResource()
 	serviceEndpointGVR := (&apiv2.ServiceEndpoint{}).GetGroupVersionResource()
 
-	require.Len(t, namespaceResourcesByGVR, 14)
+	require.Len(t, namespaceResourcesByGVR, 16)
 	tunnelProxyGVR := (&apiv2.LogicalContainerTunnelProxy{}).GetGroupVersionResource()
 	for _, dependent := range []schema.GroupVersionResource{physicalContainerGVR, logicalNetworkGVR, serviceEndpointGVR} {
 		require.Contains(t, namespaceResourcesByGVR[dependent].CleanUpAfter, tunnelProxyGVR)
@@ -83,6 +83,14 @@ func TestNamespaceResourcesCleanLogicalResourcesBeforePhysicalDependencies(t *te
 	require.Contains(t, namespaceResourcesByGVR[containerGVR].CleanUpAfter, logicalExecGVR)
 	require.Contains(t, namespaceResourcesByGVR[containerGVR].CleanUpAfter, physicalExecGVR)
 	require.Contains(t, namespaceResourcesByGVR[physicalExecGVR].CleanUpAfter, logicalExecGVR)
+	projectProcessGVR := (&apiv2.ProjectProcess{}).GetGroupVersionResource()
+	projectContainerGVR := (&apiv2.ProjectContainer{}).GetGroupVersionResource()
+	require.Contains(t, namespaceResourcesByGVR[serviceEndpointGVR].CleanUpAfter, projectProcessGVR)
+	require.Contains(t, namespaceResourcesByGVR[serviceEndpointGVR].CleanUpAfter, projectContainerGVR)
+	require.Contains(t, namespaceResourcesByGVR[projectContainerGVR].CleanUpAfter, logicalExecGVR)
+	require.Contains(t, namespaceResourcesByGVR[projectContainerGVR].CleanUpAfter, physicalExecGVR)
+	require.Contains(t, namespaceResourcesByGVR[physicalProcessGVR].CleanUpAfter, projectProcessGVR)
+	require.Contains(t, namespaceResourcesByGVR[physicalContainerGVR].CleanUpAfter, projectContainerGVR)
 	require.Contains(t, namespaceResourcesByGVR[physicalContainerGVR].CleanUpAfter, physicalExecGVR)
 	require.Empty(t, namespaceResourcesByGVR[physicalContainerNetworkConnectionGVR].CleanUpAfter)
 	require.Contains(t, namespaceResourcesByGVR[physicalContainerGVR].CleanUpAfter, physicalContainerNetworkConnectionGVR)

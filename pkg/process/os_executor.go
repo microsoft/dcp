@@ -900,6 +900,45 @@ func (e *OSExecutor) CheckProcessRunning(handle ProcessHandle) error {
 	return nil
 }
 
+func (e *OSExecutor) WaitForProcessExit(ctx context.Context, handle ProcessHandle) error {
+	if handleErr := handle.Validate(); handleErr != nil {
+		return handleErr
+	}
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+	stopLifetimeCancellation := context.AfterFunc(e.lifetimeCtx, cancelWatch)
+	defer stopLifetimeCancellation()
+	e.acquireLock()
+	launched, found := e.procsWaiting[handle]
+	e.releaseLock()
+	if found {
+		// A tracked process is waited on by its launcher; observers share that completion without starting or interpreting the wait.
+		select {
+		case <-watchCtx.Done():
+			return watchCtx.Err()
+		case <-launched.waitEndedCh:
+			return nil
+		}
+	}
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-watchCtx.Done():
+			return watchCtx.Err()
+		case <-timer.C:
+			inspectErr := e.CheckProcessRunning(handle)
+			if IsProcessGoneErr(inspectErr) {
+				return nil
+			}
+			if inspectErr != nil {
+				return inspectErr
+			}
+			timer.Reset(defaultWaitPollInterval)
+		}
+	}
+}
+
 func (e *OSExecutor) FindProcessHandle(pid Pid_t) (ProcessHandle, error) {
 	return FindProcessHandle(pid)
 }

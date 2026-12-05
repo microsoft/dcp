@@ -364,7 +364,8 @@ func StartTestEnvironmentWithOptions(
 	controllerAPIReaders := make(map[IncludedController]ctrl_client.Reader)
 	for _, controller := range []IncludedController{
 		LogicalContainerController, LogicalContainerNetworkController, LogicalProcessController, PhysicalContainerImageController,
-		PhysicalContainerController, PhysicalContainerExecController, LogicalContainerExecController, LogicalContainerTunnelProxyController,
+		PhysicalContainerController, PhysicalContainerExecController, LogicalContainerExecController, ProjectController,
+		LogicalContainerTunnelProxyController,
 	} {
 		if inclCtrl&controller == 0 {
 			continue
@@ -426,6 +427,25 @@ func StartTestEnvironmentWithOptions(
 		}
 		if logicalProcessSetupErr := logicalProcessR.SetupWithManager(mgr, instanceTag+"-LogicalProcessReconciler"); logicalProcessSetupErr != nil {
 			return nil, nil, fmt.Errorf("failed to initialize LogicalProcess reconciler: %w", logicalProcessSetupErr)
+		}
+	}
+
+	if inclCtrl&ProjectController != 0 {
+		projectExecutor := process.NewOSExecutor(log.WithName("ProjectProcessExecutor"))
+		_ = context.AfterFunc(ctx, projectExecutor.Dispose)
+		projectProcessR := controllers.NewProjectProcessReconciler(ctx, mgr.GetClient(), controllerAPIReaders[ProjectController], log.WithName("ProjectProcessReconciler"), projectExecutor)
+		if timingErr := projectProcessR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure ProjectProcess reconciliation timing: %w", timingErr)
+		}
+		if setupErr := projectProcessR.SetupWithManager(mgr, instanceTag+"-ProjectProcessReconciler"); setupErr != nil {
+			return nil, nil, fmt.Errorf("failed to initialize ProjectProcess reconciler: %w", setupErr)
+		}
+		projectContainerR := controllers.NewProjectContainerReconciler(ctx, mgr.GetClient(), controllerAPIReaders[ProjectController], log.WithName("ProjectContainerReconciler"), projectExecutor, serverInfo.ContainerOrchestrator.Name())
+		if timingErr := projectContainerR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure ProjectContainer reconciliation timing: %w", timingErr)
+		}
+		if setupErr := projectContainerR.SetupWithManager(mgr, instanceTag+"-ProjectContainerReconciler"); setupErr != nil {
+			return nil, nil, fmt.Errorf("failed to initialize ProjectContainer reconciler: %w", setupErr)
 		}
 	}
 

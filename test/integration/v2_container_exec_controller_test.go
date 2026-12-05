@@ -378,65 +378,44 @@ func TestV2PhysicalContainerExecRejectsIncompleteRuntimeResults(t *testing.T) {
 	ctrl_testutil.WaitObjectDeleted[apiv2.Namespace](t, ctx, envClient, namespace)
 }
 
-// Verifies that logical and physical executions reject stopping or exited targets without launch,
-// including when a stop request has not yet been reflected in the target's Running status.
-func TestV2ContainerExecRejectsStoppingOrExitedTargets(t *testing.T) {
+// Verifies that logical and physical executions reject an exited target without launch.
+func TestV2ContainerExecRejectsExitedTargets(t *testing.T) {
 	t.Parallel()
-	for _, stage := range []string{"stopping", "exited"} {
-		t.Run(stage, func(t *testing.T) {
-			t.Parallel()
-			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-			t.Cleanup(cancel)
-			var conflicts *physicalResourceStatusConflicts
-			server, _, startupErr := StartTestEnvironmentWithOptions(t, ctx, containerExecTestControllers, t.Name(), t.TempDir(),
-				TestEnvironmentOptions{DecorateAPIClient: func(apiClient ctrl_client.Client) ctrl_client.Client {
-					conflicts = &physicalResourceStatusConflicts{Client: apiClient, imageConflict: make(chan struct{}), containerConflict: make(chan struct{})}
-					return conflicts
-				}})
-			require.NoError(t, startupErr)
-			defer conflicts.stopStatusBlocked.Store(false)
-			apiClient := server.Client
-			target := createV2ExecTarget(t, ctx, apiClient, "v2-exec-unavailable-"+stage)
-			conflicts.stopStatusBlocked.Store(stage == "stopping")
-			require.NoError(t, retryOnConflictEx(ctx, apiClient, target.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalContainer) error {
-				current.Spec.Stop = true
-				return apiClient.Update(updateCtx, current)
-			}))
-			if stage == "stopping" {
-				waitObjectAssumesStateEx(t, ctx, apiClient, types.NamespacedName{Name: target.Status.PhysicalContainerRef, Namespace: target.Namespace},
-					func(current *apiv2.PhysicalContainer) (bool, error) {
-						return current.Spec.Stop && current.Status.Phase == apiv2.PhysicalContainerPhaseRunning, nil
-					})
-			} else {
-				waitObjectAssumesStateEx(t, ctx, apiClient, target.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
-					return current.Status.Phase == apiv2.LogicalContainerPhaseExited, nil
-				})
-			}
-			logical := &apiv2.LogicalContainerExec{ObjectMeta: metav1.ObjectMeta{Name: "logical", Namespace: target.Namespace},
-				Spec: apiv2.LogicalContainerExecSpec{ContainerRef: target.Name, Execution: apiv2.ContainerExecConfig{Command: "v2-exec-unavailable-logical"}}}
-			physical := &apiv2.PhysicalContainerExec{ObjectMeta: metav1.ObjectMeta{Name: "physical", Namespace: target.Namespace},
-				Spec: apiv2.PhysicalContainerExecSpec{ContainerRef: target.Status.PhysicalContainerRef, Execution: apiv2.ContainerExecConfig{Command: "v2-exec-unavailable-physical"}}}
-			require.NoError(t, apiClient.Create(ctx, logical))
-			require.NoError(t, apiClient.Create(ctx, physical))
-			failed := waitObjectAssumesStateEx(t, ctx, apiClient, logical.NamespacedName(), func(current *apiv2.LogicalContainerExec) (bool, error) {
-				return current.Status.Phase == apiv2.LogicalContainerExecPhaseFailed, nil
-			})
-			requireReadyCondition(t, failed.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalContainerExecReasonFailedToStart)
-			require.False(t, failed.Status.FinishedAt.IsZero())
-			failedPhysical := waitObjectAssumesStateEx(t, ctx, apiClient, physical.NamespacedName(), func(current *apiv2.PhysicalContainerExec) (bool, error) {
-				return current.Status.Phase == apiv2.ContainerExecPhaseFailed, nil
-			})
-			requireReadyCondition(t, failedPhysical.Status.Conditions, metav1.ConditionFalse, apiv2.ContainerExecReasonContainerUnavailable)
-			orchestrator, simulated := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
-			require.True(t, simulated)
-			require.Zero(t, orchestrator.ExecContainerCallCount(logical.Spec.Execution.Command))
-			require.Zero(t, orchestrator.ExecContainerCallCount(physical.Spec.Execution.Command))
-			conflicts.stopStatusBlocked.Store(false)
-			namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: target.Namespace}}
-			require.NoError(t, apiClient.Delete(ctx, namespace))
-			ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, namespace)
-		})
-	}
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	t.Cleanup(cancel)
+	server, _, startupErr := StartTestEnvironmentWithOptions(t, ctx, containerExecTestControllers, t.Name(), t.TempDir(), TestEnvironmentOptions{})
+	require.NoError(t, startupErr)
+	apiClient := server.Client
+	target := createV2ExecTarget(t, ctx, apiClient, "v2-exec-unavailable-exited")
+	require.NoError(t, retryOnConflictEx(ctx, apiClient, target.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalContainer) error {
+		current.Spec.Stop = true
+		return apiClient.Update(updateCtx, current)
+	}))
+	waitObjectAssumesStateEx(t, ctx, apiClient, target.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
+		return current.Status.Phase == apiv2.LogicalContainerPhaseExited, nil
+	})
+	logical := &apiv2.LogicalContainerExec{ObjectMeta: metav1.ObjectMeta{Name: "logical", Namespace: target.Namespace},
+		Spec: apiv2.LogicalContainerExecSpec{ContainerRef: target.Name, Execution: apiv2.ContainerExecConfig{Command: "v2-exec-unavailable-logical"}}}
+	physical := &apiv2.PhysicalContainerExec{ObjectMeta: metav1.ObjectMeta{Name: "physical", Namespace: target.Namespace},
+		Spec: apiv2.PhysicalContainerExecSpec{ContainerRef: target.Status.PhysicalContainerRef, Execution: apiv2.ContainerExecConfig{Command: "v2-exec-unavailable-physical"}}}
+	require.NoError(t, apiClient.Create(ctx, logical))
+	require.NoError(t, apiClient.Create(ctx, physical))
+	failed := waitObjectAssumesStateEx(t, ctx, apiClient, logical.NamespacedName(), func(current *apiv2.LogicalContainerExec) (bool, error) {
+		return current.Status.Phase == apiv2.LogicalContainerExecPhaseFailed, nil
+	})
+	requireReadyCondition(t, failed.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalContainerExecReasonFailedToStart)
+	require.False(t, failed.Status.FinishedAt.IsZero())
+	failedPhysical := waitObjectAssumesStateEx(t, ctx, apiClient, physical.NamespacedName(), func(current *apiv2.PhysicalContainerExec) (bool, error) {
+		return current.Status.Phase == apiv2.ContainerExecPhaseFailed, nil
+	})
+	requireReadyCondition(t, failedPhysical.Status.Conditions, metav1.ConditionFalse, apiv2.ContainerExecReasonContainerUnavailable)
+	orchestrator, simulated := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
+	require.True(t, simulated)
+	require.Zero(t, orchestrator.ExecContainerCallCount(logical.Spec.Execution.Command))
+	require.Zero(t, orchestrator.ExecContainerCallCount(physical.Spec.Execution.Command))
+	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: target.Namespace}}
+	require.NoError(t, apiClient.Delete(ctx, namespace))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, namespace)
 }
 
 // Verifies that container exit completes an active attached execution and closes its output
