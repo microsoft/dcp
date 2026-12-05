@@ -777,7 +777,12 @@ func (wco *WslcCliOrchestrator) CreateFiles(ctx context.Context, options contain
 	if archive == nil {
 		return nil
 	}
-	return wco.CopyFiles(ctx, containers.CopyFilesOptions{Container: options.Container, Destination: "/", Archive: archive})
+	return wco.CopyFiles(ctx, containers.CopyFilesOptions{
+		Container:     options.Container,
+		Destination:   "/",
+		Archive:       archive,
+		TimeoutOption: containers.TimeoutOption{Timeout: ordinaryCommandTimeout},
+	})
 }
 
 func (wco *WslcCliOrchestrator) CopyFiles(ctx context.Context, options containers.CopyFilesOptions) error {
@@ -793,13 +798,16 @@ func (wco *WslcCliOrchestrator) CopyFiles(ctx context.Context, options container
 		options.Container+":"+options.Destination,
 	)
 	cmd.Stdin = options.Archive
+	if options.Timeout == 0 {
+		options.Timeout = containers.CopyFilesTimeout
+	}
 	_, errBuf, runErr := wco.runBufferedWslcCommand(
 		ctx,
 		"CreateFiles",
 		cmd,
 		nil,
 		nil,
-		containers.CopyFilesTimeout,
+		options.Timeout,
 	)
 	if runErr != nil {
 		return errors.Join(runErr, normalizeCliErrors(errBuf, containerNotFoundMatch))

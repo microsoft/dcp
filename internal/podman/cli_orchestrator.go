@@ -868,7 +868,12 @@ func (pco *PodmanCliOrchestrator) CreateFiles(ctx context.Context, options conta
 		return nil
 	}
 
-	return pco.CopyFiles(ctx, containers.CopyFilesOptions{Container: options.Container, Destination: "/", Archive: buffer})
+	return pco.CopyFiles(ctx, containers.CopyFilesOptions{
+		Container:     options.Container,
+		Destination:   "/",
+		Archive:       buffer,
+		TimeoutOption: containers.TimeoutOption{Timeout: ordinaryPodmanCommandTimeout},
+	})
 }
 
 func (pco *PodmanCliOrchestrator) CopyFiles(ctx context.Context, options containers.CopyFilesOptions) error {
@@ -886,7 +891,10 @@ func (pco *PodmanCliOrchestrator) CopyFiles(ctx context.Context, options contain
 
 	cmd.Stdin = options.Archive
 
-	_, errBuf, err := pco.runBufferedPodmanCommand(ctx, "CopyFile", cmd, nil, nil, containers.CopyFilesTimeout)
+	if options.Timeout == 0 {
+		options.Timeout = containers.CopyFilesTimeout
+	}
+	_, errBuf, err := pco.runBufferedPodmanCommand(ctx, "CopyFile", cmd, nil, nil, options.Timeout)
 	if err != nil {
 		return errors.Join(err, normalizeCliErrors(errBuf))
 	}

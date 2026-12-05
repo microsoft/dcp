@@ -73,7 +73,7 @@ type TimeoutOption struct {
 	Timeout time.Duration
 }
 
-// CopyFilesTimeout bounds streamed archive transfers while honoring earlier caller cancellation.
+// CopyFilesTimeout bounds streamed archive transfers when CopyFilesOptions does not specify a timeout.
 const CopyFilesTimeout = 10 * time.Minute
 
 // CLICommandRunner abstracts the ability to create and run container runtime CLI commands.
@@ -627,11 +627,13 @@ type CreateFiles interface {
 }
 
 // CopyFilesOptions supplies a tar archive to extract beneath an absolute container destination.
-// The caller owns Archive and keeps it open until CopyFiles returns.
+// The caller owns Archive and keeps it open until CopyFiles returns. A zero Timeout uses CopyFilesTimeout.
 type CopyFilesOptions struct {
 	Container   string
 	Destination string
 	Archive     io.Reader
+
+	TimeoutOption
 }
 
 type CopyFiles interface {

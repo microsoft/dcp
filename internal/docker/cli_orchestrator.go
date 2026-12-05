@@ -978,7 +978,12 @@ func (dco *DockerCliOrchestrator) CreateFiles(ctx context.Context, options conta
 		return nil
 	}
 
-	return dco.CopyFiles(ctx, containers.CopyFilesOptions{Container: options.Container, Destination: "/", Archive: buffer})
+	return dco.CopyFiles(ctx, containers.CopyFilesOptions{
+		Container:     options.Container,
+		Destination:   "/",
+		Archive:       buffer,
+		TimeoutOption: containers.TimeoutOption{Timeout: ordinaryDockerCommandTimeout},
+	})
 }
 
 func (dco *DockerCliOrchestrator) CopyFiles(ctx context.Context, options containers.CopyFilesOptions) error {
@@ -987,7 +992,10 @@ func (dco *DockerCliOrchestrator) CopyFiles(ctx context.Context, options contain
 	}
 	cmd := makeDockerCommand("container", "cp", "-a=false", "-", options.Container+":"+options.Destination)
 	cmd.Stdin = options.Archive
-	_, errBuf, err := dco.runBufferedDockerCommand(ctx, "CopyFile", cmd, nil, nil, containers.CopyFilesTimeout)
+	if options.Timeout == 0 {
+		options.Timeout = containers.CopyFilesTimeout
+	}
+	_, errBuf, err := dco.runBufferedDockerCommand(ctx, "CopyFile", cmd, nil, nil, options.Timeout)
 	if err != nil {
 		return errors.Join(err, normalizeCliErrors(errBuf))
 	}
