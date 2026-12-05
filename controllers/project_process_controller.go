@@ -523,24 +523,26 @@ func handleProjectProcessStopping(
 	case logicalProcessStateMissing, logicalProcessStateRuntimeFailed:
 		data.failMissing(message)
 	default:
-		return change | reconciler.requestPhysicalStop(ctx, physical, data, log)
+		if stopErr := reconciler.requestPhysicalStop(ctx, physical, log); stopErr != nil {
+			data.message = fmt.Sprintf("Failed to forward Project stop request: %v", stopErr)
+		}
 	}
 	return change | additionalReconciliationNeeded
 }
 
-func (r *ProjectProcessReconciler) requestPhysicalStop(
-	ctx context.Context, physical *apiv2.PhysicalProcess, data *projectProcessData, log logr.Logger,
-) objectChange {
-	if !physical.Spec.Stop {
-		patch := ctrl_client.MergeFromWithOptions(physical.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
-		update := physical.DeepCopy()
-		update.Spec.Stop = true
-		if stopErr := r.Patch(ctx, update, patch); stopErr != nil {
-			log.Error(stopErr, "Failed to forward Project stop request")
-			data.message = fmt.Sprintf("Failed to forward Project stop request: %v", stopErr)
-		}
+// requestPhysicalStop writes stop to the owned physical process unless it was already requested.
+func (r *ProjectProcessReconciler) requestPhysicalStop(ctx context.Context, physical *apiv2.PhysicalProcess, log logr.Logger) error {
+	if physical.Spec.Stop {
+		return nil
 	}
-	return additionalReconciliationNeeded
+	patch := ctrl_client.MergeFromWithOptions(physical.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
+	update := physical.DeepCopy()
+	update.Spec.Stop = true
+	stopErr := r.Patch(ctx, update, patch)
+	if stopErr != nil {
+		log.Error(stopErr, "Failed to forward Project stop request")
+	}
+	return stopErr
 }
 
 func handleProjectProcessTerminal(
@@ -548,15 +550,21 @@ func handleProjectProcessTerminal(
 	_ projectState, data *projectProcessData, log logr.Logger,
 ) objectChange {
 	observeProjectProcesses(reconciler.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
+	change := noChange
 	if data.physicalUID != "" {
 		lookupData := data.Clone()
 		if physical, lookupErr := reconciler.findProjectProcess(ctx, resource, lookupData); lookupErr == nil && physical != nil {
 			data.observePhysical(physical)
+			// A terminal Project never leaves its process running; stop failures are retried and only logged so
+			// the outcome message is preserved.
+			if stopErr := reconciler.requestPhysicalStop(ctx, physical, log); stopErr != nil {
+				change |= additionalReconciliationNeeded
+			}
 		} else if lookupErr != nil {
 			log.Error(lookupErr, "Failed to observe terminal Project physical process")
 		}
 	}
-	return reconciler.syncProjectEndpoints(ctx, resource, data, log)
+	return change | reconciler.syncProjectEndpoints(ctx, resource, data, log)
 }
 
 func handleInvalidProjectProcessState(

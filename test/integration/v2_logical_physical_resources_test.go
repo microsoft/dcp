@@ -866,8 +866,9 @@ func (client *physicalResourceStatusConflicts) Patch(ctx context.Context, obj ct
 }
 
 // Verifies that removing either owned physical resource's logical hold reports terminal failure,
-// including after physical resource deletion and a later metadata wake, without recreating the physical resource
-// or falsely completing its last observed log source.
+// including after physical resource deletion and a later metadata wake, without recreating the physical resource.
+// A container whose own hold was removed keeps running without its log source completing; a container that is
+// still owned after its image's hold was removed is stopped by the failed logical container.
 func TestV2LogicalContainerRejectsUnauthorizedPhysicalRelease(t *testing.T) {
 	t.Parallel()
 	for _, physicalResourceKind := range []string{"container", "image"} {
@@ -931,14 +932,22 @@ func TestV2LogicalContainerRejectsUnauthorizedPhysicalRelease(t *testing.T) {
 				ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
 				return current.Status.Phase == apiv2.LogicalContainerPhaseFailed && ready != nil && ready.Reason == string(reason), nil
 			})
-			require.Equal(t, running.Status.RuntimeLogs, unknown.Status.RuntimeLogs)
 			require.Equal(t, running.Status.StartupLogs, unknown.Status.StartupLogs)
-			require.NoError(t, orchestrator.SimulateContainerLogging(running.Status.ContainerID,
-				apiv1.LogStreamSourceStdout, []byte("after-release\n")))
-			continued := make([]byte, len("after-release\n"))
-			_, continuedErr := io.ReadFull(follower, continued)
-			require.NoError(t, continuedErr)
-			require.Equal(t, "after-release\n", string(continued))
+			if physicalResourceKind == "container" {
+				// Without its hold the container is no longer verifiably owned, so it keeps running and streaming.
+				require.Equal(t, running.Status.RuntimeLogs, unknown.Status.RuntimeLogs)
+				require.NoError(t, orchestrator.SimulateContainerLogging(running.Status.ContainerID,
+					apiv1.LogStreamSourceStdout, []byte("after-release\n")))
+				continued := make([]byte, len("after-release\n"))
+				_, continuedErr := io.ReadFull(follower, continued)
+				require.NoError(t, continuedErr)
+				require.Equal(t, "after-release\n", string(continued))
+			} else {
+				// The container is still verifiably owned, so the failed logical container stops it.
+				waitObjectAssumesStateEx(t, ctx, server.Client, name, func(current *apiv2.PhysicalContainer) (bool, error) {
+					return current.Spec.Stop && current.Status.Phase == apiv2.PhysicalContainerPhaseExited, nil
+				})
+			}
 			require.NoError(t, server.Client.Delete(ctx, physicalResource))
 			switch currentPhysical := physicalResource.(type) {
 			case *apiv2.PhysicalContainer:

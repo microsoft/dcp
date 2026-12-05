@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -412,6 +413,9 @@ func handleProjectContainerReady(
 	if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeDirect {
 		return change | reconciler.syncProjectEndpoints(ctx, resource, data, physical, log)
 	}
+	if failOnPrimaryAdapterFailure(resource, data) {
+		return change | reconciler.syncProjectEndpoints(ctx, resource, data, nil, log) | additionalReconciliationNeeded
+	}
 	if projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) {
 		data.state = projectStateActive
 		return change | additionalReconciliationNeeded
@@ -432,6 +436,9 @@ func handleProjectContainerActive(
 	}
 	if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeDirect {
 		return change | reconciler.syncProjectEndpoints(ctx, resource, data, physical, log)
+	}
+	if failOnPrimaryAdapterFailure(resource, data) {
+		return change | reconciler.syncProjectEndpoints(ctx, resource, data, nil, log) | additionalReconciliationNeeded
 	}
 	if !projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) {
 		data.state = projectStateReady
@@ -456,6 +463,26 @@ func handleProjectContainerRunning(
 		return change | additionalReconciliationNeeded
 	}
 	return change
+}
+
+// failOnPrimaryAdapterFailure ends an adapter-mode run whose primary adapter failed. The container cannot start another
+// primary adapter, so the failure is terminal and the terminal handler stops the container.
+func failOnPrimaryAdapterFailure(resource *apiv2.ProjectContainer, data *projectContainerData) bool {
+	if resource.Status.Debug == nil {
+		return false
+	}
+	for _, execution := range resource.Status.Debug.Executions {
+		if !execution.Primary || execution.Phase != apiv2.ProjectDebugPhaseFailed {
+			continue
+		}
+		message := "The container's primary debug adapter failed."
+		if ready := apimeta.FindStatusCondition(execution.Conditions, string(apiv2.ConditionReady)); ready != nil && ready.Message != "" {
+			message = fmt.Sprintf("The container's primary debug adapter failed: %s", ready.Message)
+		}
+		data.state, data.reason, data.message = projectStateFailed, apiv2.ProjectReasonDebugAdapterFailed, message
+		return true
+	}
+	return false
 }
 
 // observePreparedProject returns the observed container context when the prepared container is usable.
@@ -504,13 +531,18 @@ func handleProjectContainerTerminal(
 	change := reconciler.syncProjectEndpoints(ctx, resource, data, nil, log)
 	if data.physicalUID != "" {
 		lookupData := *data
-		_, observationChange, getErr := reconciler.observeProjectContainer(ctx, resource, &lookupData)
+		physical, observationChange, getErr := reconciler.observeProjectContainer(ctx, resource, &lookupData)
 		change |= observationChange
 		if getErr != nil {
 			log.Error(getErr, "Failed to observe terminal Project container")
 		} else {
 			// Completion observed after failure is reported; the lookup copy keeps the failure diagnosis intact.
 			data.finishedAt, data.exitCode = lookupData.finishedAt, lookupData.exitCode
+			// A terminal Project never leaves its container running; stop failures are retried and only logged so
+			// the outcome message is preserved.
+			if stopErr := reconciler.requestPhysicalStop(ctx, physical, log); stopErr != nil {
+				change |= additionalReconciliationNeeded
+			}
 		}
 	}
 	imageLookupData := *data
@@ -890,22 +922,25 @@ func handleProjectContainerStopping(
 		data.failMissing(message)
 		return change | additionalReconciliationNeeded
 	}
-	return change | reconciler.requestPhysicalStop(ctx, physical, data, log)
+	if stopErr := reconciler.requestPhysicalStop(ctx, physical, log); stopErr != nil {
+		data.message = fmt.Sprintf("Failed to forward Project stop request: %v", stopErr)
+	}
+	return change | additionalReconciliationNeeded
 }
 
-func (r *ProjectContainerReconciler) requestPhysicalStop(
-	ctx context.Context, physical *apiv2.PhysicalContainer, data *projectContainerData, log logr.Logger,
-) objectChange {
-	if !physical.Spec.Stop {
-		patch := ctrl_client.MergeFromWithOptions(physical.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
-		update := physical.DeepCopy()
-		update.Spec.Stop = true
-		if stopErr := r.Patch(ctx, update, patch); stopErr != nil {
-			log.Error(stopErr, "Failed to forward Project stop request")
-			data.message = fmt.Sprintf("Failed to forward Project stop request: %v", stopErr)
-		}
+// requestPhysicalStop writes stop to the owned physical container unless it was already requested.
+func (r *ProjectContainerReconciler) requestPhysicalStop(ctx context.Context, physical *apiv2.PhysicalContainer, log logr.Logger) error {
+	if physical.Spec.Stop {
+		return nil
 	}
-	return additionalReconciliationNeeded
+	patch := ctrl_client.MergeFromWithOptions(physical.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
+	update := physical.DeepCopy()
+	update.Spec.Stop = true
+	stopErr := r.Patch(ctx, update, patch)
+	if stopErr != nil {
+		log.Error(stopErr, "Failed to forward Project stop request")
+	}
+	return stopErr
 }
 
 // projectAdapterContainerEnv combines application and adapter variables for a container whose primary process is

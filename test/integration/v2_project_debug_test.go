@@ -208,6 +208,69 @@ func TestV2ProjectContainerAdapterWithRealOrchestrator(t *testing.T) {
 	})
 }
 
+// Verifies that ProjectContainer ends an adapter-mode run as Failed/DebugAdapterFailed when its primary adapter fails
+// after the attached start, and that the terminal Project stops the still-running container.
+func TestV2ProjectContainerPrimaryAdapterFailureEndsRunWithRealOrchestrator(t *testing.T) {
+	t.Parallel()
+	testCtx, testCancel := testutil.GetTestContext(t, 3*time.Minute)
+	t.Cleanup(testCancel)
+	containertest.ForEachHealthyRuntime(t, testCtx, func(t *testing.T, runtimeCtx context.Context, runtime containertest.Runtime) {
+		if runtime.Name != "docker" {
+			t.Skip("the test relies on Docker discarding published ports for a host-network container")
+		}
+		ctx, cancel := context.WithCancel(runtimeCtx)
+		defer cancel()
+		tracker := containertest.NewResourceTracker(t, runtime)
+		server, environment, startupErr := StartAdvancedTestEnvironmentWithOptions(ctx,
+			projectTestControllers, containertest.UniqueName(t, "project-primary-failure-environment"), t.TempDir(),
+			AdvancedTestEnvironmentOptions{ApiServerFlags: ctrl_testutil.ApiServerUseTrueContainerOrchestrator, ContainerOrchestrator: runtime.Orchestrator})
+		require.NoError(t, startupErr)
+		defer environment.ProcessExecutor.Dispose()
+		defer shutdownAdvancedTestEnvironment(t, ctx, cancel, server)
+		namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: containertest.UniqueName(t, "project-primary-failure-namespace")}}
+		require.NoError(t, server.Client.Create(ctx, namespace))
+		var labels []commonapi.Label
+		for name, value := range tracker.MapLabels() {
+			labels = append(labels, commonapi.Label{Key: name, Value: value})
+		}
+
+		// Host networking leaves the adapter port unpublished, so setup fails after the container starts attached to its adapter.
+		project := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
+			Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{
+				Image: &apiv2.PhysicalContainerImageConfig{Image: "busybox:latest"}, Labels: labels, RunArgs: []string{"--network", "host"},
+			}},
+				DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Mode: apiv2.DebugAdapterModeTCPConnect,
+					Args: []string{"sleep", "300"}, ConnectionTimeout: &metav1.Duration{Duration: 5 * time.Second}}},
+			}}
+		require.NoError(t, server.Client.Create(ctx, project))
+		prepared := waitProjectPhase(t, ctx, server.Client, project, apiv2.ProjectPhaseReady)
+		require.NoError(t, tracker.TrackContainer(prepared.Status.ContainerName))
+
+		connection, connectErr := connectProjectDebug(t, ctx, server.ClientConfig, project)
+		if connection != nil {
+			_ = connection.Close()
+		}
+		require.Error(t, connectErr)
+		failed := waitProjectPhase(t, ctx, server.Client, project, apiv2.ProjectPhaseFailed)
+		requireReadyCondition(t, failed.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonDebugAdapterFailed)
+		require.Len(t, failed.Status.Debug.Executions, 1)
+		require.True(t, failed.Status.Debug.Executions[0].Primary)
+		require.Equal(t, apiv2.ProjectDebugPhaseFailed, failed.Status.Debug.Executions[0].Phase)
+
+		physical := &apiv2.PhysicalContainer{}
+		require.NoError(t, server.Client.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: failed.Status.PhysicalContainerRef}, physical))
+		stopped := waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+			return current.Spec.Stop && current.Status.Phase == apiv2.PhysicalContainerPhaseExited, nil
+		})
+		require.True(t, stopped.Spec.Stop)
+		final := waitObjectAssumesStateEx(t, ctx, server.Client, project.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
+			return current.Status.ExitCode != nil, nil
+		})
+		require.Equal(t, apiv2.ProjectPhaseFailed, final.Status.Phase, "stopping the container does not replace the failure outcome")
+		requireReadyCondition(t, final.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonDebugAdapterFailed)
+	})
+}
+
 // Verifies through each enabled real runtime that overlapping container TCP-connect sessions share one
 // in-container adapter provider through the runtime-assigned host binding, and that the idle adapter is retained for a later session.
 func TestV2ProjectContainerTCPAdapterWithRealOrchestrator(t *testing.T) {

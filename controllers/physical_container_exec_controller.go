@@ -222,10 +222,6 @@ func handlePhysicalContainerExecTarget(
 		data.fail(apiv2.ContainerExecReasonContainerUnavailable, "The target PhysicalContainer is being deleted.")
 		return noChange
 	}
-	if container.Spec.Stop {
-		data.fail(apiv2.ContainerExecReasonContainerUnavailable, "The target PhysicalContainer is stopping.")
-		return noChange
-	}
 	condition := apimeta.FindStatusCondition(container.Status.Conditions, string(apiv2.ConditionReady))
 	if container.Status.Phase == apiv2.PhysicalContainerPhaseExited || container.Status.Phase == apiv2.PhysicalContainerPhaseFailed {
 		data.fail(apiv2.ContainerExecReasonContainerUnavailable, "The target PhysicalContainer has exited or failed.")
@@ -404,9 +400,6 @@ func (r *PhysicalContainerExecReconciler) launchExecution(
 		return
 	case !current.DeletionTimestamp.IsZero():
 		fail(apiv2.ContainerExecReasonContainerUnavailable, fmt.Errorf("target PhysicalContainer is being deleted before execution launch"))
-		return
-	case current.Spec.Stop:
-		fail(apiv2.ContainerExecReasonContainerUnavailable, fmt.Errorf("target PhysicalContainer is stopping before execution launch"))
 		return
 	case current.Status.Phase == apiv2.PhysicalContainerPhaseExited || current.Status.Phase == apiv2.PhysicalContainerPhaseFailed:
 		fail(apiv2.ContainerExecReasonContainerUnavailable, fmt.Errorf("target PhysicalContainer has exited or failed before execution launch"))

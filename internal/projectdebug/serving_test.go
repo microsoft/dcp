@@ -1490,7 +1490,8 @@ type containerAdapterExecutor struct {
 
 // Verifies that container TCP streams share one provider started as the container's attached primary adapter, keep sibling
 // connections independent, connect through the published port mapping, retain an idle adapter for reuse, abandon it for a
-// replaced container, report setup failures, and refuse a relaunch after the one-shot primary has exited.
+// replaced container, report setup failures of the primary adapter, refuse sessions immediately while a failed provider
+// is fenced, and refuse a relaunch after the one-shot primary has exited.
 func TestProjectDebugServingContainerTCPProvider(t *testing.T) {
 	for _, scenario := range []string{"shared", "confirmed-exit", "failed-connect", "replaced-container"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -1575,10 +1576,20 @@ func TestProjectDebugServingContainerTCPProvider(t *testing.T) {
 				require.ErrorContains(t, reconnectErr, `container status is "exited"`)
 				require.Len(t, containerExec.attachedStarts(), 1, "an exited one-shot primary container is not restarted")
 			} else if scenario == "failed-connect" {
-				require.Equal(t, apiv2.ProjectDebugPhaseFailed, project.GetProjectStatus().Debug.Executions[0].Phase)
+				failed := project.GetProjectStatus().Debug.Executions[0]
+				require.Equal(t, apiv2.ProjectDebugPhaseFailed, failed.Phase)
+				require.True(t, failed.Primary, "the controller ends the run when the attached primary adapter fails")
+				refused, refusedErr := connectDebugServing(ctx, config, project)
+				if refused != nil {
+					_ = refused.Close()
+				}
+				require.ErrorContains(t, refusedErr, "termination could not be confirmed",
+					"a fenced provider refuses new sessions instead of waiting for their setup timeout")
+				require.Len(t, containerExec.attachedStarts(), 1)
 			} else {
 				require.Equal(t, apiv2.ProjectDebugPhaseRunning, project.GetProjectStatus().Debug.Executions[0].Phase,
 					"final release must not cancel an attached container adapter execution")
+				require.True(t, project.GetProjectStatus().Debug.Executions[0].Primary)
 				retainedID := project.GetProjectStatus().Debug.Executions[0].ID
 				nextCompletion := make(chan int32, 1)
 				expectedStarts := 1
@@ -1851,6 +1862,7 @@ func TestProjectDebugServingContainerAdapters(t *testing.T) {
 				return
 			}
 			require.Nil(t, execution.PID)
+			require.False(t, execution.Primary, "an exec'd adapter is not the container's primary process")
 			require.True(t, execution.IdentityTimestamp.IsZero())
 			encodedExecution, encodeErr := json.Marshal(execution)
 			require.NoError(t, encodeErr)

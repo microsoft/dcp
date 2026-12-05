@@ -581,7 +581,7 @@ func (runtime *projectDebugRuntime) launchContainer(
 		runningReason, runningMessage = "AdapterContainerStarted", "The container was started with the adapter as its attached primary process."
 	}
 	execution.statusMu.Lock()
-	execution.status.Phase = apiv2.ProjectDebugPhaseRunning
+	execution.status.Phase, execution.status.Primary = apiv2.ProjectDebugPhaseRunning, execution.primary
 	execution.status.Conditions = debugConditions(runningReason, runningMessage, true, project.GetGeneration())
 	_, publishErr := runtime.writer.update(setupCtx, project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil)
 	execution.statusMu.Unlock()
@@ -940,6 +940,11 @@ func (runtime *projectDebugRuntime) acquire(
 			provider.execution.cancel()
 			provider = nil
 		}
+		if provider != nil && provider.fenced {
+			runtime.mu.Unlock()
+			return nil, nil, nil, apierrors.NewConflict(project.GetGroupVersionResource().GroupResource(), project.GetName(),
+				fmt.Errorf("the debug adapter for this container failed and its termination could not be confirmed; restart the Project"))
+		}
 		if provider != nil && provider.stopping {
 			runtime.mu.Unlock()
 			select {
@@ -951,7 +956,7 @@ func (runtime *projectDebugRuntime) acquire(
 		}
 		first := provider == nil
 		if first {
-			startCtx, startCancel := context.WithTimeout(runtime.ctx, project.GetDebugAdapter().GetConnectionTimeout())
+			startCtx, startCancel := context.WithTimeout(runtime.ctx, project.GetDebugAdapterConnectionTimeout())
 			provider = &projectDebugProvider{ready: make(chan struct{}), stopped: make(chan struct{}), cancel: startCancel}
 			runtime.providers[project.GetUID()] = provider
 			go func(active *projectDebugProvider) {

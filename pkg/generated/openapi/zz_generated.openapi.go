@@ -4607,7 +4607,7 @@ func schema_microsoft_dcp_api_v2_ContainerDebugAdapterConfig(ref common.Referenc
 					},
 					"connectionTimeout": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ConnectionTimeout bounds reaching the adapter, measured from the start of session setup and including shared-provider availability. For container TCP adapters, connections that the runtime port proxy accepts before the adapter listens are redialed until the adapter first responds or this timeout expires; an expiry after the stream is established ends the session. Omitted or zero uses 10 seconds. It does not otherwise limit the established debug stream or DAP initialization.",
+							Description: "ConnectionTimeout bounds reaching the adapter, measured from the start of session setup and including shared-provider availability. For container TCP adapters, connections that the runtime port proxy accepts before the adapter listens are redialed until the adapter first responds or this timeout expires; an expiry after the stream is established ends the session. Omitted or zero uses 10 seconds for host adapters and 30 seconds for container adapters. It does not otherwise limit the established debug stream or DAP initialization.",
 							Ref:         ref(metav1.Duration{}.OpenAPIModelName()),
 						},
 					},
@@ -5043,7 +5043,7 @@ func schema_microsoft_dcp_api_v2_DebugAdapterConfig(ref common.ReferenceCallback
 					},
 					"connectionTimeout": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ConnectionTimeout bounds reaching the adapter, measured from the start of session setup and including shared-provider availability. For container TCP adapters, connections that the runtime port proxy accepts before the adapter listens are redialed until the adapter first responds or this timeout expires; an expiry after the stream is established ends the session. Omitted or zero uses 10 seconds. It does not otherwise limit the established debug stream or DAP initialization.",
+							Description: "ConnectionTimeout bounds reaching the adapter, measured from the start of session setup and including shared-provider availability. For container TCP adapters, connections that the runtime port proxy accepts before the adapter listens are redialed until the adapter first responds or this timeout expires; an expiry after the stream is established ends the session. Omitted or zero uses 10 seconds for host adapters and 30 seconds for container adapters. It does not otherwise limit the established debug stream or DAP initialization.",
 							Ref:         ref(metav1.Duration{}.OpenAPIModelName()),
 						},
 					},
@@ -10679,6 +10679,13 @@ func schema_microsoft_dcp_api_v2_ProjectDebugExecutionStatus(ref common.Referenc
 							Description: "Phase summarizes adapter launch and process availability.",
 							Default:     "",
 							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"primary": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Primary indicates that this execution started an adapter-mode container with the adapter as its attached primary process. A failed primary execution ends the Project run.",
+							Type:        []string{"boolean"},
 							Format:      "",
 						},
 					},

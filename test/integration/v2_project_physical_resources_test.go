@@ -263,8 +263,8 @@ func TestV2ProjectContainerFailureSurvivesPhysicalChanges(t *testing.T) {
 	}
 }
 
-// Verifies that a direct-mode ProjectContainer that fails while its application is still running keeps its
-// failure diagnosis and still reports the application's later finish time and exit code.
+// Verifies that a direct-mode ProjectContainer that fails while its application is still running stops the
+// container, keeps its failure diagnosis and reports the container's later finish time and exit code.
 func TestV2ProjectContainerFailedReportsLaterCompletion(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -280,17 +280,19 @@ func TestV2ProjectContainerFailedReportsLaterCompletion(t *testing.T) {
 	var images apiv2.PhysicalContainerImageList
 	require.NoError(t, client.List(ctx, &images, ctrl_client.InNamespace(namespace.Name)))
 	require.Len(t, images.Items, 1)
-	// Losing the hold on the owned image fails the Project but leaves the trusted container running.
+	// Losing the hold on the owned image fails the Project; the terminal Project then stops its still-identified container.
 	removeProjectPhysicalHold(t, ctx, client, &images.Items[0])
 	failed := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseFailed)
 	requireReadyCondition(t, failed.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonMissing)
-	require.Nil(t, failed.Status.ExitCode)
+	physical := &apiv2.PhysicalContainer{}
+	require.NoError(t, client.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: running.Status.PhysicalContainerRef}, physical))
+	waitObjectAssumesStateEx(t, ctx, client, physical.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+		return current.Spec.Stop, nil
+	})
 
-	require.NoError(t, containerOrchestrator.SimulateContainerExit(ctx, running.Status.ContainerID, 9))
 	completed := waitObjectAssumesStateEx(t, ctx, client, resource.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
 		return current.Status.ExitCode != nil, nil
 	})
-	require.Equal(t, int32(9), *completed.Status.ExitCode)
 	require.False(t, completed.Status.FinishedAt.IsZero())
 	require.Equal(t, apiv2.ProjectPhaseFailed, completed.Status.Phase)
 	require.Equal(t, failed.Status.Conditions[0].Message, completed.Status.Conditions[0].Message)

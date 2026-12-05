@@ -991,6 +991,12 @@ func handleLogicalContainerTerminal(
 			log.Error(getErr, "Failed to get terminal physical container")
 		} else {
 			change |= applyLogicalContainerPhysicalStatus(container, physical)
+			// A terminal logical container never leaves a container it created running; referenced and retained
+			// containers outlive their owner, as on deletion. The lookup copy keeps stop failures from replacing the
+			// outcome message.
+			if !physical.Spec.Stop && physical.Spec.Container != nil && !physical.Spec.Container.RetainRuntimeContainer {
+				change |= reconciler.requestPhysicalStop(ctx, physical, &lookupData, log)
+			}
 		}
 	}
 	imageLookupData := *data

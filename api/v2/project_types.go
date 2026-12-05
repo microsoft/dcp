@@ -26,6 +26,10 @@ import (
 // DefaultDebugAdapterConnectionTimeout bounds adapter transport setup when no timeout is supplied.
 const DefaultDebugAdapterConnectionTimeout = 10 * time.Second
 
+// DefaultContainerDebugAdapterConnectionTimeout bounds container adapter transport setup, which can include starting
+// the adapter container, when no timeout is supplied.
+const DefaultContainerDebugAdapterConnectionTimeout = 30 * time.Second
+
 // DefaultContainerDebugAdapterPort is the internal listening port when no container TCP port is supplied.
 const DefaultContainerDebugAdapterPort int32 = 4711
 
@@ -63,6 +67,9 @@ const (
 	ProjectReasonMissing ConditionReason = "Missing"
 	// ProjectReasonLookupFailed indicates that the prepared context's current state cannot be confirmed.
 	ProjectReasonLookupFailed ConditionReason = "LookupFailed"
+	// ProjectReasonDebugAdapterFailed indicates that an adapter-mode container's primary debug adapter failed, which
+	// ends the run.
+	ProjectReasonDebugAdapterFailed ConditionReason = "DebugAdapterFailed"
 )
 
 // DebugSubresourceName identifies the bidirectional Project DAP endpoint.
@@ -104,8 +111,8 @@ type DebugAdapterConfig struct {
 	// ConnectionTimeout bounds reaching the adapter, measured from the start of session setup and including
 	// shared-provider availability. For container TCP adapters, connections that the runtime port proxy accepts before
 	// the adapter listens are redialed until the adapter first responds or this timeout expires; an expiry after the
-	// stream is established ends the session. Omitted or zero uses 10 seconds. It does not otherwise limit the
-	// established debug stream or DAP initialization.
+	// stream is established ends the session. Omitted or zero uses 10 seconds for host adapters and 30 seconds for
+	// container adapters. It does not otherwise limit the established debug stream or DAP initialization.
 	ConnectionTimeout *metav1.Duration `json:"connectionTimeout,omitempty"`
 }
 
@@ -161,6 +168,14 @@ func (config DebugAdapterConfig) GetConnectionTimeout() time.Duration {
 }
 
 // GetTCPPort returns the selected internal TCP port, or zero when no listener is required.
+// GetConnectionTimeout returns the setup timeout, defaulting omitted or zero values to 30 seconds.
+func (config ContainerDebugAdapterConfig) GetConnectionTimeout() time.Duration {
+	if config.ConnectionTimeout == nil || config.ConnectionTimeout.Duration == 0 {
+		return DefaultContainerDebugAdapterConnectionTimeout
+	}
+	return config.ConnectionTimeout.Duration
+}
+
 func (config ContainerDebugAdapterConfig) GetTCPPort() int32 {
 	if config.EffectiveMode() != DebugAdapterModeTCPConnect {
 		return 0
@@ -283,6 +298,9 @@ type ProjectDebugExecutionStatus struct {
 	// Phase summarizes adapter launch and process availability.
 	// +kubebuilder:validation:Enum=Pending;Running;Exited;Failed
 	Phase ProjectDebugPhase `json:"phase"`
+	// Primary indicates that this execution started an adapter-mode container with the adapter as its attached
+	// primary process. A failed primary execution ends the Project run.
+	Primary bool `json:"primary,omitempty"`
 	// PID is the host adapter process ID, absent for container executions and failed host launches.
 	PID *int64 `json:"pid,omitempty"`
 	// IdentityTimestamp identifies the process in pid for PID-reuse protection.
@@ -560,6 +578,8 @@ type ProjectObject interface {
 	GetProjectStatus() *ProjectCommonStatus
 	// GetDebugAdapter returns the execution-independent adapter configuration, or nil when none is declared.
 	GetDebugAdapter() *DebugAdapterConfig
+	// GetDebugAdapterConnectionTimeout returns the adapter setup timeout for the execution context.
+	GetDebugAdapterConnectionTimeout() time.Duration
 	// GetDebugAdapterArgs returns the adapter arguments with directory references resolved for the execution context.
 	GetDebugAdapterArgs() []string
 	// GetSourceDirectory returns the source directory in the execution context, or empty when none is declared.

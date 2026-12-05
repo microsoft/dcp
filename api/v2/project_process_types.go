@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	apiserver_resource "github.com/tilt-dev/tilt-apiserver/pkg/server/builder/resource"
 	apiserver_resourcestrategy "github.com/tilt-dev/tilt-apiserver/pkg/server/builder/resource/resourcestrategy"
@@ -94,6 +95,12 @@ func (resource *ProjectProcess) GetDebugAdapter() *DebugAdapterConfig {
 		return nil
 	}
 	return resource.Spec.DebugAdapter
+}
+func (resource *ProjectProcess) GetDebugAdapterConnectionTimeout() time.Duration {
+	if resource.Spec.DebugAdapter == nil {
+		return DefaultDebugAdapterConnectionTimeout
+	}
+	return resource.Spec.DebugAdapter.GetConnectionTimeout()
 }
 
 // GetDebugAdapterArgs resolves directory references against the host adapter directory and rootDirectory.

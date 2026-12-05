@@ -456,13 +456,16 @@ func (storage *projectDebugStorage) serve(writer http.ResponseWriter, request *h
 		return
 	}
 	project = prepared
-	setupCtx, setupCancel := context.WithTimeout(ctx, project.GetDebugAdapter().GetConnectionTimeout())
+	setupCtx, setupCancel := context.WithTimeout(ctx, project.GetDebugAdapterConnectionTimeout())
 	execution, transport, release, acquireErr := storage.runtime.acquire(setupCtx, project)
 	setupCancel()
 	if acquireErr != nil {
 		sessionErr = acquireErr
+		var statusErr *apierrors.StatusError
 		if errors.Is(acquireErr, context.DeadlineExceeded) {
 			responder.Error(apierrors.NewTimeoutError("debug adapter transport setup timed out", 0))
+		} else if errors.As(acquireErr, &statusErr) {
+			responder.Error(statusErr)
 		} else {
 			responder.Error(apierrors.NewInternalError(acquireErr))
 		}
