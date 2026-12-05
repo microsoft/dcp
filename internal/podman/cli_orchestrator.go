@@ -919,7 +919,7 @@ func (pco *PodmanCliOrchestrator) CaptureContainerLogs(ctx context.Context, cont
 		// Wait for the command to finish and clean up any resources
 		exitErr := <-exitCh
 		if exitErr != nil && !errors.Is(exitErr, context.Canceled) && !errors.Is(exitErr, context.DeadlineExceeded) {
-			pco.log.Error(err, "Capturing container logs failed", "Container", container)
+			pco.log.Error(exitErr, "Capturing container logs failed", "Container", container)
 		}
 
 		if stdOutCloseErr := stdout.Close(); stdOutCloseErr != nil {
@@ -1176,7 +1176,7 @@ func (pco *PodmanCliOrchestrator) doWatchContainers(watcherCtx context.Context, 
 	select {
 	case exitInfo = <-pic:
 		if exitInfo.Err != nil {
-			pco.log.Error(err, "'podman events' command failed")
+			pco.log.Error(exitInfo.Err, "'podman events' command failed")
 		}
 	case <-watcherCtx.Done():
 		// We are asked to shut down
@@ -1273,7 +1273,7 @@ func (pco *PodmanCliOrchestrator) doWatchNetworks(watcherCtx context.Context, ss
 	select {
 	case exitInfo = <-pic:
 		if exitInfo.Err != nil {
-			pco.log.Error(err, "'podman events' command failed")
+			pco.log.Error(exitInfo.Err, "'podman events' command failed")
 		}
 	case <-watcherCtx.Done():
 		// We are asked to shut down
@@ -1309,15 +1309,15 @@ func (pco *PodmanCliOrchestrator) streamPodmanCommand(
 	cmd.Stdout = stdOutWriter
 	cmd.Stderr = stdErrWriter
 
-	exitCh := make(chan error)
+	// The handler sends at most one result, so a reader that receives once never strands it.
+	exitCh := make(chan error, 1)
 	exitHandler := func(_ process.Pid_t, exitCode int32, err error) {
 		defer close(exitCh)
+		if exitCode != 0 {
+			err = errors.Join(err, fmt.Errorf("podman command '%s' returned with non-zero exit code %d", commandName, exitCode))
+		}
 		if err != nil {
 			exitCh <- err
-		}
-
-		if exitCode != 0 {
-			exitCh <- fmt.Errorf("podman command '%s' returned with non-zero exit code %d", commandName, exitCode)
 		}
 	}
 

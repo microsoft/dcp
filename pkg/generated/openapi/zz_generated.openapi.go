@@ -4464,7 +4464,7 @@ func schema_microsoft_dcp_api_v2_ContainerCopyFileContext(ref common.ReferenceCa
 				Properties: map[string]spec.Schema{
 					"destination": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Destination is the absolute container destination, defaulting to \"/\". File and inline archives require an existing destination; Directory creates it through the streamed archive.",
+							Description: "Destination is the absolute container destination, defaulting to \"/\". File and inline archives require an existing destination. Directory copies write only the directory's contents: an existing destination keeps its ownership and permissions, and a missing one is created by the runtime.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -4518,7 +4518,7 @@ func schema_microsoft_dcp_api_v2_ContainerCopyFileContext(ref common.ReferenceCa
 					},
 					"source": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Source is a host tar file. Mutually exclusive with Directory and RawContents. DCP only reads Source during pre-start file copy and never deletes it; its producer owns the file and may remove it once the container's Ready condition reports a reason after CopyingFiles, the container reports a terminal phase, or the PhysicalContainer is deleted.",
+							Description: "Source is an absolute host tar file path. Mutually exclusive with Directory and RawContents. DCP copies and verifies Source into a temporary file before extracting it, so later changes to Source do not affect the copy. DCP only reads Source during pre-start file copy and never deletes it; its producer owns the file and may remove it once the container's Ready condition reports a reason after CopyingFiles, the container reports a terminal phase, or the PhysicalContainer is deleted.",
 							Type:        []string{"string"},
 							Format:      "",
 						},

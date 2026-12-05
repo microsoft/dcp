@@ -8,6 +8,7 @@ package v2
 import (
 	"context"
 	"io/fs"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -28,7 +29,8 @@ func TestPhysicalContainerCopyContextValidation(t *testing.T) {
 		copy  ContainerCopyFileContext
 		valid bool
 	}{
-		{name: "file", copy: ContainerCopyFileContext{Source: "copy.tar", SHA256: strings.Repeat("a", 64)}, valid: true},
+		{name: "file", copy: ContainerCopyFileContext{Source: filepath.Join(t.TempDir(), "copy.tar"), SHA256: strings.Repeat("a", 64)}, valid: true},
+		{name: "relative file", copy: ContainerCopyFileContext{Source: "copy.tar", SHA256: strings.Repeat("a", 64)}},
 		{name: "inline", copy: ContainerCopyFileContext{RawContents: "dGFy"}, valid: true},
 		{name: "directory", copy: ContainerCopyFileContext{Directory: t.TempDir()}, valid: true},
 		{name: "directory executables", copy: ContainerCopyFileContext{Directory: t.TempDir(), ExecutableFiles: []string{"bin/adapter"}}, valid: true},

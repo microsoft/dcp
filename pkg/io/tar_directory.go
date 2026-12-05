@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -18,7 +19,9 @@ import (
 	"github.com/microsoft/dcp/pkg/osutil"
 )
 
-// CopyDirectory writes a directory's contents beneath destination in the archive. Source permissions are not copied:
+// CopyDirectory writes a directory's contents beneath destination in the archive. No entry is written for destination
+// itself, so an existing destination directory keeps its metadata and a missing one is created on extraction. Source
+// permissions are not copied:
 // directories receive osutil.DefaultFolderBitmask and files osutil.DefaultFileBitmask, each masked by umask.
 // Links in the source path itself are followed. Within the source, relative symlinks resolving inside it are
 // preserved; absolute, dangling or escaping symlinks, Windows junctions, and other special files are rejected.
@@ -81,7 +84,7 @@ func (tw *TarWriter) CopyDirectory(
 		if infoErr != nil {
 			return fmt.Errorf("inspect directory entry %q: %w", current, infoErr)
 		}
-		if relative == "." && prefix == "." {
+		if relative == "." {
 			return nil
 		}
 		name := path.Join(prefix, relative)
@@ -108,12 +111,18 @@ func (tw *TarWriter) CopyDirectory(
 			if fileOpenErr != nil {
 				return fmt.Errorf("open directory entry %q: %w", current, fileOpenErr)
 			}
+			// The archive header records the size of the opened file, not the earlier walk observation.
+			opened, statErr := file.Stat()
+			if statErr != nil || !opened.Mode().IsRegular() {
+				return errors.Join(fmt.Errorf("directory entry %q is no longer a regular file", current), statErr, file.Close())
+			}
 			copyCtx, cancelCopy := context.WithCancel(ctx)
 			mode := osutil.DefaultFileBitmask &^ umask
 			if _, executable := executables[relative]; executable {
 				mode = osutil.DefaultFolderBitmask &^ umask
 			}
-			fileCopyErr := tw.CopyFile(NewContextReader(copyCtx, file, false), info.Size(), name, uid, gid, mode, info.ModTime(), info.ModTime(), info.ModTime())
+			contents := io.LimitReader(NewContextReader(copyCtx, file, false), opened.Size())
+			fileCopyErr := tw.CopyFile(contents, opened.Size(), name, uid, gid, mode, opened.ModTime(), opened.ModTime(), opened.ModTime())
 			cancelCopy()
 			closeErr := file.Close()
 			return errors.Join(fileCopyErr, closeErr)

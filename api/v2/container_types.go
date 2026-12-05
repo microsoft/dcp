@@ -296,7 +296,8 @@ type ContainerBuildContextArchive struct {
 // +k8s:openapi-gen=true
 type ContainerCopyFileContext struct {
 	// Destination is the absolute container destination, defaulting to "/".
-	// File and inline archives require an existing destination; Directory creates it through the streamed archive.
+	// File and inline archives require an existing destination. Directory copies write only the directory's contents:
+	// an existing destination keeps its ownership and permissions, and a missing one is created by the runtime.
 	Destination string `json:"destination,omitempty"`
 	// Directory is an absolute host directory packaged as a tar stream during copy. Source ownership and permissions are
 	// not copied; DefaultOwner, DefaultGroup and Umask determine them. Relative internal symlinks are preserved; absolute, dangling or escaping links and junctions
@@ -316,7 +317,8 @@ type ContainerCopyFileContext struct {
 	// of entries copied from Directory, defaulting to 022. Requires Directory.
 	// +optional
 	Umask *fs.FileMode `json:"umask,omitempty"`
-	// Source is a host tar file. Mutually exclusive with Directory and RawContents. DCP only reads Source during pre-start
+	// Source is an absolute host tar file path. Mutually exclusive with Directory and RawContents. DCP copies and verifies
+	// Source into a temporary file before extracting it, so later changes to Source do not affect the copy. DCP only reads Source during pre-start
 	// file copy and never deletes it; its producer owns the file and may remove it once the container's Ready condition
 	// reports a reason after CopyingFiles, the container reports a terminal phase, or the PhysicalContainer is deleted.
 	Source string `json:"source,omitempty"`
@@ -341,6 +343,9 @@ func validateCopyFiles(contexts []ContainerCopyFileContext, contextsPath *field.
 		}
 		if inputs != 1 {
 			errorList = append(errorList, field.Invalid(contextPath, nil, "exactly one of directory, source, or rawContents is required"))
+		}
+		if copyContext.Source != "" && !filepath.IsAbs(copyContext.Source) {
+			errorList = append(errorList, field.Invalid(contextPath.Child("source"), copyContext.Source, "source must be an absolute host path"))
 		}
 		if copyContext.Directory != "" && !filepath.IsAbs(copyContext.Directory) {
 			errorList = append(errorList, field.Invalid(contextPath.Child("directory"), copyContext.Directory, "directory must be an absolute host path"))

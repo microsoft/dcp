@@ -58,8 +58,9 @@ func TestTarOperationsReleaseReaderWorkers(t *testing.T) {
 	require.NoError(t, ctx.Err())
 }
 
-// Verifies that OpenSHA256VerifiedFile verifies contents before exposing them, supports hash prefixes,
-// and rejects a source changed after its expected hash was calculated.
+// Verifies that OpenSHA256VerifiedFile verifies contents before exposing them, supports hash prefixes, serves a
+// verified copy that later source changes cannot alter and that is removed on close, and rejects a source changed
+// after its expected hash was calculated.
 func TestTarArchiveSourceVerification(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, 0)
@@ -70,17 +71,22 @@ func TestTarArchiveSourceVerification(t *testing.T) {
 	hash := sha256.Sum256(contents)
 	reader, openErr := usvc_io.OpenSHA256VerifiedFile(ctx, source, fmt.Sprintf("sha256:%x", hash))
 	require.NoError(t, openErr)
+	require.NoError(t, usvc_io.WriteFile(source, []byte("modified after verification"), 0600))
 	actual, readErr := io.ReadAll(reader)
 	require.NoError(t, readErr)
+	require.Equal(t, contents, actual, "the verified copy must not change with its source")
+	copied, named := reader.(interface{ Name() string })
+	require.True(t, named)
 	require.NoError(t, reader.Close())
-	require.Equal(t, contents, actual)
+	require.NoFileExists(t, copied.Name())
 	require.NoError(t, usvc_io.WriteFile(source, []byte("changed"), 0600))
 	_, changedErr := usvc_io.OpenSHA256VerifiedFile(ctx, source, fmt.Sprintf("%x", hash))
 	require.ErrorContains(t, changedErr, "SHA256 mismatch")
 }
 
 // Verifies that TarWriter.CopyDirectory streams nested files and empty directories with caller-selected ownership,
-// and derives permissions from the umask instead of copying private source permissions.
+// derives permissions from the umask instead of copying private source permissions, and writes no entry for the
+// destination directory itself.
 func TestTarDirectoryContents(t *testing.T) {
 	t.Parallel()
 	for _, testCase := range []struct {
@@ -119,6 +125,7 @@ func TestTarDirectoryContents(t *testing.T) {
 		require.Equal(t, "binary", contents["opt/adapter/bin/adapter"])
 		require.Equal(t, "dependency", contents["opt/adapter/dependency.dll"])
 		require.Equal(t, byte(tar.TypeDir), headers["opt/adapter/bin/empty"].Typeflag)
+		require.NotContains(t, headers, "opt/adapter", "an existing destination directory must keep its own metadata")
 		require.Equal(t, testCase.directory, headers["opt/adapter/bin"].Mode&0777, "umask %o", testCase.umask)
 		require.Equal(t, testCase.directory, headers["opt/adapter/bin/empty"].Mode&0777, "umask %o", testCase.umask)
 		require.Equal(t, testCase.file, headers["opt/adapter/bin/adapter"].Mode&0777, "umask %o", testCase.umask)
