@@ -730,8 +730,10 @@ type testContainer struct {
 	Labels         map[string]string                    `json:"labels,omitempty"`
 	Health         *containers.InspectedContainerHealth `json:"health,omitempty"`
 	healthcheck    containers.ContainerHealthcheck
-	stdoutLog      *testutil.BufferWriter
-	stderrLog      *testutil.BufferWriter
+	// openStdin records whether the container was created to accept standard input from an attached start.
+	openStdin bool
+	stdoutLog *testutil.BufferWriter
+	stderrLog *testutil.BufferWriter
 
 	// Tracks attached terminal processes.
 	terminalProcesses []*termpty.PseudoTerminalProcess
@@ -1805,20 +1807,24 @@ func (to *TestContainerOrchestrator) PullImage(ctx context.Context, options cont
 		return "", to.pullImageErr
 	}
 
-	image, found := to.findImage(options.Image)
+	imageReference := options.Image
+	if options.Digest != "" {
+		imageReference += "@" + options.Digest
+	}
+	_, found := to.findImage(options.Image)
 	if found {
 		key := testContainerOperationKey{operation: operationPullImage, resourceID: options.Image}
 		omitImageID := to.operationResultOmissions[key]
 		if omitImageID {
 			return "", nil
 		}
-		return image.id, nil
+		return imageReference, nil
 	}
 
 	// For now we pretend that all pulls are successful.
 
 	guid := uuid.New().String()
-	image = &testImage{
+	image := &testImage{
 		id:      guid,
 		tags:    []string{options.Image},
 		secrets: map[string]string{},
@@ -1835,7 +1841,7 @@ func (to *TestContainerOrchestrator) PullImage(ctx context.Context, options cont
 	if omitImageID {
 		return "", nil
 	}
-	return image.id, nil
+	return imageReference, nil
 }
 
 func (to *TestContainerOrchestrator) RemoveImages(ctx context.Context, options containers.RemoveImagesOptions) ([]string, error) {
@@ -1893,7 +1899,11 @@ func (to *TestContainerOrchestrator) HasImage(id string) bool {
 }
 
 func (to *TestContainerOrchestrator) findImage(id string) (*testImage, bool) {
+	name, digest, digested := strings.Cut(id, "@")
 	i := slices.IndexFunc(to.images, func(img *testImage) bool {
+		if digested {
+			return img.digest == digest && slices.Contains(img.tags, name)
+		}
 		return img.id == id || slices.Contains(img.tags, id)
 	})
 	if i >= 0 {
@@ -2057,6 +2067,7 @@ func (to *TestContainerOrchestrator) doCreateContainer(ctx context.Context, opti
 		Env:            map[string]string{},
 		Labels:         map[string]string{},
 		healthcheck:    options.Healthcheck,
+		openStdin:      options.OpenStdin,
 		stdoutLog:      testutil.NewBufferWriter(),
 		stderrLog:      testutil.NewBufferWriter(),
 	}
@@ -2280,6 +2291,10 @@ func (to *TestContainerOrchestrator) StartAttachedContainer(ctx context.Context,
 	}
 	if foundContainer == nil {
 		return nil, containers.ErrNotFound
+	}
+	// Like WSLC, an attached start can relay input only to a container created with OpenStdin.
+	if options.StdInStream != nil && !foundContainer.openStdin {
+		return nil, fmt.Errorf("container %q was not created with OpenStdin, so its attached start cannot accept standard input", options.Container)
 	}
 
 	_, startEvent, startErr := to.doStartContainer(ctx, foundContainer, containers.StreamCommandOptions{})

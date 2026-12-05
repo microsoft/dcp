@@ -307,8 +307,7 @@ func TestV2PhysicalContainerImageControllerUsesLocalBestEffortSourceAfterPullFai
 	defer cancel()
 
 	sourceImage := "v2-pci-best-effort-local-source"
-	imageID, pullErr := containerOrchestrator.PullImage(ctx, containers.PullImageOptions{Image: sourceImage})
-	require.NoError(t, pullErr)
+	imageID := pullTestImageID(t, ctx, containerOrchestrator, sourceImage)
 	containerOrchestrator.FailNextPullImage(sourceImage, errors.New("pull unavailable"))
 	noRetries := int32(0)
 
@@ -443,8 +442,7 @@ func TestV2PhysicalContainerImageControllerTracksExistingImage(t *testing.T) {
 	defer cancel()
 
 	namespace := createActiveV2Namespace(t, ctx, "v2-pci-existing")
-	imageID, pullErr := containerOrchestrator.PullImage(ctx, containers.PullImageOptions{Image: "v2-pci-existing-source"})
-	require.NoError(t, pullErr)
+	imageID := pullTestImageID(t, ctx, containerOrchestrator, "v2-pci-existing-source")
 	require.NotEmpty(t, imageID)
 
 	image := &apiv2.PhysicalContainerImage{
@@ -468,8 +466,7 @@ func TestV2PhysicalContainerImageControllerReportsRemovedExistingImage(t *testin
 	defer cancel()
 
 	namespace := createActiveV2Namespace(t, ctx, "v2-pci-removed-existing")
-	imageID, pullErr := containerOrchestrator.PullImage(ctx, containers.PullImageOptions{Image: "v2-pci-removed-existing-source"})
-	require.NoError(t, pullErr)
+	imageID := pullTestImageID(t, ctx, containerOrchestrator, "v2-pci-removed-existing-source")
 	require.NotEmpty(t, imageID)
 
 	image := &apiv2.PhysicalContainerImage{
@@ -520,36 +517,15 @@ func TestV2PhysicalContainerImageControllerReportsMissingExistingImage(t *testin
 	requireReadyCondition(t, updatedImage.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerImageReasonLocalImageNotFound)
 }
 
-// Verifies that persistent runtime inspection failures exhaust the bounded backoff window
-// before becoming terminal, retaining the verified identity without repeating acquisition.
-func TestV2PhysicalContainerImageControllerFailsWhenInspectionRetriesExhausted(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-
-	namespace := createActiveV2Namespace(t, ctx, "v2-pci-inspect-failure")
-	sourceImage := "v2-pci-inspect-failure-source"
-	image := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "inspect-failure-image", sourceImage)
-	restoreInspection := containerOrchestrator.FailInspectImage(sourceImage, errors.New("inspect failed"))
-	defer restoreInspection()
-
-	require.NoError(t, retryOnConflict[apiv2.PhysicalContainerImage](ctx, image.NamespacedName(), func(ctx context.Context, currentImage *apiv2.PhysicalContainerImage) error {
-		if currentImage.Annotations == nil {
-			currentImage.Annotations = map[string]string{}
-		}
-		currentImage.Annotations["test.dcp.microsoft.com/reconcile"] = "inspect"
-		return client.Update(ctx, currentImage)
-	}))
-
-	failedImage := waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseFailed)
-	requireReadyCondition(t, failedImage.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerImageReasonRuntimeImageInspectFailed)
-	require.Equal(t, image.Status.ImageID, failedImage.Status.ImageID)
-	restoreInspection()
-	require.NoError(t, retryOnConflict(ctx, image.NamespacedName(), func(updateCtx context.Context, current *apiv2.PhysicalContainerImage) error {
-		current.Annotations = map[string]string{"test.dcp.microsoft.com/reconcile": "after-exhaustion"}
-		return client.Update(updateCtx, current)
-	}))
-	waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseFailed)
+// pullTestImageID pulls an image into the orchestrator and returns the image ID that inspection resolves for the pulled reference.
+func pullTestImageID(t *testing.T, ctx context.Context, orchestrator containers.ImageOrchestrator, image string) string {
+	t.Helper()
+	reference, pullErr := orchestrator.PullImage(ctx, containers.PullImageOptions{Image: image})
+	require.NoError(t, pullErr)
+	inspected, inspectErr := orchestrator.InspectImages(ctx, containers.InspectImagesOptions{Images: []string{reference}})
+	require.NoError(t, inspectErr)
+	require.Len(t, inspected, 1)
+	return inspected[0].Id
 }
 
 func TestV2PhysicalContainerImageControllerBlocksWithoutNamespace(t *testing.T) {

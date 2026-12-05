@@ -69,6 +69,37 @@ func TestContainerExecLeavesCallerInputOpen(t *testing.T) {
 	}
 }
 
+// Verifies that StartAttachedContainer accepts standard input only for a container created with OpenStdin,
+// matching runtimes that relay attached input according to the container's creation flags.
+func TestStartAttachedContainerRequiresOpenStdinForInput(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, 0)
+	defer cancel()
+	orchestrator, orchestratorErr := NewTestContainerOrchestrator(ctx, logr.Discard(), TcoOptionNone)
+	require.NoError(t, orchestratorErr)
+	defer func() { require.NoError(t, orchestrator.Close()) }()
+	image, pullErr := orchestrator.PullImage(ctx, containers.PullImageOptions{Image: "attached-input-image"})
+	require.NoError(t, pullErr)
+	reader, writer, pipeErr := os.Pipe()
+	require.NoError(t, pipeErr)
+	defer reader.Close()
+	defer writer.Close()
+	for _, openStdin := range []bool{false, true} {
+		name := "closed-stdin"
+		if openStdin {
+			name = "open-stdin"
+		}
+		containerID, createErr := orchestrator.CreateContainer(ctx, containers.CreateContainerOptions{Name: name, Image: image, OpenStdin: openStdin})
+		require.NoError(t, createErr)
+		_, startErr := orchestrator.StartAttachedContainer(ctx, containers.StartAttachedContainerOptions{Container: containerID, StdInStream: reader})
+		if openStdin {
+			require.NoError(t, startErr)
+		} else {
+			require.ErrorContains(t, startErr, "was not created with OpenStdin")
+		}
+	}
+}
+
 // Verifies that TestContainerOrchestrator allows queued removal failures before blocking recovery and handles concurrent removal of another batch member.
 func TestContainerRemovalBlocksRecoveryAfterFailures(t *testing.T) {
 	t.Parallel()

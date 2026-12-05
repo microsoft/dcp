@@ -17,6 +17,8 @@ import (
 
 const pullImageReference = "mcr.microsoft.com/azurelinux/distroless/minimal:3.0.20260809"
 
+// Verifies that PullImage returns a reference each runtime can inspect, and that inspecting it and the resolved image ID
+// return the same image with the pulled tag.
 func TestPullAndInspectImageMethods(t *testing.T) {
 	t.Parallel()
 

@@ -409,6 +409,9 @@ func handlePhysicalContainerImageReady(
 	log logr.Logger,
 ) objectChange {
 	if data.imageID != "" {
+		if time.Now().Before(data.retryAfter) {
+			return additionalReconciliationNeeded
+		}
 		return reconciler.inspectPhysicalContainerImageOperationResult(ctx, data, log)
 	}
 
@@ -435,15 +438,28 @@ func (r *PhysicalContainerImageReconciler) inspectPhysicalContainerImageOperatio
 	data *physicalContainerImageData,
 	log logr.Logger,
 ) objectChange {
-	inspectedImage, inspectErr := inspectContainerImage(ctx, r.orchestrator, data.imageID)
-	if inspectErr != nil && ctx.Err() == nil && !errors.Is(inspectErr, containers.ErrRuntimeNotHealthy) &&
-		!(data.imageIDVerified && errors.Is(inspectErr, containers.ErrNotFound)) {
-		data.inspectionFailureReason = apiv2.PhysicalContainerImageReasonRuntimeImageInspectFailed
-		if errors.Is(inspectErr, containers.ErrNotFound) {
-			data.inspectionFailureReason = apiv2.PhysicalContainerImageReasonLocalImageNotFound
+	var inspectedImage *containers.InspectedImage
+	var inspectErr error
+	if data.imageIDVerified {
+		inspectedImage, inspectErr = inspectContainerImageOnce(ctx, r.orchestrator, data.imageID)
+		if inspectErr != nil && ctx.Err() == nil && !errors.Is(inspectErr, containers.ErrRuntimeNotHealthy) &&
+			!errors.Is(inspectErr, containers.ErrNotFound) {
+			// Like V1 container monitoring, a transient failure keeps the verified image's outcome and retries later.
+			log.Info("Failed to inspect verified PhysicalContainerImage, retrying later", "ImageID", data.imageID, "Error", inspectErr.Error())
+			data.retryAfter = time.Now().Add(r.ReconciliationDelay(LongDelay))
+			return additionalReconciliationNeeded
 		}
-		inspectErr = fmt.Errorf("inspect image %q: %w",
-			data.imageID, errors.Join(errPhysicalContainerImageInspectionExhausted, inspectErr))
+	} else {
+		// An unverified ID comes from a completed pull or build, so a failure to confirm it ends acquisition.
+		inspectedImage, inspectErr = inspectContainerImage(ctx, r.orchestrator, data.imageID)
+		if inspectErr != nil && ctx.Err() == nil && !errors.Is(inspectErr, containers.ErrRuntimeNotHealthy) {
+			data.inspectionFailureReason = apiv2.PhysicalContainerImageReasonRuntimeImageInspectFailed
+			if errors.Is(inspectErr, containers.ErrNotFound) {
+				data.inspectionFailureReason = apiv2.PhysicalContainerImageReasonLocalImageNotFound
+			}
+			inspectErr = fmt.Errorf("inspect image %q: %w",
+				data.imageID, errors.Join(errPhysicalContainerImageInspectionExhausted, inspectErr))
+		}
 	}
 	if ctx.Err() != nil {
 		return noChange
@@ -460,23 +476,11 @@ func (r *PhysicalContainerImageReconciler) inspectPhysicalContainerImageOperatio
 		return noChange
 	}
 	if errors.Is(inspectErr, containers.ErrNotFound) {
-		wasVerified := data.imageIDVerified
 		data.retryAfter = time.Time{}
 		data.state = physicalContainerImageStateMissing
-		if wasVerified {
-			data.failureMessage = fmt.Sprintf("Runtime image %q is no longer available.", data.imageID)
-		} else {
-			data.failureMessage = fmt.Sprintf("Image %q is not available after the runtime operation completed.", data.imageID)
-		}
+		data.failureMessage = fmt.Sprintf("Runtime image %q is no longer available.", data.imageID)
 		return noChange
 	}
-	if inspectErr != nil {
-		log.Error(inspectErr, "Failed to inspect completed PhysicalContainerImage operation", "ImageID", data.imageID)
-		data.state = physicalContainerImageStateInspectFailed
-		data.failureMessage = fmt.Sprintf("Failed to inspect image: %v", inspectErr)
-		return noChange
-	}
-
 	data.inspectionFailures, data.inspectionFailureReason = 0, ""
 	data.state = physicalContainerImageStateReady
 	if !data.imageIDVerified {

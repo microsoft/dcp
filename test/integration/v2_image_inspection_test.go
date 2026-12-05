@@ -139,8 +139,7 @@ func TestV2ImageInspectionDefersStartupDuringRuntimeOutage(t *testing.T) {
 					return inspector
 				}})
 			require.NoError(t, startErr)
-			imageID, pullErr := runtime.PullImage(ctx, containers.PullImageOptions{Image: "startup-outage-image"})
-			require.NoError(t, pullErr)
+			imageID := pullTestImageID(t, ctx, runtime, "startup-outage-image")
 			namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "startup-outage"}}
 			require.NoError(t, server.Client.Create(ctx, namespace))
 			image := &apiv2.PhysicalContainerImage{
@@ -301,8 +300,7 @@ func TestV2ImageIdentityVerificationDoesNotRepeatAcquisition(t *testing.T) {
 					config.Image, config.BuildPolicy = "", apiv2.BuildPolicyAlways
 					config.Build = &apiv2.ContainerBuildContext{Context: t.TempDir(), Tags: []string{source}}
 				} else if acquisition == "existing" {
-					imageID, pullErr := runtime.PullImage(ctx, containers.PullImageOptions{Image: source})
-					require.NoError(t, pullErr)
+					imageID := pullTestImageID(t, ctx, runtime, source)
 					image.Spec = apiv2.PhysicalContainerImageSpec{ImageID: imageID}
 					inspector.remaining.Store(100)
 				}
@@ -446,6 +444,50 @@ func TestV2ImageInspectionStopsAfterRetryLimit(t *testing.T) {
 	require.Equal(t, int32(4), inspector.injected.Load())
 }
 
+// Verifies that a verified Ready image retries transient monitoring failures on later reconciliations instead of
+// failing, and stays Ready with its identity once inspection succeeds again.
+func TestV2ImageInspectionKeepsVerifiedImageReadyDuringTransientFailures(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	var inspector *boundedImageInspector
+	var runtime *ctrl_testutil.TestContainerOrchestrator
+	server, _, startErr := StartTestEnvironmentWithOptions(t, ctx,
+		NamespaceController|PhysicalContainerImageController, t.Name(), t.TempDir(),
+		TestEnvironmentOptions{DecorateContainerOrchestrator: func(orchestrator containers.ContainerOrchestrator, _ *statestore.Store) containers.ContainerOrchestrator {
+			runtime = orchestrator.(*ctrl_testutil.TestContainerOrchestrator)
+			inspector = &boundedImageInspector{ContainerOrchestrator: orchestrator, inspectionError: errors.New("temporary inspect failure")}
+			return inspector
+		}})
+	require.NoError(t, startErr)
+	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "inspection-monitoring"}}
+	require.NoError(t, server.Client.Create(ctx, namespace))
+	image := &apiv2.PhysicalContainerImage{
+		ObjectMeta: metav1.ObjectMeta{Name: "image", Namespace: namespace.Name},
+		Spec:       apiv2.PhysicalContainerImageSpec{Image: &apiv2.PhysicalContainerImageConfig{Image: "monitored-image"}},
+	}
+	require.NoError(t, server.Client.Create(ctx, image))
+	ready := waitObjectAssumesStateEx(t, ctx, server.Client, image.NamespacedName(), func(current *apiv2.PhysicalContainerImage) (bool, error) {
+		return current.Status.Phase == apiv2.PhysicalContainerImagePhaseReady, nil
+	})
+
+	// More consecutive failures than a single bounded retry window or the acquisition retry limit tolerates.
+	const failures = 10
+	inspector.remaining.Store(failures)
+	require.NoError(t, retryOnConflictEx(ctx, server.Client, image.NamespacedName(), func(updateCtx context.Context, current *apiv2.PhysicalContainerImage) error {
+		current.Annotations = map[string]string{"test.dcp.microsoft.com/reconcile": "monitor"}
+		return server.Client.Update(updateCtx, current)
+	}))
+	recovered := waitObjectAssumesStateEx(t, ctx, server.Client, image.NamespacedName(), func(current *apiv2.PhysicalContainerImage) (bool, error) {
+		if current.Status.Phase != apiv2.PhysicalContainerImagePhaseReady {
+			return false, fmt.Errorf("verified image left Ready during transient inspection failures: %s", current.Status.Phase)
+		}
+		return inspector.injected.Load() == failures && inspector.remaining.Load() == 0, nil
+	})
+	require.Equal(t, ready.Status.ImageID, recovered.Status.ImageID)
+	require.Equal(t, 1, runtime.PullImageCallCount("monitored-image"))
+}
+
 // Verifies that each runtime inspection gets a fresh bounded backoff window, allowing two
 // four-failure bursts to recover without reacquiring the verified image.
 func TestV2ImageInspectionResetsRetriesAfterSuccess(t *testing.T) {
@@ -462,8 +504,7 @@ func TestV2ImageInspectionResetsRetriesAfterSuccess(t *testing.T) {
 			return inspector
 		}})
 	require.NoError(t, startErr)
-	imageID, pullErr := runtime.PullImage(ctx, containers.PullImageOptions{Image: "existing-retry-image"})
-	require.NoError(t, pullErr)
+	imageID := pullTestImageID(t, ctx, runtime, "existing-retry-image")
 	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "inspection-reset"}}
 	require.NoError(t, server.Client.Create(ctx, namespace))
 	image := &apiv2.PhysicalContainerImage{
