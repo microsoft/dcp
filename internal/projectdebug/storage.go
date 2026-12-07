@@ -508,7 +508,7 @@ func (storage *projectDebugStorage) serve(writer http.ResponseWriter, request *h
 	}
 	defer connection.Close()
 	established.Store(true)
-	connection.SetReadLimit(9 * 1024 * 1024)
+	connection.SetReadLimit(dap.MaxFramedMessageSize)
 	session.Phase = apiv2.ProjectDebugPhaseRunning
 	session.Conditions = debugConditions("DAPInitializationPending", "Both streams are connected; waiting for DAP initialization.", false, project.GetGeneration())
 	if _, publishErr := storage.runtime.writer.update(ctx, project.NamespacedName(), project.GetUID(), nil, session); publishErr != nil {

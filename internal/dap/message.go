@@ -18,6 +18,9 @@ import (
 
 const maxMessageSize = 8 * 1024 * 1024
 
+// MaxFramedMessageSize bounds buffering of one maximum-size DAP message together with its framing header.
+const MaxFramedMessageSize = maxMessageSize + 1024*1024
+
 // Message preserves adapter-specific fields while exposing DAP correlation metadata.
 type Message map[string]json.RawMessage
 

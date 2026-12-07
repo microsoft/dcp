@@ -7,8 +7,10 @@ package projectdebug
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -18,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
+	"github.com/microsoft/dcp/internal/dap"
 	internaltest "github.com/microsoft/dcp/internal/testutil"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/process"
@@ -172,6 +175,38 @@ func TestProjectDebugAcquireFencesStoppingProvider(t *testing.T) {
 	}
 }
 
+// Verifies that stopContainer ends a container adapter that does not exit on its own after the shutdown grace,
+// then waits for the ended attachment to report the adapter's completion.
+func TestProjectDebugStopContainerCancelsAfterGraceAndAwaitsCompletion(t *testing.T) {
+	synctest.Test(t, func(test *testing.T) {
+		ctx := test.Context()
+		executor := internaltest.NewTestProcessExecutor(ctx)
+		defer executor.Dispose()
+		project := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "debug", UID: "project-uid"}}
+		debugRuntime := newProjectDebugRuntime(ctx, executor, &projectDebugStatusWriter{prototype: project}, logr.Discard())
+		// The completion the runtime reports once the attachment ends confirms the adapter's exit.
+		execution := &projectDebugExecution{runtime: debugRuntime, containerID: "container", done: make(chan struct{}),
+			status: apiv2.ProjectDebugExecutionStatus{Phase: apiv2.ProjectDebugPhaseExited, FinishedAt: metav1.NowMicro()}}
+		started := time.Now()
+		var canceledAfter time.Duration
+		execution.cancel = sync.OnceFunc(func() {
+			canceledAfter = time.Since(started)
+			go func() {
+				time.Sleep(time.Second)
+				close(execution.done)
+			}()
+		})
+
+		require.NoError(test, execution.stopContainer())
+		require.Equal(test, apiv2.ProjectDebugShutdownGrace, canceledAfter)
+		select {
+		case <-execution.done:
+		default:
+			require.FailNow(test, "stopContainer returned before the ended attachment reported completion")
+		}
+	})
+}
+
 // Verifies that redialingAdapterConnection replays client output on a new connection when a runtime port proxy
 // closes the first connection before the adapter responds, and fails once its deadline expires without a response.
 func TestRedialingAdapterConnection(t *testing.T) {
@@ -219,6 +254,63 @@ func TestRedialingAdapterConnection(t *testing.T) {
 			}
 			require.NoError(t, readErr)
 			require.Equal(t, "reply:request", string(response))
+		})
+	}
+}
+
+// Verifies that redialingAdapterConnection forwards a maximum-size DAP message sent before the adapter responds,
+// and that exceeding that bound ends the connection with the overflow error instead of redialing a truncated replay.
+func TestRedialingAdapterConnectionBuffersFullMessageBeforeResponse(t *testing.T) {
+	for _, scenario := range []string{"large-message", "overflow"} {
+		t.Run(scenario, func(t *testing.T) {
+			size := 2 * 1024 * 1024
+			if scenario == "overflow" {
+				size = dap.MaxFramedMessageSize + 1
+			}
+			listener, listenErr := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, listenErr)
+			defer listener.Close()
+			go func() {
+				accepted, acceptErr := listener.Accept()
+				if acceptErr != nil {
+					return
+				}
+				defer accepted.Close()
+				if scenario == "overflow" {
+					_, _ = io.Copy(io.Discard, accepted)
+					return
+				}
+				if _, readErr := io.ReadFull(accepted, make([]byte, size)); readErr == nil {
+					_, _ = accepted.Write([]byte("reply"))
+				}
+				_, _ = io.Copy(io.Discard, accepted)
+			}()
+
+			ctx, cancel := testutil.GetTestContext(t, 20*time.Second)
+			defer cancel()
+			redialCtx, redialCancel := context.WithCancel(ctx)
+			first, dialErr := (&net.Dialer{}).DialContext(redialCtx, "tcp", listener.Addr().String())
+			require.NoError(t, dialErr)
+			dial := func(context.Context) (net.Conn, error) {
+				t.Error("the connection must not redial")
+				return nil, errors.New("unexpected redial")
+			}
+			connection := newRedialingAdapterConnection(redialCtx, redialCancel, dial, first)
+			defer connection.Close()
+
+			_, writeErr := connection.Write(make([]byte, size))
+			response := make([]byte, len("reply"))
+			_, readErr := io.ReadFull(connection, response)
+			if scenario == "overflow" {
+				require.ErrorContains(t, readErr, "buffered more than")
+				if writeErr != nil {
+					require.ErrorContains(t, writeErr, "buffered more than")
+				}
+				return
+			}
+			require.NoError(t, writeErr)
+			require.NoError(t, readErr)
+			require.Equal(t, "reply", string(response))
 		})
 	}
 }

@@ -1842,13 +1842,16 @@ func (executor *containerAdapterExecutor) serve(ctx context.Context, options con
 
 // Verifies that container adapters execute through the selected runtime against a pinned container,
 // keep host handles separate, derive execution from the Project template, record exec'd adapters that exit after
-// their session ends as Exited, and report uncertain setup outcomes explicitly.
+// their session ends as Exited, and report uncertain setup outcomes explicitly, including a primary adapter start
+// without a completion channel, which is reported as the primary execution and releases its primary claim.
 func TestProjectDebugServingContainerAdapters(t *testing.T) {
-	for _, scenario := range []string{"stdio", "host", "disconnect", "replace-live", "replace-before-exec", "lookup-failure", "setup-timeout", "start-failure", "no-completion"} {
+	for _, scenario := range []string{"stdio", "host", "disconnect", "replace-live", "replace-before-exec", "lookup-failure", "setup-timeout", "start-failure", "no-completion", "primary-no-completion"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := testutil.GetTestContext(t, time.Minute)
 			defer cancel()
-			containerExec := &containerAdapterExecutor{fail: scenario == "start-failure", noCompletion: scenario == "no-completion", exitDelay: 100 * time.Millisecond}
+			containerExec := &containerAdapterExecutor{fail: scenario == "start-failure",
+				noCompletion: scenario == "no-completion" || scenario == "primary-no-completion",
+				created:      scenario == "primary-no-completion", exitDelay: 100 * time.Millisecond}
 			var apiClient ctrlclient.WithWatch
 			var project apiv2.ProjectObject
 			lookup := func(name string) (containerAdapterRuntime, error) {
@@ -1885,7 +1888,8 @@ func TestProjectDebugServingContainerAdapters(t *testing.T) {
 				project = createDebugServingContainerProject(t, ctx, apiClient, apiv2.DebugAdapterModeStdio, "stdio")
 			}
 			connection, connectErr := connectDebugServing(ctx, config, project)
-			if scenario == "lookup-failure" || scenario == "setup-timeout" || scenario == "replace-before-exec" || scenario == "start-failure" || scenario == "no-completion" {
+			if scenario == "lookup-failure" || scenario == "setup-timeout" || scenario == "replace-before-exec" || scenario == "start-failure" ||
+				scenario == "no-completion" || scenario == "primary-no-completion" {
 				if connection != nil {
 					_ = connection.Close()
 				}
@@ -1895,6 +1899,20 @@ func TestProjectDebugServingContainerAdapters(t *testing.T) {
 				require.Equal(t, apiv2.ProjectDebugPhaseFailed, project.GetProjectStatus().Debug.Executions[0].Phase)
 				if scenario == "replace-before-exec" || scenario == "lookup-failure" {
 					require.Empty(t, containerExec.options)
+				}
+				if scenario == "primary-no-completion" {
+					require.Len(t, containerExec.attachedStarts(), 1)
+					require.True(t, project.GetProjectStatus().Debug.Executions[0].Primary)
+					// A released primary claim lets the next session exec its adapter instead of waiting out setup.
+					retry, retryErr := connectDebugServing(ctx, config, project)
+					if retry != nil {
+						_ = retry.Close()
+					}
+					require.Error(t, retryErr)
+					require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+					executions := project.GetProjectStatus().Debug.Executions
+					require.Len(t, executions, 2)
+					require.Contains(t, executions[1].Conditions[0].Message, "no completion channel")
 				}
 				return
 			}

@@ -26,10 +26,10 @@ import (
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/containers"
 	container_runtimes "github.com/microsoft/dcp/internal/containers/runtimes"
+	"github.com/microsoft/dcp/internal/dap"
 	"github.com/microsoft/dcp/internal/dcpproc"
 	"github.com/microsoft/dcp/internal/launchenv"
 	"github.com/microsoft/dcp/internal/networking"
-	"github.com/microsoft/dcp/internal/proxy"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/logger"
@@ -573,6 +573,13 @@ func (runtime *projectDebugRuntime) launchContainer(
 	}
 	started = true
 	if exits == nil {
+		if execution.primary {
+			// The container was started with this adapter as its primary process, so its failure ends the run.
+			execution.statusMu.Lock()
+			execution.status.Primary = true
+			execution.statusMu.Unlock()
+			runtime.releaseContainerPrimary(execution.containerID, primary)
+		}
 		close(execution.done)
 		return fail(fmt.Errorf("container adapter execution returned no completion channel"))
 	}
@@ -651,14 +658,16 @@ func (runtime *projectDebugRuntime) launchContainer(
 }
 
 func (execution *projectDebugExecution) stopContainer() error {
-	cleanupCtx, cancel := process.WithDetachedStopTimeout(execution.runtime.ctx)
-	defer cancel()
 	// Ending the attachment does not reliably stop an in-container adapter, so give it a chance to exit after its session ends.
+	graceCtx, cancelGrace := context.WithTimeout(context.WithoutCancel(execution.runtime.ctx), apiv2.ProjectDebugShutdownGrace)
 	select {
 	case <-execution.done:
-	case <-cleanupCtx.Done():
+	case <-graceCtx.Done():
 	}
+	cancelGrace()
 	execution.cancel()
+	cleanupCtx, cancel := process.WithDetachedStopTimeout(execution.runtime.ctx)
+	defer cancel()
 	select {
 	case <-execution.done:
 	case <-cleanupCtx.Done():
@@ -795,12 +804,14 @@ type redialingAdapterConnection struct {
 	// because reads from the pending pipe consume its data.
 	replay []byte
 	proven bool
+	// forwardErr records why forwarding ended permanently, so reads and writes report it.
+	forwardErr error
 }
 
 func newRedialingAdapterConnection(
 	ctx context.Context, cancel context.CancelFunc, dial func(context.Context) (net.Conn, error), connection net.Conn,
 ) *redialingAdapterConnection {
-	pendingReader, pendingWriter := usvc_io.NewBufferedPipeWithMaxSize(proxy.ParkedConnectionMaxBufferSize)
+	pendingReader, pendingWriter := usvc_io.NewBufferedPipeWithMaxSize(dap.MaxFramedMessageSize)
 	redialing := &redialingAdapterConnection{
 		ctx: ctx, cancel: cancel, dial: dial,
 		pendingReader: pendingReader, pendingWriter: pendingWriter, forwarded: make(chan struct{}),
@@ -819,10 +830,11 @@ func (connection *redialingAdapterConnection) forward() {
 			connection.mu.Lock()
 			current, proven := connection.connection, connection.proven
 			if !proven {
-				if len(connection.replay)+count > proxy.ParkedConnectionMaxBufferSize {
+				if len(connection.replay)+count > dap.MaxFramedMessageSize {
 					connection.mu.Unlock()
-					overflowErr := fmt.Errorf("container adapter connection buffered more than %d bytes before the adapter responded", proxy.ParkedConnectionMaxBufferSize)
-					_ = connection.pendingReader.(*usvc_io.BufferedPipeReader).CloseWithError(overflowErr)
+					// Replaying a truncated message would corrupt the stream, so end the connection instead of redialing.
+					connection.fail(fmt.Errorf("container adapter connection buffered more than %d bytes before the adapter responded", dap.MaxFramedMessageSize))
+					connection.cancel()
 					_ = current.Close()
 					return
 				}
@@ -836,7 +848,7 @@ func (connection *redialingAdapterConnection) forward() {
 				failedProven := connection.proven && connection.connection == current
 				connection.mu.Unlock()
 				if failedProven {
-					_ = connection.pendingReader.(*usvc_io.BufferedPipeReader).CloseWithError(writeErr)
+					connection.fail(writeErr)
 					return
 				}
 			}
@@ -880,9 +892,28 @@ func (connection *redialingAdapterConnection) Read(payload []byte) (int, error) 
 		return readErr
 	})
 	if retryErr != nil {
+		if forwardErr := connection.failure(); forwardErr != nil {
+			return 0, forwardErr
+		}
 		return 0, fmt.Errorf("container adapter connection closed before the adapter responded: %w", retryErr)
 	}
 	return count, readErr
+}
+
+// fail records the first permanent forwarding error and closes the pending pipe with it.
+func (connection *redialingAdapterConnection) fail(forwardErr error) {
+	connection.mu.Lock()
+	if connection.forwardErr == nil {
+		connection.forwardErr = forwardErr
+	}
+	connection.mu.Unlock()
+	_ = connection.pendingReader.(*usvc_io.BufferedPipeReader).CloseWithError(forwardErr)
+}
+
+func (connection *redialingAdapterConnection) failure() error {
+	connection.mu.Lock()
+	defer connection.mu.Unlock()
+	return connection.forwardErr
 }
 
 func (connection *redialingAdapterConnection) redial(stale net.Conn) (net.Conn, error) {
@@ -904,7 +935,13 @@ func (connection *redialingAdapterConnection) redial(stale net.Conn) (net.Conn, 
 }
 
 func (connection *redialingAdapterConnection) Write(payload []byte) (int, error) {
-	return connection.pendingWriter.Write(payload)
+	count, writeErr := connection.pendingWriter.Write(payload)
+	if writeErr != nil {
+		if forwardErr := connection.failure(); forwardErr != nil {
+			return count, forwardErr
+		}
+	}
+	return count, writeErr
 }
 
 func (connection *redialingAdapterConnection) Close() error {
