@@ -24,7 +24,6 @@ type physicalProcessState int
 
 const (
 	physicalProcessStateExited physicalProcessState = iota + 1
-	physicalProcessStateInspectFailed
 	physicalProcessStateInvalid
 	physicalProcessStateLaunch
 	physicalProcessStateLaunchFailed
@@ -45,8 +44,6 @@ func (state physicalProcessState) String() string {
 		return "Unset"
 	case physicalProcessStateExited:
 		return "Exited"
-	case physicalProcessStateInspectFailed:
-		return "InspectFailed"
 	case physicalProcessStateInvalid:
 		return "Invalid"
 	case physicalProcessStateLaunch:
@@ -216,11 +213,6 @@ var physicalProcessProjections = physicalResourceProjectionTable[physicalProcess
 			phase: apiv2.PhysicalProcessPhaseExited, conditionStatus: metav1.ConditionFalse,
 			conditionReason: apiv2.PhysicalProcessReasonRuntimeProcessMissing,
 			message:         "Runtime process was not found.",
-		},
-		physicalProcessStateInspectFailed: {
-			phase: apiv2.PhysicalProcessPhaseUnknown, conditionStatus: metav1.ConditionFalse,
-			conditionReason: apiv2.PhysicalProcessReasonRuntimeProcessInspectFailed,
-			requeue:         true, requeueDelay: LongDelay,
 		},
 		physicalProcessStateResolveRetry: {
 			phase: apiv2.PhysicalProcessPhasePending, conditionStatus: metav1.ConditionFalse,

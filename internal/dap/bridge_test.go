@@ -15,6 +15,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -687,4 +688,29 @@ func TestBridgeReportsRejectedShutdown(t *testing.T) {
 	response["success"], response["message"] = json.RawMessage("false"), json.RawMessage(`"disconnect denied"`)
 	require.NoError(t, adapter.WriteMessage(response))
 	require.ErrorContains(t, <-done, "disconnect denied")
+}
+
+// Verifies that Bridge keeps draining final adapter events when a shutdown request arrives after the adapter exited,
+// instead of injecting disconnect into the ended adapter and failing the session.
+func TestBridgeShutdownDuringPostExitDrainDeliversFinalEvents(t *testing.T) {
+	synctest.Test(t, func(test *testing.T) {
+		lifetime, cancelLifetime := context.WithTimeout(test.Context(), time.Minute)
+		defer cancelLifetime()
+		ctx, cancel := context.WithCancelCause(lifetime)
+		defer cancel(nil)
+		exited := make(chan struct{})
+		client, adapter, done := bridgeEndpoints(test, ctx, 5*time.Second, nil, exited)
+		// The bridge reads this event, then blocks forwarding it until the client reads.
+		require.NoError(test, adapter.WriteMessage(Message{"seq": json.RawMessage("1"), "type": json.RawMessage(`"event"`),
+			"event": json.RawMessage(`"exited"`), "body": json.RawMessage(`{"exitCode":0}`)}))
+		require.NoError(test, adapter.Close())
+		close(exited)
+		synctest.Wait()
+		cancel(ErrShutdownRequested)
+		synctest.Wait()
+		event, eventErr := client.ReadMessage()
+		require.NoError(test, eventErr)
+		require.Equal(test, "exited", event.text("event"))
+		require.NoError(test, <-done)
+	})
 }

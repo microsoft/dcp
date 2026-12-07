@@ -375,6 +375,7 @@ func (session *bridgeSession) forwardingResult(completed bridgeResult) error {
 
 // forwardUntilShutdown distinguishes protocol shutdown requests from completed or failed forwarding.
 func (session *bridgeSession) forwardUntilShutdown(ctx context.Context, exited, readDone <-chan struct{}) (bool, error) {
+	done := ctx.Done()
 	for {
 		select {
 		case completed := <-session.results:
@@ -404,7 +405,7 @@ func (session *bridgeSession) forwardUntilShutdown(ctx context.Context, exited, 
 			}
 			exited, readDone = nil, nil
 			session.startOutputDrain()
-		case <-ctx.Done():
+		case <-done:
 			if terminationErr := session.tracker.update(func(state *SessionState) error {
 				state.ResourceTerminating = true
 				if state.Phase != ConnectionDisconnected {
@@ -416,6 +417,11 @@ func (session *bridgeSession) forwardUntilShutdown(ctx context.Context, exited, 
 			}
 			if !errors.Is(context.Cause(ctx), ErrShutdownRequested) {
 				return false, context.Cause(ctx)
+			}
+			if session.drainTimer != nil {
+				// The adapter has already ended; the bounded output drain delivers its final events instead of disconnect.
+				done = nil
+				continue
 			}
 			return true, nil
 		}

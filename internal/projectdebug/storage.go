@@ -462,7 +462,15 @@ func (storage *projectDebugStorage) serve(writer http.ResponseWriter, request *h
 	if acquireErr != nil {
 		sessionErr = acquireErr
 		var statusErr *apierrors.StatusError
-		if errors.Is(acquireErr, context.DeadlineExceeded) {
+		if ctx.Err() != nil {
+			// The monitor or server ended the request during setup; report why, as the prerequisite wait does.
+			sessionErr = context.Cause(ctx)
+			if errors.As(sessionErr, &statusErr) {
+				responder.Error(statusErr)
+			} else {
+				responder.Error(sessionErr)
+			}
+		} else if errors.Is(acquireErr, context.DeadlineExceeded) {
 			responder.Error(apierrors.NewTimeoutError("debug adapter transport setup timed out", 0))
 		} else if errors.As(acquireErr, &statusErr) {
 			responder.Error(statusErr)

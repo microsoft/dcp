@@ -524,9 +524,9 @@ func TestPhysicalProcessCleanupUncertaintyIsScopedToProcessIdentity(t *testing.T
 	}
 }
 
-// Verifies that observing a tracked process's exit after an inspection failure clears stale diagnostics
+// Verifies that handlePhysicalProcessRunning clears stale diagnostics when the tracked process is gone
 // and reports RuntimeProcessExited without fabricating an exit code.
-func TestHandlePhysicalProcessInspectFailedClearsFailureWhenTrackedProcessExits(t *testing.T) {
+func TestHandlePhysicalProcessRunningClearsFailureWhenTrackedProcessExits(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, 30*time.Second)
 	defer cancel()
@@ -541,11 +541,10 @@ func TestHandlePhysicalProcessInspectFailedClearsFailureWhenTrackedProcessExits(
 	}
 	data := &physicalProcessData{
 		resourceUID:    physicalProcess.UID,
-		state:          physicalProcessStateInspectFailed,
+		state:          physicalProcessStateRunning,
 		handle:         handle,
 		failureReason:  apiv2.PhysicalProcessReasonStopFailed,
-		failureMessage: "stale inspection failure",
-		retryAfter:     time.Now().Add(-time.Second),
+		failureMessage: "stale failure",
 	}
 	reconciler := NewPhysicalProcessReconciler(
 		ctx,
@@ -556,13 +555,7 @@ func TestHandlePhysicalProcessInspectFailedClearsFailureWhenTrackedProcessExits(
 		resiliency.NewWorkQueue(ctx, 1),
 	)
 
-	reconciler.processData.Store(
-		physicalProcess.NamespacedName(),
-		physicalProcessHandleDataKey(handle),
-		data.Clone(),
-	)
-
-	change := handlePhysicalProcessInspectFailed(
+	change := handlePhysicalProcessRunning(
 		ctx,
 		reconciler,
 		physicalProcess,
@@ -571,7 +564,7 @@ func TestHandlePhysicalProcessInspectFailedClearsFailureWhenTrackedProcessExits(
 		logr.Discard(),
 	)
 
-	require.Equal(t, additionalReconciliationNeeded, change)
+	require.Equal(t, noChange, change)
 	require.Equal(t, physicalProcessStateExited, data.state)
 	require.Empty(t, data.failureReason)
 	require.Empty(t, data.failureMessage)
@@ -585,14 +578,13 @@ func TestHandlePhysicalProcessInspectFailedClearsFailureWhenTrackedProcessExits(
 	require.False(t, physicalProcess.Status.FinishedAt.IsZero())
 }
 
-// Verifies that runtime inspection failures replace any stale condition reason
-// with RuntimeProcessInspectFailed.
-func TestHandlePhysicalProcessInspectFailedSetsInspectionFailureReason(t *testing.T) {
+// Verifies that handlePhysicalProcessRunning keeps a running process Running and Ready when its
+// inspection fails transiently, so the failure is not reported as an indeterminate outcome.
+func TestHandlePhysicalProcessRunningKeepsRunningOnTransientInspectionFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, 30*time.Second)
 	defer cancel()
 
-	inspectionErr := errors.New("inspection failed")
 	handle := process.NewHandle(42, time.Now())
 	physicalProcess := &apiv2.PhysicalProcess{
 		ObjectMeta: metav1.ObjectMeta{
@@ -602,22 +594,20 @@ func TestHandlePhysicalProcessInspectFailedSetsInspectionFailureReason(t *testin
 		},
 	}
 	data := &physicalProcessData{
-		resourceUID:   physicalProcess.UID,
-		state:         physicalProcessStateInspectFailed,
-		handle:        handle,
-		failureReason: apiv2.PhysicalProcessReasonStopFailed,
-		retryAfter:    time.Now().Add(-time.Second),
+		resourceUID: physicalProcess.UID,
+		state:       physicalProcessStateRunning,
+		handle:      handle,
 	}
 	reconciler := NewPhysicalProcessReconciler(
 		ctx,
 		nil,
 		nil,
 		logr.Discard(),
-		&failingPhysicalProcessInspectionExecutor{err: inspectionErr},
+		&failingPhysicalProcessInspectionExecutor{err: errors.New("inspection failed")},
 		resiliency.NewWorkQueue(ctx, 1),
 	)
 
-	change := handlePhysicalProcessInspectFailed(
+	change := handlePhysicalProcessRunning(
 		ctx,
 		reconciler,
 		physicalProcess,
@@ -627,9 +617,14 @@ func TestHandlePhysicalProcessInspectFailedSetsInspectionFailureReason(t *testin
 	)
 
 	require.Equal(t, noChange, change)
-	require.Equal(t, physicalProcessStateInspectFailed, data.state)
-	require.Equal(t, apiv2.PhysicalProcessReasonRuntimeProcessInspectFailed, data.failureReason)
-	require.Contains(t, data.failureMessage, inspectionErr.Error())
+	require.Equal(t, physicalProcessStateRunning, data.state)
+	require.Empty(t, data.failureReason)
+	_, _, valid := data.applyTo(physicalProcess)
+	require.True(t, valid)
+	require.Equal(t, apiv2.PhysicalProcessPhaseRunning, physicalProcess.Status.Phase)
+	ready := apimeta.FindStatusCondition(physicalProcess.Status.Conditions, string(apiv2.ConditionReady))
+	require.NotNil(t, ready)
+	require.Equal(t, metav1.ConditionTrue, ready.Status)
 }
 
 // Verifies that starting a new stop attempt clears stale failure diagnostics

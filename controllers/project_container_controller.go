@@ -42,6 +42,7 @@ const (
 
 var projectContainerFinalizer = apiv2.GroupName + "/projectcontainer-reconciler"
 var errMultipleProjectPhysicalResources = errors.New("multiple owned project physical resources")
+var errProjectContainerMissing = errors.New("prepared Project container is missing")
 
 type projectContainerDataHandlerFunc = stateInitializerFunc[
 	apiv2.ProjectContainer, *apiv2.ProjectContainer, ProjectContainerReconciler, *ProjectContainerReconciler,
@@ -405,10 +406,12 @@ func handleProjectContainerReady(
 	_ projectState, data *projectContainerData, log logr.Logger,
 ) objectChange {
 	observeProjectProcesses(reconciler.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
-	physical, change, contextReady := reconciler.observePreparedProject(ctx, resource, data, log)
+	physical, change, contextReady, observeErr := reconciler.observePreparedProject(ctx, resource, data, log)
+	if observeErr != nil {
+		return change | additionalReconciliationNeeded
+	}
 	if !contextReady {
-		// A paused, indeterminate or lost context withdraws endpoints published for a ready session.
-		return change | reconciler.syncProjectEndpoints(ctx, resource, data, nil, log) | additionalReconciliationNeeded
+		return change | reconciler.withdrawUnreadyProjectEndpoints(ctx, resource, data, log)
 	}
 	if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeDirect {
 		return change | reconciler.syncProjectEndpoints(ctx, resource, data, physical, log)
@@ -429,10 +432,12 @@ func handleProjectContainerActive(
 	_ projectState, data *projectContainerData, log logr.Logger,
 ) objectChange {
 	observeProjectProcesses(reconciler.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
-	physical, change, contextReady := reconciler.observePreparedProject(ctx, resource, data, log)
+	physical, change, contextReady, observeErr := reconciler.observePreparedProject(ctx, resource, data, log)
+	if observeErr != nil {
+		return change | additionalReconciliationNeeded
+	}
 	if !contextReady {
-		// A paused, indeterminate or lost context withdraws endpoints published for a ready session.
-		return change | reconciler.syncProjectEndpoints(ctx, resource, data, nil, log) | additionalReconciliationNeeded
+		return change | reconciler.withdrawUnreadyProjectEndpoints(ctx, resource, data, log)
 	}
 	if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeDirect {
 		return change | reconciler.syncProjectEndpoints(ctx, resource, data, physical, log)
@@ -454,15 +459,26 @@ func handleProjectContainerRunning(
 	_ projectState, data *projectContainerData, log logr.Logger,
 ) objectChange {
 	observeProjectProcesses(reconciler.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
-	physical, change, ready := reconciler.observePreparedProject(ctx, resource, data, log)
-	if !ready && data.state == projectStateRunning {
-		data.state, data.reason, data.message = projectStateUnknown, apiv2.ProjectReasonLookupFailed, "Waiting to observe the owned PhysicalContainer."
-	}
-	change |= reconciler.syncProjectEndpoints(ctx, resource, data, physical, log)
-	if !ready {
+	physical, change, ready, observeErr := reconciler.observePreparedProject(ctx, resource, data, log)
+	if observeErr != nil {
 		return change | additionalReconciliationNeeded
 	}
-	return change
+	if !ready {
+		return change | reconciler.withdrawUnreadyProjectEndpoints(ctx, resource, data, log)
+	}
+	return change | reconciler.syncProjectEndpoints(ctx, resource, data, physical, log)
+}
+
+// withdrawUnreadyProjectEndpoints withdraws endpoints of a paused or lost execution context. A paused context waits for
+// the owned PhysicalContainer to change; other states are dispatched to their handlers.
+func (r *ProjectContainerReconciler) withdrawUnreadyProjectEndpoints(
+	ctx context.Context, resource *apiv2.ProjectContainer, data *projectContainerData, log logr.Logger,
+) objectChange {
+	change := r.syncProjectEndpoints(ctx, resource, data, nil, log)
+	if data.state == projectStatePaused {
+		return change
+	}
+	return change | additionalReconciliationNeeded
 }
 
 // failOnPrimaryAdapterFailure ends an adapter-mode run whose primary adapter failed. The container cannot start another
@@ -486,28 +502,34 @@ func failOnPrimaryAdapterFailure(resource *apiv2.ProjectContainer, data *project
 }
 
 // observePreparedProject returns the observed container context when the prepared container is usable.
+// observePreparedProject observes the owned physical resources of a prepared Project. It returns a non-nil error, leaving
+// the Project state unchanged, when an observation is inconclusive; otherwise the returned bool reports whether the
+// execution context is ready.
 func (r *ProjectContainerReconciler) observePreparedProject(
 	ctx context.Context, resource *apiv2.ProjectContainer, data *projectContainerData, log logr.Logger,
-) (*apiv2.PhysicalContainer, objectChange, bool) {
+) (*apiv2.PhysicalContainer, objectChange, bool, error) {
 	physical, change, getErr := r.observeProjectContainer(ctx, resource, data)
+	if errors.Is(getErr, errProjectContainerMissing) {
+		return nil, change, false, nil
+	}
 	if getErr != nil {
 		log.Error(getErr, "Failed to observe prepared Project container")
-		return nil, change, false
+		return nil, change, false, getErr
 	}
 	data.updateLifecycleFromContainer(resource, physical)
 	if data.state != projectStateReady && data.state != projectStateActive && data.state != projectStateRunning {
-		return nil, change, false
+		return nil, change, false, nil
 	}
 	image, imageErr := r.findProjectImage(ctx, resource, data)
 	if imageErr != nil {
 		log.Error(imageErr, "Failed to observe prepared Project startup image")
-		return nil, change | additionalReconciliationNeeded, false
+		return nil, change, false, imageErr
 	}
 	if image == nil && data.imageUID != "" {
 		data.failMissing("The owned PhysicalContainerImage is no longer available.")
-		return nil, change, false
+		return nil, change, false, nil
 	}
-	return physical, change | applyProjectContainerImageLogs(resource, image), true
+	return physical, change | applyProjectContainerImageLogs(resource, image), true, nil
 }
 
 // syncProjectEndpoints publishes or withdraws service endpoints; physical supplies container port mappings when available.
@@ -560,7 +582,10 @@ func handleProjectContainerUnknown(
 	_ projectState, data *projectContainerData, log logr.Logger,
 ) objectChange {
 	observeProjectProcesses(reconciler.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
-	physical, change, ready := reconciler.observePreparedProject(ctx, resource, data, log)
+	physical, change, ready, observeErr := reconciler.observePreparedProject(ctx, resource, data, log)
+	if observeErr != nil {
+		return change | additionalReconciliationNeeded
+	}
 	if !ready {
 		return change | reconciler.syncProjectEndpoints(ctx, resource, data, nil, log) | additionalReconciliationNeeded
 	}
@@ -586,14 +611,13 @@ func (r *ProjectContainerReconciler) observeProjectContainer(
 			data.message = "Waiting to observe the owned PhysicalContainer."
 			return nil, noChange, fmt.Errorf("owned PhysicalContainer has not reached the cache")
 		}
-		missingErr := fmt.Errorf("prepared Project container is missing")
-		data.failMissing(missingErr.Error())
+		data.failMissing(errProjectContainerMissing.Error())
 		source := &apiv2.LogSource{Name: data.physicalName, UID: data.physicalUID, Complete: true}
 		if !reflect.DeepEqual(resource.Status.RuntimeLogs, source) {
 			resource.Status.RuntimeLogs = source
-			return nil, statusChanged, missingErr
+			return nil, statusChanged, errProjectContainerMissing
 		}
-		return nil, noChange, missingErr
+		return nil, noChange, errProjectContainerMissing
 	}
 	return physical, r.applyProjectContainerPhysicalStatus(resource, data, physical), nil
 }

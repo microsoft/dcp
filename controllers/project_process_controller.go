@@ -446,14 +446,18 @@ func handleProjectProcessPhysical(
 		return additionalReconciliationNeeded
 	}
 	physical, lookupErr := reconciler.findProjectProcess(ctx, resource, data)
+	if lookupErr != nil && data.state == projectStateFailed {
+		log.Error(lookupErr, "Owned Project physical process is no longer available")
+		return reconciler.syncProjectEndpoints(ctx, resource, data, log) | additionalReconciliationNeeded
+	}
 	if lookupErr != nil || physical == nil {
+		// An inconclusive observation keeps the established lifecycle and endpoints until the next observation.
 		if lookupErr != nil {
 			log.Error(lookupErr, "Failed to observe Project physical process")
+		} else {
+			data.message = "Waiting to observe the owned PhysicalProcess."
 		}
-		if data.state != projectStateFailed {
-			data.state, data.reason, data.message = projectStateUnknown, apiv2.ProjectReasonLookupFailed, "Waiting to observe the owned PhysicalProcess."
-		}
-		return reconciler.syncProjectEndpoints(ctx, resource, data, log) | additionalReconciliationNeeded
+		return additionalReconciliationNeeded
 	}
 	data.observePhysical(physical)
 	data.updateLifecycleFromProcess(physical)

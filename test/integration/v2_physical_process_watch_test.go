@@ -40,8 +40,8 @@ func (executor *adoptedProcessWatchExecutor) WaitForProcessExit(ctx context.Cont
 	return waitErr
 }
 
-// Verifies that adopted-process watch errors report uncertainty rather than exit, observation
-// restarts after inspection recovery, and deleting the resource cancels its watch without stopping the process.
+// Verifies that an adopted-process watch error keeps the PhysicalProcess Running rather than reporting exit or
+// uncertainty, observation restarts, and deleting the resource cancels its watch without stopping the process.
 func TestV2PhysicalProcessWatchRecoveryAndCancellation(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -61,19 +61,19 @@ func TestV2PhysicalProcessWatchRecoveryAndCancellation(t *testing.T) {
 	resource := &apiv2.PhysicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: namespace.Name},
 		Spec: apiv2.PhysicalProcessSpec{PID: &pid}}
 	require.NoError(t, server.Client.Create(ctx, resource))
-	unknown := waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.PhysicalProcess) (bool, error) {
-		return current.Status.Phase == apiv2.PhysicalProcessPhaseUnknown, nil
-	})
-	require.Contains(t, unknown.Status.Conditions[0].Message, "injected process watch inspection failure")
-	require.Nil(t, unknown.Status.ExitCode)
-	select {
-	case <-observer.started:
-	case <-ctx.Done():
-		t.Fatal("adopted-process observation did not restart after inspection recovery")
-	}
 	waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.PhysicalProcess) (bool, error) {
 		return current.Status.Phase == apiv2.PhysicalProcessPhaseRunning, nil
 	})
+	// The first watch fails; the restarted watch signals started.
+	select {
+	case <-observer.started:
+	case <-ctx.Done():
+		t.Fatal("adopted-process observation did not restart after a watch failure")
+	}
+	running := &apiv2.PhysicalProcess{}
+	require.NoError(t, server.Client.Get(ctx, resource.NamespacedName(), running))
+	require.Equal(t, apiv2.PhysicalProcessPhaseRunning, running.Status.Phase)
+	require.Nil(t, running.Status.ExitCode)
 	require.NoError(t, server.Client.Delete(ctx, resource))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, resource)
 	select {

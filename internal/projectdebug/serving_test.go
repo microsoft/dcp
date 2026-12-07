@@ -30,6 +30,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 	tiltapiserver "github.com/tilt-dev/tilt-apiserver/pkg/server/apiserver"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -38,6 +39,7 @@ import (
 	"k8s.io/apiserver/pkg/registry/rest"
 	clientrest "k8s.io/client-go/rest"
 	clientwebsocket "k8s.io/client-go/transport/websocket"
+	"k8s.io/client-go/util/retry"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
@@ -623,6 +625,52 @@ func TestProjectDebugServingCancelsPendingSession(t *testing.T) {
 		return current.GetProjectStatus().Debug.Sessions[0].Phase == apiv2.ProjectDebugPhaseFailed, nil
 	}))
 	require.Empty(t, executor.FindAll([]string{"test-adapter"}, "", nil))
+}
+
+// Verifies that stopping a Project while its debug adapter transport is being set up reports the shutdown cause,
+// rather than the cancelled setup, to the client and in the session's terminal observation.
+func TestProjectDebugServingStopDuringSetupReportsCause(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	apiClient, config, executor := startDebugServingTest(t, ctx)
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "stall")
+	result := make(chan error, 1)
+	go func() {
+		connection, connectErr := connectDebugServing(ctx, config, project)
+		if connection != nil {
+			_ = connection.Close()
+		}
+		result <- connectErr
+	}()
+	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(context.Context) (bool, error) {
+		return len(executor.FindAll([]string{"test-adapter"}, "", nil)) == 1, nil
+	}))
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if getErr := apiClient.Get(ctx, project.NamespacedName(), project); getErr != nil {
+			return getErr
+		}
+		project.GetProjectSpec().Stop = true
+		return apiClient.Update(ctx, project)
+	}))
+	select {
+	case connectErr := <-result:
+		require.Error(t, connectErr)
+	case <-ctx.Done():
+		t.Fatal("debug request did not return after the Project was stopped")
+	}
+	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
+		current := &apiv2.ProjectProcess{}
+		if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {
+			return false, getErr
+		}
+		debug := current.GetProjectStatus().Debug
+		return debug != nil && len(debug.Sessions) == 1 && debug.Sessions[0].Phase == apiv2.ProjectDebugPhaseFailed, nil
+	}))
+	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+	failure := apimeta.FindStatusCondition(project.GetProjectStatus().Debug.Sessions[0].Conditions, string(apiv2.ConditionReady))
+	require.NotNil(t, failure)
+	require.Contains(t, failure.Message, dap.ErrShutdownRequested.Error())
+	require.NotContains(t, failure.Message, context.Canceled.Error())
 }
 
 // Verifies that stopping Projects and non-upgrade requests fail explicitly without creating adapter executions.

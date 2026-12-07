@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -22,6 +23,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -48,6 +50,8 @@ type projectPhysicalClient struct {
 	networkLookups          atomic.Int32
 	failContainerLists      atomic.Bool
 	containerListFailures   atomic.Int32
+	failProcessLists        atomic.Bool
+	processListFailures     atomic.Int32
 	staleContainerCondition atomic.Bool
 	reportContainerRunning  atomic.Bool
 	reportContainerUnknown  atomic.Bool
@@ -157,6 +161,10 @@ func (apiClient *projectPhysicalClient) List(ctx context.Context, list ctrl_clie
 	if _, containers := list.(*apiv2.PhysicalContainerList); containers && apiClient.failContainerLists.Load() {
 		apiClient.containerListFailures.Add(1)
 		return errors.New("injected Project container lookup failure")
+	}
+	if _, processes := list.(*apiv2.PhysicalProcessList); processes && apiClient.failProcessLists.Load() {
+		apiClient.processListFailures.Add(1)
+		return errors.New("injected Project process lookup failure")
 	}
 	if listErr := apiClient.Client.List(ctx, list, options...); listErr != nil {
 		return listErr
@@ -460,6 +468,71 @@ func TestV2ProjectContainerRecoversFromPhysicalLookupErrors(t *testing.T) {
 	require.Equal(t, prepared.Status.RuntimeLogs.UID, physicalResources.Items[0].UID)
 	require.NoError(t, server.Client.Delete(ctx, resource))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, resource)
+}
+
+// Verifies that a running direct-mode ProjectContainer or ProjectProcess keeps its Active lifecycle and published
+// endpoints while lookups of its physical resource fail, so a transient API error doesn't end debug sessions.
+func TestV2ProjectDirectRunKeepsLifecycleDuringPhysicalLookupErrors(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"container", "process"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+			t.Cleanup(cancel)
+			var decorated *projectPhysicalClient
+			server, _, startupErr := StartTestEnvironmentWithOptions(t, ctx, projectTestControllers|LogicalServiceController, t.Name(), t.TempDir(),
+				TestEnvironmentOptions{DecorateAPIClient: func(apiClient ctrl_client.Client) ctrl_client.Client {
+					decorated = &projectPhysicalClient{Client: apiClient}
+					return decorated
+				}})
+			require.NoError(t, startupErr)
+			t.Cleanup(func() {
+				decorated.failContainerLists.Store(false)
+				decorated.failProcessLists.Store(false)
+			})
+			namespace := createV2ExecNamespace(t, ctx, server.Client, "v2-project-direct-lookup-"+kind)
+			var resource apiv2.ProjectObject
+			failLookups, lookupFailures := &decorated.failContainerLists, &decorated.containerListFailures
+			if kind == "container" {
+				container := serviceProjectContainer("project", namespace.Name, t.TempDir(), []string{`--port={{portForServing "http"}}`}, nil)
+				container.Spec.LaunchMode = apiv2.ProjectLaunchModeDirect
+				container.Spec.Container.Entrypoint = "application"
+				resource = container
+			} else {
+				process := serviceProjectProcess("project", namespace.Name, t.TempDir(), []string{`--port={{portForServing "http"}}`}, nil)
+				process.Spec.LaunchMode = apiv2.ProjectLaunchModeDirect
+				resource = process
+				failLookups, lookupFailures = &decorated.failProcessLists, &decorated.processListFailures
+			}
+			require.NoError(t, server.Client.Create(ctx, resource))
+			endpoint := &apiv2.ServiceEndpoint{ObjectMeta: metav1.ObjectMeta{Name: "logical-" + string(resource.GetUID()) + "-http", Namespace: namespace.Name}}
+			published := waitObjectAssumesStateEx(t, ctx, server.Client, endpoint.NamespacedName(), func(current *apiv2.ServiceEndpoint) (bool, error) {
+				return len(current.Spec.Addresses) != 0, nil
+			})
+			initialFailures := lookupFailures.Load()
+			failLookups.Store(true)
+			require.NoError(t, server.Client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType,
+				[]byte(`{"metadata":{"annotations":{"observation-probe":"fail"}}}`))))
+			// Reconciliations of one Project are serialized, so a second failed lookup follows the first one's status write.
+			require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(context.Context) (bool, error) {
+				return lookupFailures.Load() > initialFailures+1, nil
+			}))
+			require.NoError(t, server.Client.Get(ctx, resource.NamespacedName(), resource))
+			require.Equal(t, apiv2.ProjectPhaseActive, resource.GetProjectStatus().Phase)
+			requireReadyCondition(t, resource.GetProjectStatus().Conditions, metav1.ConditionTrue, apiv2.ProjectReasonApplicationRunning)
+			retained := &apiv2.ServiceEndpoint{}
+			require.NoError(t, server.Client.Get(ctx, endpoint.NamespacedName(), retained))
+			require.Equal(t, published.UID, retained.UID)
+			failLookups.Store(false)
+			require.NoError(t, server.Client.Delete(ctx, resource))
+			switch deleted := resource.(type) {
+			case *apiv2.ProjectContainer:
+				ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, deleted)
+			case *apiv2.ProjectProcess:
+				ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, deleted)
+			}
+		})
+	}
 }
 
 // Verifies that Stop selects the ProjectContainer Stopping handler before physical resource lookup and remains

@@ -55,7 +55,6 @@ var (
 		physicalProcessStateRunning:       handlePhysicalProcessRunning,
 		physicalProcessStateMissing:       handlePhysicalProcessTerminal,
 		physicalProcessStateExited:        handlePhysicalProcessTerminal,
-		physicalProcessStateInspectFailed: handlePhysicalProcessInspectFailed,
 		physicalProcessStateStop:          handlePhysicalProcessStopState,
 		physicalProcessStateStopRetry:     handlePhysicalProcessStopState,
 		physicalProcessStateInvalid:       handlePhysicalProcessTerminal,
@@ -201,7 +200,8 @@ func (r *PhysicalProcessReconciler) managePhysicalProcess(
 	}
 	handler := getStateInitializer(physicalProcessDataHandlers, data.state, log)
 	change := handler(ctx, r, physicalProcess, data.state, data, log)
-	if physicalProcess.Spec.PID != nil && data.state == physicalProcessStateRunning && data.exitWatch == nil {
+	if physicalProcess.Spec.PID != nil && data.state == physicalProcessStateRunning && data.exitWatch == nil &&
+		!time.Now().Before(data.retryAfter) {
 		r.watchAdoptedPhysicalProcess(physicalProcess, data, log)
 	}
 	if data.exitWatch != nil && (data.state == physicalProcessStateExited || data.state == physicalProcessStateMissing ||
@@ -239,10 +239,9 @@ func (r *PhysicalProcessReconciler) watchAdoptedPhysicalProcess(resource *apiv2.
 				return
 			}
 			current.exitWatch = nil
-			if waitErr != nil && !current.operationInProgress() {
-				current.state = physicalProcessStateInspectFailed
-				current.failureReason = apiv2.PhysicalProcessReasonRuntimeProcessInspectFailed
-				current.failureMessage = fmt.Sprintf("Failed to observe adopted process exit: %v", waitErr)
+			if waitErr != nil {
+				// A failed watch is not an exit; the Running monitoring requeue keeps observing the process until
+				// the watch is restarted.
 				current.retryAfter = time.Now().Add(r.ReconciliationDelay(LongDelay))
 			}
 			_ = r.processData.Update(currentName, key, current)
@@ -316,11 +315,9 @@ func handlePhysicalProcessRunning(
 		return noChange
 	}
 	if runningErr != nil {
-		log.Error(runningErr, "Failed to inspect runtime process", "PID", data.handle.Pid)
-		data.state = physicalProcessStateInspectFailed
-		data.failureReason = apiv2.PhysicalProcessReasonRuntimeProcessInspectFailed
-		data.failureMessage = fmt.Sprintf("Failed to inspect runtime process: %v", runningErr)
-		data.retryAfter = time.Now().Add(reconciler.ReconciliationDelay(LongDelay))
+		// Like V1 process monitoring, a transient failure keeps the observed outcome; the Running monitoring
+		// requeue retries the inspection.
+		log.Info("Failed to inspect runtime process, retrying later", "PID", data.handle.Pid, "Error", runningErr.Error())
 		return noChange
 	}
 
@@ -334,41 +331,6 @@ func handlePhysicalProcessRunning(
 		data.failureMessage = ""
 	}
 	return noChange
-}
-
-func handlePhysicalProcessInspectFailed(
-	ctx context.Context,
-	reconciler *PhysicalProcessReconciler,
-	_ *apiv2.PhysicalProcess,
-	_ physicalProcessState,
-	data *physicalProcessData,
-	log logr.Logger,
-) objectChange {
-	if time.Now().Before(data.retryAfter) {
-		return additionalReconciliationNeeded
-	}
-	runningErr := reconciler.processExecutor.CheckProcessRunning(data.handle)
-	if process.IsProcessGoneErr(runningErr) {
-		data.state, data.finishedAt = physicalProcessStateExited, time.Now()
-		if data.cleanupUnconfirmed {
-			markDescendantCleanupUnconfirmed(data, descendantCleanupUnconfirmedMessage)
-		} else {
-			data.failureReason, data.failureMessage = "", ""
-		}
-		return additionalReconciliationNeeded
-	}
-	if runningErr != nil {
-		log.Error(runningErr, "Failed to inspect runtime process", "PID", data.handle.Pid)
-		data.failureReason = apiv2.PhysicalProcessReasonRuntimeProcessInspectFailed
-		data.failureMessage = fmt.Sprintf("Failed to inspect runtime process: %v", runningErr)
-		data.retryAfter = time.Now().Add(reconciler.ReconciliationDelay(LongDelay))
-		return noChange
-	}
-	data.state, data.retryAfter = physicalProcessStateRunning, time.Time{}
-	if !data.cleanupUnconfirmed {
-		data.failureReason, data.failureMessage = "", ""
-	}
-	return additionalReconciliationNeeded
 }
 
 func handlePhysicalProcessStopState(

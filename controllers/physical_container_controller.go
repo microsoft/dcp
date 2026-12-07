@@ -510,10 +510,13 @@ func handlePhysicalContainerRunning(
 		return additionalReconciliationNeeded
 	}
 	if inspectErr != nil {
-		log.Error(inspectErr, "Failed to inspect runtime container", "ContainerID", containerID)
-		data.state = physicalContainerStateInspectFailed
-		data.failureMessage = fmt.Sprintf("Failed to inspect runtime container: %v", inspectErr)
-		return additionalReconciliationNeeded
+		if ctx.Err() != nil {
+			return noChange
+		}
+		// Like V1 container monitoring, a transient failure keeps the observed outcome; runtime events and the
+		// Running monitoring requeue retry the inspection.
+		log.Info("Failed to inspect runtime container, retrying later", "ContainerID", containerID, "Error", inspectErr.Error())
+		return noChange
 	}
 
 	change := reconciler.applyInspectedPhysicalContainerStatus(container, data, inspectedContainer, log)

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -58,19 +59,23 @@ func readV2ContainerLog[T commonapi.ObjectStruct, PT commonapi.PObjectStruct[T]]
 type unavailableContainerInspectionOrchestrator struct {
 	containers.ContainerOrchestrator
 	unavailable atomic.Bool
+	// failed is closed after the first inspection rejected while unavailable.
+	failed     chan struct{}
+	failedOnce sync.Once
 }
 
 func (orchestrator *unavailableContainerInspectionOrchestrator) InspectContainers(
 	ctx context.Context, options containers.InspectContainersOptions,
 ) ([]containers.InspectedContainer, error) {
 	if orchestrator.unavailable.Load() {
+		orchestrator.failedOnce.Do(func() { close(orchestrator.failed) })
 		return nil, errors.New("transient container inspection failure")
 	}
 	return orchestrator.ContainerOrchestrator.InspectContainers(ctx, options)
 }
 
-// Verifies that LogicalContainer preserves the physical log source during transient inspection
-// failures and the same stdout follower receives output while Unknown and after recovery.
+// Verifies that a transient runtime inspection failure keeps PhysicalContainer and LogicalContainer Running with
+// the same incomplete log source, and the same stdout follower receives output during and after the failure.
 func TestV2LogicalContainerLogFollowerSurvivesInspectionFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -79,7 +84,7 @@ func TestV2LogicalContainerLogFollowerSurvivesInspectionFailure(t *testing.T) {
 	server, _, startErr := StartTestEnvironmentWithOptions(t, ctx,
 		LogicalContainerController|PhysicalContainerController, t.Name(), t.TempDir(),
 		TestEnvironmentOptions{DecorateContainerOrchestrator: func(original containers.ContainerOrchestrator, _ *statestore.Store) containers.ContainerOrchestrator {
-			decorated = &unavailableContainerInspectionOrchestrator{ContainerOrchestrator: original}
+			decorated = &unavailableContainerInspectionOrchestrator{ContainerOrchestrator: original, failed: make(chan struct{})}
 			return decorated
 		}})
 	require.NoError(t, startErr)
@@ -117,18 +122,23 @@ func TestV2LogicalContainerLogFollowerSurvivesInspectionFailure(t *testing.T) {
 	decorated.unavailable.Store(true)
 	require.NoError(t, server.Client.Patch(ctx, physical, ctrl_client.RawPatch(types.MergePatchType,
 		[]byte(`{"metadata":{"annotations":{"inspect":"unavailable"}}}`))))
-	unknown := waitObjectAssumesStateEx(t, ctx, server.Client, logical.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalContainerPhaseUnknown, nil
-	})
+	select {
+	case <-decorated.failed:
+	case <-ctx.Done():
+		require.FailNow(t, "timed out waiting for a failed container inspection")
+	}
 	require.NoError(t, server.Client.Get(ctx, physical.NamespacedName(), physical))
-	require.Equal(t, apiv2.PhysicalContainerPhaseUnknown, physical.Status.Phase)
+	require.Equal(t, apiv2.PhysicalContainerPhaseRunning, physical.Status.Phase)
 	require.False(t, physical.GetLogSource().Complete)
-	require.Equal(t, physical.GetLogSource(), unknown.Status.RuntimeLogs)
-	require.NoError(t, orchestrator.SimulateContainerLogging(runtimeID, apiv1.LogStreamSourceStdout, []byte("while-unknown\n")))
-	continued := make([]byte, len("while-unknown\n"))
+	unavailable := &apiv2.LogicalContainer{}
+	require.NoError(t, server.Client.Get(ctx, logical.NamespacedName(), unavailable))
+	require.Equal(t, apiv2.LogicalContainerPhaseRunning, unavailable.Status.Phase)
+	require.Equal(t, physical.GetLogSource(), unavailable.Status.RuntimeLogs)
+	require.NoError(t, orchestrator.SimulateContainerLogging(runtimeID, apiv1.LogStreamSourceStdout, []byte("while-unavailable\n")))
+	continued := make([]byte, len("while-unavailable\n"))
 	_, continuedErr := io.ReadFull(follower, continued)
 	require.NoError(t, continuedErr)
-	require.Equal(t, "while-unknown\n", string(continued))
+	require.Equal(t, "while-unavailable\n", string(continued))
 	decorated.unavailable.Store(false)
 	require.NoError(t, server.Client.Patch(ctx, physical, ctrl_client.RawPatch(types.MergePatchType,
 		[]byte(`{"metadata":{"annotations":{"inspect":"recovered"}}}`))))
