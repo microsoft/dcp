@@ -185,20 +185,24 @@ func TestProjectDebugServingProcessEvents(t *testing.T) {
 	require.NoError(t, executor.CheckProcessRunning(handles[0]), "ending an adapter session must not stop reported targets")
 }
 
-// Verifies that malformed process-observation fields fail explicitly rather than hiding tracking failures.
-func TestProjectDebugRejectsMalformedProcessMessages(t *testing.T) {
+// Verifies that observeProcessMessage ignores messages whose observed fields are missing or malformed, so they are
+// forwarded without ending the session or publishing a target observation.
+func TestProjectDebugIgnoresMalformedProcessMessages(t *testing.T) {
 	t.Parallel()
 	for _, payload := range []string{
 		`{"type":true}`,
+		`{"type":"response"}`,
 		`{"type":"response","command":true}`,
 		`{"type":"response","command":"launch","success":"yes"}`,
 		`{"type":"event","event":true}`,
+		`{"type":"event","event":"process"}`,
 		`{"type":"event","event":"process","body":{"systemProcessId":"invalid"}}`,
 		`{"type":"event","event":"process","body":{"startMethod":true}}`,
 	} {
 		var message dap.Message
 		require.NoError(t, json.Unmarshal([]byte(payload), &message))
+		// The runtime has no status storage, so any attempt to publish an observation would fail.
 		debugRuntime := &projectDebugRuntime{}
-		require.Error(t, debugRuntime.observeProcessMessage(&apiv2.ProjectProcess{}, "session", message))
+		require.NoError(t, debugRuntime.observeProcessMessage(&apiv2.ProjectProcess{}, "session", message), payload)
 	}
 }

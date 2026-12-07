@@ -82,33 +82,26 @@ func sameProcessRegistration(existing, registration apiv2.ProjectDebugProcessSta
 	return osutil.MicroEqual(existing.IdentityTimestamp, registration.IdentityTimestamp)
 }
 
+// observeProcessMessage records debug targets from adapter messages. Observation is best-effort: a field it cannot
+// decode is treated as absent, so a malformed message is forwarded without ending the session. Only failures to
+// publish the observation are returned.
 func (runtime *projectDebugRuntime) observeProcessMessage(project apiv2.ProjectObject, sessionID string, message dap.Message) error {
 	var kind, event, command string
-	if decodeErr := json.Unmarshal(message["type"], &kind); decodeErr != nil {
-		return fmt.Errorf("decode DAP process message type: %w", decodeErr)
-	}
+	var success bool
+	_ = json.Unmarshal(message["type"], &kind)
 	if kind == "response" {
-		if commandErr := json.Unmarshal(message["command"], &command); commandErr != nil {
-			return fmt.Errorf("decode DAP response command: %w", commandErr)
-		}
-		if command != "launch" && command != "attach" {
+		_ = json.Unmarshal(message["command"], &command)
+		_ = json.Unmarshal(message["success"], &success)
+		if (command != "launch" && command != "attach") || !success {
 			return nil
 		}
-		var success bool
-		if successErr := json.Unmarshal(message["success"], &success); successErr != nil {
-			return fmt.Errorf("decode DAP launch response success: %w", successErr)
-		}
-		if !success {
-			return nil
-		}
+		// A launch without a usable target registration is reported as unconfirmed tracking.
 		return runtime.publishProcess(project, sessionID, nil)
 	}
 	if kind != "event" {
 		return nil
 	}
-	if eventErr := json.Unmarshal(message["event"], &event); eventErr != nil {
-		return fmt.Errorf("decode DAP event name: %w", eventErr)
-	}
+	_ = json.Unmarshal(message["event"], &event)
 	if event != "process" {
 		return nil
 	}
@@ -119,7 +112,9 @@ func (runtime *projectDebugRuntime) observeProcessMessage(project apiv2.ProjectO
 		StartMethod string `json:"startMethod"`
 	}
 	if decodeErr := json.Unmarshal(message["body"], &body); decodeErr != nil {
-		return fmt.Errorf("decode DAP process event: %w", decodeErr)
+		runtime.log.Info("Ignoring a DAP process event that could not be decoded; the debug target is not tracked",
+			"Project", project.NamespacedName(), "Session", sessionID, "Error", decodeErr.Error())
+		return nil
 	}
 	id, idErr := randdata.MakeRandomString(16)
 	if idErr != nil {

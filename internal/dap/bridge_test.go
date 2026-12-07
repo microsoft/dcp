@@ -14,6 +14,8 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -409,7 +411,8 @@ func TestBridgeResourceShutdownDrainsFinalEvents(t *testing.T) {
 }
 
 // Verifies that requests after client- or resource-initiated disconnect are discarded without
-// failing shutdown, creating responses, or interrupting final adapter-event forwarding.
+// failing shutdown, creating responses, or interrupting final adapter-event forwarding, and without being
+// admitted, observed or recorded in the session state.
 func TestBridgeDiscardsRequestsAfterDisconnect(t *testing.T) {
 	t.Parallel()
 	for _, initiator := range []string{"client", "resource"} {
@@ -418,7 +421,44 @@ func TestBridgeDiscardsRequestsAfterDisconnect(t *testing.T) {
 			defer cancelLifetime()
 			ctx, cancel := context.WithCancelCause(lifetime)
 			defer cancel(nil)
-			client, adapter, done := bridgeEndpoints(t, ctx, time.Second, nil)
+			const lateSequenceStart = 50
+			var lateHandled atomic.Int32
+			isLate := func(message Message) bool {
+				return message.text("type") == "request" && message.number("seq") >= lateSequenceStart
+			}
+			var stateMu sync.Mutex
+			var lastState SessionState
+			bridgeClient, clientEnd := net.Pipe()
+			bridgeAdapter, adapterEnd := net.Pipe()
+			for _, connection := range []net.Conn{bridgeClient, clientEnd, bridgeAdapter, adapterEnd} {
+				t.Cleanup(func() { _ = connection.Close() })
+			}
+			done := make(chan error, 1)
+			go func() {
+				done <- Bridge(ctx,
+					&testTransport{Conn: bridgeClient, reader: bufio.NewReader(bridgeClient)},
+					&testTransport{Conn: bridgeAdapter, reader: bufio.NewReader(bridgeAdapter)}, nil, nil, time.Second,
+					func(direction Direction, message Message) error {
+						if direction == ClientToAdapter && isLate(message) {
+							lateHandled.Add(1)
+						}
+						return nil
+					},
+					func(state SessionState) error {
+						stateMu.Lock()
+						lastState = state
+						stateMu.Unlock()
+						return nil
+					},
+					func(message Message) error {
+						if isLate(message) {
+							lateHandled.Add(1)
+						}
+						return nil
+					})
+			}()
+			client := &testTransport{Conn: clientEnd, reader: bufio.NewReader(clientEnd)}
+			adapter := &testTransport{Conn: adapterEnd, reader: bufio.NewReader(adapterEnd)}
 			if initiator == "client" {
 				require.NoError(t, client.WriteMessage(testRequest(40, "disconnect")))
 			} else {
@@ -440,7 +480,7 @@ func TestBridgeDiscardsRequestsAfterDisconnect(t *testing.T) {
 			require.NoError(t, terminatedErr)
 			require.Equal(t, "terminated", terminated.text("event"))
 			for index, command := range []string{"disconnect", "threads", "cancel", "initialize", "launch", "attach"} {
-				late := testRequest(int64(50+index), command)
+				late := testRequest(int64(lateSequenceStart+index), command)
 				if command == "disconnect" {
 					late["arguments"] = json.RawMessage(`{"terminateDebuggee":"invalid"}`)
 				}
@@ -464,6 +504,12 @@ func TestBridgeDiscardsRequestsAfterDisconnect(t *testing.T) {
 			case <-lifetime.Done():
 				t.Fatal("late requests prevented bridge completion")
 			}
+			require.Zero(t, lateHandled.Load(), "discarded requests must not be admitted or observed")
+			stateMu.Lock()
+			defer stateMu.Unlock()
+			require.False(t, lastState.InitializeRequested)
+			require.False(t, lastState.LaunchRequested)
+			require.False(t, lastState.AttachRequested)
 		})
 	}
 }

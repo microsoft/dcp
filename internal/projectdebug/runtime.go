@@ -50,6 +50,9 @@ type projectDebugRuntime struct {
 	primaries            map[string]*containerAdapterPrimary
 	containerRuntimes    map[string]containerAdapterRuntime
 	findContainerRuntime func(string) (containerAdapterRuntime, error)
+	// background tracks goroutines that can outlive the debug request that started them, such as the completion
+	// observation of a retained container adapter, so shutdown can wait for them before disposing the executor.
+	background sync.WaitGroup
 }
 
 // containerAdapterRuntime starts a prepared container attached to its primary adapter or execs additional adapters.
@@ -70,8 +73,10 @@ func (primary *containerAdapterPrimary) settle() {
 }
 
 type projectDebugProvider struct {
-	ready     chan struct{}
+	ready chan struct{}
+	// stopped closes once the provider is stopped or fenced, so waiting acquisitions re-evaluate it.
 	stopped   chan struct{}
+	stopOnce  sync.Once
 	refs      int
 	stopping  bool
 	fenced    bool
@@ -592,7 +597,7 @@ func (runtime *projectDebugRuntime) launchContainer(
 	execution.status.Conditions = debugConditions(runningReason, runningMessage, true, project.GetGeneration())
 	_, publishErr := runtime.writer.update(setupCtx, project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil)
 	execution.statusMu.Unlock()
-	go func() {
+	runtime.background.Go(func() {
 		defer execution.cancel()
 		if execution.primary {
 			defer runtime.releaseContainerPrimary(execution.containerID, primary)
@@ -630,7 +635,7 @@ func (runtime *projectDebugRuntime) launchContainer(
 			runtime.log.Error(completionErr, "Failed to publish container adapter completion", "Project", project.NamespacedName())
 		}
 		execution.statusMu.Unlock()
-	}()
+	})
 	if publishErr != nil {
 		return fail(publishErr)
 	}
@@ -980,7 +985,7 @@ func (runtime *projectDebugRuntime) acquire(
 		if provider != nil && provider.fenced {
 			runtime.mu.Unlock()
 			return nil, nil, nil, apierrors.NewConflict(project.GetGroupVersionResource().GroupResource(), project.GetName(),
-				fmt.Errorf("the debug adapter for this container failed and its termination could not be confirmed; restart the Project"))
+				fmt.Errorf("the shared debug adapter failed and its termination could not be confirmed; recreate the Project"))
 		}
 		if provider != nil && provider.stopping {
 			runtime.mu.Unlock()
@@ -996,14 +1001,15 @@ func (runtime *projectDebugRuntime) acquire(
 			startCtx, startCancel := context.WithTimeout(runtime.ctx, project.GetDebugAdapterConnectionTimeout())
 			provider = &projectDebugProvider{ready: make(chan struct{}), stopped: make(chan struct{}), cancel: startCancel}
 			runtime.providers[project.GetUID()] = provider
-			go func(active *projectDebugProvider) {
+			active := provider
+			runtime.background.Go(func() {
 				active.execution, active.initial, active.err = runtime.launch(startCtx, project, apiv2.DebugAdapterModeTCPConnect)
 				close(active.ready)
 				startCancel()
 				if active.err == nil && active.execution.containerID != "" {
-					go runtime.forgetOnExit(project.GetUID(), active)
+					runtime.background.Go(func() { runtime.forgetOnExit(project.GetUID(), active) })
 				}
-			}(provider)
+			})
 		}
 		provider.refs++
 		runtime.mu.Unlock()
@@ -1073,6 +1079,7 @@ func (runtime *projectDebugRuntime) release(uid types.UID, provider *projectDebu
 			// Keep the provider fenced when termination is unconfirmed; a new request must not launch a duplicate.
 			runtime.mu.Lock()
 			provider.fenced = true
+			provider.markStopped()
 			runtime.mu.Unlock()
 			return errors.Join(stopErr, fmt.Errorf("shared adapter provider termination is unconfirmed"))
 		}
@@ -1107,7 +1114,11 @@ func (runtime *projectDebugRuntime) forget(uid types.UID, provider *projectDebug
 	if runtime.providers[uid] == provider {
 		delete(runtime.providers, uid)
 	}
-	close(provider.stopped)
+	provider.markStopped()
+}
+
+func (provider *projectDebugProvider) markStopped() {
+	provider.stopOnce.Do(func() { close(provider.stopped) })
 }
 
 // forgetOnExit removes an idle container provider once its adapter completes on its own.
@@ -1126,6 +1137,7 @@ func (runtime *projectDebugRuntime) forgetOnExit(uid types.UID, provider *projec
 	} else {
 		// Unconfirmed termination keeps the provider fenced, matching final release of an active provider.
 		provider.stopping, provider.fenced = true, true
+		provider.markStopped()
 	}
 }
 

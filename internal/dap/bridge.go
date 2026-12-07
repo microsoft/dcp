@@ -269,7 +269,12 @@ func (session *bridgeSession) forwardClientToAdapter() bridgeResult {
 		if !forward {
 			continue
 		}
-		if session.admit != nil && message.text("type") == "request" && !session.toAdapter.discardsRequests() {
+		if message.text("type") == "request" && session.toAdapter.discardsRequests() {
+			// After disconnect the adapter accepts no further requests, so a dropped request is neither admitted,
+			// tracked nor observed.
+			continue
+		}
+		if session.admit != nil && message.text("type") == "request" {
 			if rejection := session.admit(message); rejection != nil {
 				if rejectErr := session.rejectClientRequest(message, rejection); rejectErr != nil {
 					return *rejectErr

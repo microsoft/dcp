@@ -17,6 +17,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
@@ -173,6 +174,97 @@ func TestProjectDebugAcquireFencesStoppingProvider(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Verifies that an acquisition waiting behind a releasing tcp-connect provider is refused as soon as the release
+// fences the provider for unconfirmed termination, rather than waiting until its own deadline.
+func TestProjectDebugAcquireRefusesWaiterWhenReleaseFencesProvider(t *testing.T) {
+	synctest.Test(t, func(test *testing.T) {
+		ctx := test.Context()
+		executor := internaltest.NewTestProcessExecutor(ctx)
+		defer executor.Dispose()
+		project := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "debug", UID: "project-uid"},
+			Spec: apiv2.ProjectContainerSpec{DebugAdapter: &apiv2.ContainerDebugAdapterConfig{
+				DebugAdapterConfig: apiv2.DebugAdapterConfig{Mode: apiv2.DebugAdapterModeTCPConnect}}},
+			Status: apiv2.ProjectContainerStatus{ContainerID: "container"}}
+		// Without status storage the termination outcome cannot be published, so the release keeps stopping until the
+		// publish gives up and then fences the provider.
+		debugRuntime := newProjectDebugRuntime(ctx, executor, &projectDebugStatusWriter{prototype: project}, logr.Discard())
+		execution := &projectDebugExecution{runtime: debugRuntime, containerID: "container", done: make(chan struct{}),
+			cancel: func() {}, status: apiv2.ProjectDebugExecutionStatus{Phase: apiv2.ProjectDebugPhaseRunning}}
+		// The attachment ended without confirming the adapter's exit.
+		close(execution.done)
+		provider := &projectDebugProvider{ready: make(chan struct{}), stopped: make(chan struct{}),
+			execution: execution, refs: 1, cancel: func() {}}
+		close(provider.ready)
+		debugRuntime.providers[project.GetUID()] = provider
+
+		released := make(chan error, 1)
+		go func() { released <- debugRuntime.release(project.GetUID(), provider) }()
+		synctest.Wait()
+		require.True(test, provider.stopping)
+		require.False(test, provider.fenced)
+
+		acquireCtx, cancelAcquire := context.WithTimeout(ctx, time.Minute)
+		defer cancelAcquire()
+		started := time.Now()
+		acquired := make(chan error, 1)
+		go func() {
+			_, _, _, acquireErr := debugRuntime.acquire(acquireCtx, project)
+			acquired <- acquireErr
+		}()
+		require.ErrorContains(test, <-released, "termination is unconfirmed")
+		acquireErr := <-acquired
+		require.True(test, apierrors.IsConflict(acquireErr), "%v", acquireErr)
+		require.ErrorContains(test, acquireErr, "recreate the Project")
+		require.Less(test, time.Since(started), time.Minute)
+	})
+}
+
+// disposalObservingExecutor records when its executor is disposed.
+type disposalObservingExecutor struct {
+	*internaltest.TestProcessExecutor
+	disposed chan struct{}
+}
+
+func (executor *disposalObservingExecutor) Dispose() {
+	close(executor.disposed)
+	executor.TestProcessExecutor.Dispose()
+}
+
+// Verifies that projectDebugStorage.Destroy waits for debug runtime goroutines that outlive their requests, such as
+// a retained container adapter's completion observation, before disposing the adapter executor.
+func TestProjectDebugStorageDestroyWaitsForBackgroundWork(t *testing.T) {
+	synctest.Test(t, func(test *testing.T) {
+		ctx := test.Context()
+		executor := &disposalObservingExecutor{TestProcessExecutor: internaltest.NewTestProcessExecutor(ctx), disposed: make(chan struct{})}
+		project := &apiv2.ProjectContainer{}
+		storage := newProjectDebugStorage(ctx, nil, nil, &projectDebugStatusWriter{prototype: project}, executor, logr.Discard())
+		finishBackground := make(chan struct{})
+		storage.runtime.background.Go(func() {
+			<-storage.runtime.ctx.Done()
+			<-finishBackground
+		})
+
+		destroyed := make(chan struct{})
+		go func() {
+			storage.Destroy()
+			close(destroyed)
+		}()
+		synctest.Wait()
+		select {
+		case <-executor.disposed:
+			require.FailNow(test, "the executor was disposed while background debug work was still running")
+		default:
+		}
+		close(finishBackground)
+		<-destroyed
+		select {
+		case <-executor.disposed:
+		default:
+			require.FailNow(test, "Destroy returned without disposing the executor")
+		}
+	})
 }
 
 // Verifies that stopContainer ends a container adapter that does not exit on its own after the shutdown grace,

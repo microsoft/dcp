@@ -129,6 +129,7 @@ func (storage *projectDebugStorage) Destroy() {
 		storage.cancel()
 		storage.mu.Unlock()
 		storage.active.Wait()
+		storage.runtime.background.Wait()
 		storage.runtime.executor.Dispose()
 	})
 }
