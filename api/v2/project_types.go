@@ -83,8 +83,10 @@ const (
 	// DebugAdapterModeStdio uses a separate adapter's stdin/stdout for each debug stream.
 	DebugAdapterModeStdio DebugAdapterMode = "stdio"
 	// DebugAdapterModeTCPConnect connects debug streams to a shared listening adapter provider.
+	// The adapter's listener is unauthenticated and reachable by any local process that can reach loopback.
 	DebugAdapterModeTCPConnect DebugAdapterMode = "tcp-connect"
 	// DebugAdapterModeTCPCallback accepts an outbound adapter connection on a separate listener per stream.
+	// The DCP loopback listener is unauthenticated and accepts the first connection.
 	DebugAdapterModeTCPCallback DebugAdapterMode = "tcp-callback"
 )
 
@@ -102,6 +104,8 @@ type DebugAdapterConfig struct {
 	// +listType=atomic
 	Args []string `json:"args"`
 	// Mode selects the adapter DAP transport. Defaults to stdio.
+	// The TCP modes use an unauthenticated loopback DAP listener, which has the same local exposure as running the
+	// adapter in TCP mode directly; prefer stdio when the adapter supports it, since it avoids a network listener.
 	// +kubebuilder:default:=stdio
 	Mode DebugAdapterMode `json:"mode,omitempty"`
 	// Env contains explicit adapter environment variables that override inherited values.

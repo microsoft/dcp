@@ -4579,7 +4579,7 @@ func schema_microsoft_dcp_api_v2_ContainerDebugAdapterConfig(ref common.Referenc
 					},
 					"mode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Mode selects the adapter DAP transport. Defaults to stdio.",
+							Description: "Mode selects the adapter DAP transport. Defaults to stdio. The TCP modes use an unauthenticated loopback DAP listener, which has the same local exposure as running the adapter in TCP mode directly; prefer stdio when the adapter supports it, since it avoids a network listener.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -5015,7 +5015,7 @@ func schema_microsoft_dcp_api_v2_DebugAdapterConfig(ref common.ReferenceCallback
 					},
 					"mode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Mode selects the adapter DAP transport. Defaults to stdio.",
+							Description: "Mode selects the adapter DAP transport. Defaults to stdio. The TCP modes use an unauthenticated loopback DAP listener, which has the same local exposure as running the adapter in TCP mode directly; prefer stdio when the adapter supports it, since it avoids a network listener.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
