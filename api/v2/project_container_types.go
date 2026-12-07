@@ -188,6 +188,14 @@ func (resource *ProjectContainer) Validate(context.Context) field.ErrorList {
 		errorList = append(errorList, field.Required(specPath.Child("debugAdapter"), "debugAdapter must be set"))
 	} else {
 		errorList = append(errorList, resource.Spec.DebugAdapter.validate(specPath.Child("debugAdapter"))...)
+		// The adapter is copied after the container is created, so a mount over its directory would receive the copy.
+		adapterDirectory := resource.Spec.DebugAdapter.GetContainerDirectory()
+		for index, mount := range resource.Spec.Container.VolumeMounts {
+			if containerPathsOverlap(adapterDirectory, mount.Target) {
+				errorList = append(errorList, field.Invalid(specPath.Child("container", "volumeMounts").Index(index).Child("target"), mount.Target,
+					"volume mount target overlaps the debug adapter installation directory"))
+			}
+		}
 	}
 	errorList = append(errorList, resource.validateSource(specPath)...)
 	return errorList

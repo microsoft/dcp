@@ -1246,57 +1246,6 @@ func TestV2ProjectProcessRecoversLostCreateAndShutdown(t *testing.T) {
 	}
 }
 
-// Verifies that ProjectProcess does not adopt an owned physical process whose launch command or
-// lifetime policy does not match the prepared application configuration.
-func TestV2ProjectProcessRejectsIncompatibleOwnedPhysical(t *testing.T) {
-	t.Parallel()
-	for _, scenario := range []string{"command", "retained"} {
-		t.Run(scenario, func(t *testing.T) {
-			t.Parallel()
-			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-			t.Cleanup(cancel)
-			namespace := createActiveV2Namespace(t, ctx, "v2-project-process-collision-"+scenario)
-			start := false
-			resource := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
-				Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{
-					RootDirectory: t.TempDir(), LaunchMode: apiv2.ProjectLaunchModeDirect, Start: &start,
-				}, Process: apiv2.ProjectProcessTemplate{LogicalProcessConfig: apiv2.LogicalProcessConfig{
-					ExecutablePath: namespace.Name + "-command", Args: []string{"expected"},
-					AmbientEnvironment: apiv2.AmbientEnvironment{Behavior: apiv2.EnvironmentBehaviorDoNotInherit},
-				}}, DebugAdapter: &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}
-			require.NoError(t, client.Create(ctx, resource))
-			prepared := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseReady)
-			requireReadyCondition(t, prepared.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonAwaitingStart)
-
-			physical := &apiv2.PhysicalProcess{ObjectMeta: metav1.ObjectMeta{
-				Name: "project-" + string(resource.UID), Namespace: namespace.Name,
-				OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(resource, apiv2.GroupVersion.WithKind("ProjectProcess"))},
-			}, Spec: apiv2.PhysicalProcessSpec{Stop: true, Process: &apiv2.PhysicalProcessConfig{
-				ExecutablePath: resource.Spec.Process.ExecutablePath, Args: []string{"expected"},
-				AmbientEnvironment: apiv2.AmbientEnvironment{Behavior: apiv2.EnvironmentBehaviorDoNotInherit},
-			}}}
-			switch scenario {
-			case "command":
-				physical.Spec.Process.ExecutablePath += "-different"
-			case "retained":
-				physical.Spec.Process.RetainRuntimeProcess = true
-			}
-			controllers.InitializePhysicalResourceFinalizers(physical, apiv2.GroupName+"/physicalprocess-reconciler")
-			require.NoError(t, client.Create(ctx, physical))
-			cleanupProjectPhysical(t, physical)
-			require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"start":true}}`))))
-			waitObjectAssumesStateEx(t, ctx, client, resource.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
-				ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-				return current.Status.Phase == apiv2.ProjectPhasePending && ready != nil && strings.Contains(ready.Message, "different spec"), nil
-			})
-			require.Empty(t, testProcessExecutor.FindAll([]string{resource.Spec.Process.ExecutablePath}, "", nil))
-			require.NoError(t, client.Delete(ctx, resource))
-			ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
-			ctrl_testutil.WaitObjectDeleted(t, ctx, client, physical)
-		})
-	}
-}
-
 type projectFailedStopObserver struct {
 	ctrl_client.Client
 	processStop   atomic.Bool

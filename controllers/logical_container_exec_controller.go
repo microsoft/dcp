@@ -501,8 +501,8 @@ func handleLogicalContainerExecTerminal(
 	if data.physicalUID == "" || data.state == logicalContainerExecStateMissing {
 		return noChange
 	}
-	lookupData := *data
-	physical, getErr := reconciler.findPhysicalContainerExec(ctx, resource, &lookupData)
+	lookupData := data.Clone()
+	physical, getErr := reconciler.findPhysicalContainerExec(ctx, resource, lookupData)
 	if getErr != nil {
 		log.Error(getErr, "Failed to refresh terminal physical execution")
 		if lookupData.state == logicalContainerExecStateMissing {

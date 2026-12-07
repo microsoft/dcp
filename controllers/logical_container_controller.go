@@ -985,8 +985,8 @@ func handleLogicalContainerTerminal(
 		change |= reconciler.settleLogicalContainerLease(ctx, container, data, nil, log)
 	}
 	if data.physicalContainerUID != "" {
-		lookupData := *data
-		physical, getErr := reconciler.findPhysicalContainer(ctx, container, &lookupData, reconciler.Client, container.UID)
+		lookupData := data.Clone()
+		physical, getErr := reconciler.findPhysicalContainer(ctx, container, lookupData, reconciler.Client, container.UID)
 		if getErr != nil {
 			log.Error(getErr, "Failed to get terminal physical container")
 		} else {
@@ -995,12 +995,12 @@ func handleLogicalContainerTerminal(
 			// containers outlive their owner, as on deletion. The lookup copy keeps stop failures from replacing the
 			// outcome message.
 			if !physical.Spec.Stop && physical.Spec.Container != nil && !physical.Spec.Container.RetainRuntimeContainer {
-				change |= reconciler.requestPhysicalStop(ctx, physical, &lookupData, log)
+				change |= reconciler.requestPhysicalStop(ctx, physical, lookupData, log)
 			}
 		}
 	}
-	imageLookupData := *data
-	startupImage, imageErr := reconciler.findPhysicalContainerImage(ctx, container, &imageLookupData, reconciler.Client, container.UID)
+	imageLookupData := data.Clone()
+	startupImage, imageErr := reconciler.findPhysicalContainerImage(ctx, container, imageLookupData, reconciler.Client, container.UID)
 	if imageErr != nil {
 		log.Error(imageErr, "Failed to get terminal container startup image")
 	} else if startupImage != nil {

@@ -137,7 +137,7 @@ func TestLogicalChildConfirmationSeparatesKinds(t *testing.T) {
 	require.Equal(t, []types.NamespacedName{image.NamespacedName()}, reader.calls)
 }
 
-// Verifies that logical state snapshots do not share mutable child-creation tracking.
+// Verifies that logical and Project state snapshots do not share mutable child-creation tracking.
 func TestLogicalChildTrackingClonesIndependently(t *testing.T) {
 	t.Parallel()
 	for name, clone := range map[string]func(unobservedLogicalChildren) unobservedLogicalChildren{
@@ -155,6 +155,14 @@ func TestLogicalChildTrackingClonesIndependently(t *testing.T) {
 		},
 		"exec": func(pending unobservedLogicalChildren) unobservedLogicalChildren {
 			data := &logicalContainerExecData{unobservedChildren: pending}
+			return data.Clone().unobservedChildren
+		},
+		"project-container": func(pending unobservedLogicalChildren) unobservedLogicalChildren {
+			data := &projectContainerData{projectData: projectData{unobservedChildren: pending}}
+			return data.Clone().unobservedChildren
+		},
+		"project-process": func(pending unobservedLogicalChildren) unobservedLogicalChildren {
+			data := &projectProcessData{projectData: projectData{unobservedChildren: pending}}
 			return data.Clone().unobservedChildren
 		},
 	} {

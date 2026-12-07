@@ -230,6 +230,7 @@ func TestPhysicalResourceProjections(t *testing.T) {
 	assertPhysicalResourceProjections(t, physicalContainerExecProjections)
 	assertPhysicalResourceProjections(t, logicalContainerExecProjections)
 	assertPhysicalResourceProjections(t, logicalTunnelProxyProjections)
+	assertPhysicalResourceProjections(t, projectProjections)
 	resolveProjection, valid := physicalContainerProjections.project(physicalContainerStateResolve)
 	require.True(t, valid)
 	require.Equal(t, apiv2.PhysicalContainerPhasePending, resolveProjection.phase)
@@ -293,6 +294,10 @@ func TestV2ProjectedStatesHaveHandlers(t *testing.T) {
 	}
 	for state := range logicalTunnelProxyProjections.projections {
 		require.Contains(t, logicalTunnelProxyHandlers, state)
+	}
+	for state := range projectProjections.projections {
+		require.Contains(t, projectContainerDataHandlers, state)
+		require.Contains(t, projectProcessDataHandlers, state)
 	}
 }
 

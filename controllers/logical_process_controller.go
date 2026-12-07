@@ -608,8 +608,8 @@ func handleLogicalProcessTerminal(
 	if data.physicalUID == "" {
 		return change
 	}
-	lookupData := *data
-	physical, getErr := reconciler.findPhysicalProcess(ctx, resource, &lookupData, "")
+	lookupData := data.Clone()
+	physical, getErr := reconciler.findPhysicalProcess(ctx, resource, lookupData, "")
 	if getErr != nil {
 		log.Error(getErr, "Failed to get terminal physical process")
 		if lookupData.state == logicalProcessStateMissing {
@@ -622,7 +622,7 @@ func handleLogicalProcessTerminal(
 	// A terminal logical process never leaves a process it launched running; referenced and retained processes
 	// outlive their owner, as on deletion. The lookup copy keeps stop failures from replacing the outcome message.
 	if !physical.Spec.Stop && physical.Spec.Process != nil && !physical.Spec.Process.RetainRuntimeProcess {
-		change |= reconciler.requestPhysicalStop(ctx, physical, &lookupData, log)
+		change |= reconciler.requestPhysicalStop(ctx, physical, lookupData, log)
 	}
 	return change
 }

@@ -492,8 +492,8 @@ func handleLogicalContainerNetworkTerminal(
 	if data.physicalNetworkUID == "" {
 		return change
 	}
-	lookupData := *data
-	physical, lookupErr := reconciler.findLogicalNetworkPhysical(ctx, network, &lookupData, reconciler.Client,
+	lookupData := data.Clone()
+	physical, lookupErr := reconciler.findLogicalNetworkPhysical(ctx, network, lookupData, reconciler.Client,
 		ctrl_client.MatchingFields{logicalNetworkOwnerUIDField: string(network.UID)})
 	if lookupErr != nil {
 		log.Error(lookupErr, "Failed to get terminal physical network")

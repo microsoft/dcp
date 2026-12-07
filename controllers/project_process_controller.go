@@ -50,7 +50,9 @@ var projectProcessDataHandlers = map[projectState]projectProcessDataHandlerFunc{
 	projectStateStopping:      handleProjectProcessStopping,
 	projectStateStopped:       handleProjectProcessTerminal,
 	projectStateFailed:        handleProjectProcessTerminal,
-	0:                         handleInvalidProjectProcessState,
+	// Processes cannot pause; the state exists for ProjectContainer in the shared projection table.
+	projectStatePaused: handleInvalidProjectProcessState,
+	0:                  handleInvalidProjectProcessState,
 }
 
 // ProjectProcessReconciler manages direct or adapter-controlled execution of user code.
@@ -268,19 +270,23 @@ func (r *ProjectProcessReconciler) createProjectProcess(
 		ObjectMeta: metav1.ObjectMeta{Name: projectProcessPhysicalName(resource), Namespace: resource.Namespace},
 		Spec:       projectProcessPhysicalSpec(resource, data),
 	}
-	return createPhysicalResource(ctx, r.Client, r.NoCacheClient, resource, physical, physicalProcessFinalizer,
-		&data.physicalUID, &data.unobservedChildren, func(existing *apiv2.PhysicalProcess) error {
-			return validateProjectProcessSpec(existing, physical.Spec)
-		})
+	declared, declarationErr := createPhysicalResource(ctx, r.Client, r.NoCacheClient, resource, physical, physicalProcessFinalizer,
+		&data.physicalUID, &data.unobservedChildren, nil)
+	if declarationErr == nil && declared != physical {
+		data.adoptPreparedProcess(declared)
+	}
+	return declared, declarationErr
 }
 
-func validateProjectProcessSpec(existing *apiv2.PhysicalProcess, spec apiv2.PhysicalProcessSpec) error {
-	actual, expected := existing.Spec.DeepCopy(), spec.DeepCopy()
-	actual.Stop, expected.Stop = false, false
-	if !reflect.DeepEqual(actual, expected) {
-		return fmt.Errorf("physical process %q has a different spec", existing.NamespacedName())
+// adoptPreparedProcess takes the launch values an earlier preparation recorded on the owned physical process, as
+// LogicalProcess and LogicalContainer do for discovered physical resources.
+func (data *projectProcessData) adoptPreparedProcess(physical *apiv2.PhysicalProcess) {
+	if physical.Spec.Process == nil {
+		return
 	}
-	return nil
+	data.effectiveArgs = slices.Clone(physical.Spec.Process.Args)
+	data.effectiveEnv = slices.Clone(physical.Spec.Process.Env)
+	data.inputsPrepared = true
 }
 
 func (data *projectProcessData) observePhysical(physical *apiv2.PhysicalProcess) {
@@ -379,16 +385,7 @@ func handleProjectProcessPending(
 			return additionalReconciliationNeeded
 		}
 		if physical != nil {
-			if physical.Spec.Process != nil {
-				data.effectiveArgs = slices.Clone(physical.Spec.Process.Args)
-				data.effectiveEnv = slices.Clone(physical.Spec.Process.Env)
-				data.inputsPrepared = true
-			}
-			if specErr := validateProjectProcessSpec(physical, projectProcessPhysicalSpec(resource, data)); specErr != nil {
-				log.Error(specErr, "Failed to recover Project physical process")
-				data.message = specErr.Error()
-				return additionalReconciliationNeeded
-			}
+			data.adoptPreparedProcess(physical)
 			data.state = projectStateCreating
 			return additionalReconciliationNeeded
 		}
@@ -554,8 +551,9 @@ func handleProjectProcessTerminal(
 	_ projectState, data *projectProcessData, log logr.Logger,
 ) objectChange {
 	observeProjectProcesses(reconciler.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
-	change := noChange
+	change := reconciler.syncProjectEndpoints(ctx, resource, data, log)
 	if data.physicalUID != "" {
+		// The lookup copy keeps lookup failures from replacing the terminal outcome.
 		lookupData := data.Clone()
 		if physical, lookupErr := reconciler.findProjectProcess(ctx, resource, lookupData); lookupErr == nil && physical != nil {
 			data.observePhysical(physical)
@@ -566,9 +564,13 @@ func handleProjectProcessTerminal(
 			}
 		} else if lookupErr != nil {
 			log.Error(lookupErr, "Failed to observe terminal Project physical process")
+			if apierrors.IsNotFound(lookupErr) {
+				// Confirmed absence completes the original capture, as for LogicalProcess.
+				data.runtimeLogs = lookupData.runtimeLogs
+			}
 		}
 	}
-	return change | reconciler.syncProjectEndpoints(ctx, resource, data, log)
+	return change
 }
 
 func handleInvalidProjectProcessState(

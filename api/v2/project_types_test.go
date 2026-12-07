@@ -190,7 +190,8 @@ func TestProjectTemplatePorts(t *testing.T) {
 }
 
 // Verifies that ProjectContainer requires an absolute source containerDirectory, restricts readOnly to binds,
-// rejects bound sources overlapping declared mounts or the adapter installation, and requires source for {{sourceDirectory}}.
+// rejects bound sources overlapping declared mounts or the adapter installation, rejects mounts overlapping the adapter
+// installation with or without a source, and requires source for {{sourceDirectory}}.
 func TestProjectContainerSourceValidate(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
@@ -210,6 +211,10 @@ func TestProjectContainerSourceValidate(t *testing.T) {
 		{name: "unbound-allows-mount", source: &ProjectContainerSource{ContainerDirectory: "/app"},
 			mounts: []VolumeMount{{Type: NamedVolumeMount, VolumeRef: "data", Target: "/app/data"}}},
 		{name: "bind-overlaps-adapter", source: &ProjectContainerSource{ContainerDirectory: "/opt/dcp", Bind: true}, invalid: "spec.source.containerDirectory"},
+		{name: "mount-overlaps-adapter-without-source",
+			mounts: []VolumeMount{{Type: NamedVolumeMount, VolumeRef: "data", Target: "/opt/dcp"}}, invalid: "spec.container.volumeMounts[0].target"},
+		{name: "mount-inside-adapter-with-unbound-source", source: &ProjectContainerSource{ContainerDirectory: "/app"},
+			mounts: []VolumeMount{{Type: NamedVolumeMount, VolumeRef: "data", Target: "/opt/dcp/debug-adapter/cache"}}, invalid: "spec.container.volumeMounts[0].target"},
 		{name: "source-reference-without-source", args: []string{"adapter", "{{sourceDirectory}}"}, invalid: "spec.debugAdapter.args[1]"},
 		{name: "source-reference", source: &ProjectContainerSource{ContainerDirectory: "/app"}, args: []string{"adapter", "{{sourceDirectory}}"}},
 	} {

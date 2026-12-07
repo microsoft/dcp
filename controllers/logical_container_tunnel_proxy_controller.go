@@ -1262,8 +1262,8 @@ func handleLogicalTunnelProxyTerminal(
 
 	if data.imageBuildPlan != nil {
 		// The image may still be building after the proxy stopped; its watch reconciles the proxy once acquisition settles.
-		imageLookupData := *data
-		image, imageErr := r.findPhysicalContainerImage(ctx, proxy, &imageLookupData)
+		imageLookupData := data.Clone()
+		image, imageErr := r.findPhysicalContainerImage(ctx, proxy, imageLookupData)
 		if imageErr != nil {
 			log.Error(imageErr, "Failed to get terminal tunnel image")
 			change |= additionalReconciliationNeeded

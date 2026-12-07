@@ -552,8 +552,8 @@ func handleProjectContainerTerminal(
 	observeProjectProcesses(reconciler.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
 	change := reconciler.syncProjectEndpoints(ctx, resource, data, nil, log)
 	if data.physicalUID != "" {
-		lookupData := *data
-		physical, observationChange, getErr := reconciler.observeProjectContainer(ctx, resource, &lookupData)
+		lookupData := data.Clone()
+		physical, observationChange, getErr := reconciler.observeProjectContainer(ctx, resource, lookupData)
 		change |= observationChange
 		if getErr != nil {
 			log.Error(getErr, "Failed to observe terminal Project container")
@@ -567,8 +567,8 @@ func handleProjectContainerTerminal(
 			}
 		}
 	}
-	imageLookupData := *data
-	image, imageErr := reconciler.findProjectImage(ctx, resource, &imageLookupData)
+	imageLookupData := data.Clone()
+	image, imageErr := reconciler.findProjectImage(ctx, resource, imageLookupData)
 	if imageErr != nil {
 		log.Error(imageErr, "Failed to observe terminal Project startup image")
 	} else {
