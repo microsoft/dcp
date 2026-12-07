@@ -16,13 +16,13 @@ import (
 	"os/exec"
 	"path"
 	"regexp"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
+	k8s_version "k8s.io/apimachinery/pkg/util/version"
 
 	"github.com/microsoft/dcp/pkg/concurrency"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
@@ -75,7 +75,12 @@ var (
 	networkEventReplayMargin          = time.Second
 
 	errNetworkIDNotCached = errors.New("network ID is not cached")
+
+	// Earlier Windows clients cannot copy archives from stdin into container paths that do not exist yet.
+	minimumSupportedWindowsPodmanVersion = k8s_version.MustParseSemantic(minimumWindowsPodmanVersion)
 )
+
+const minimumWindowsPodmanVersion = "5.5.0"
 
 type PodmanCliOrchestrator struct {
 	log logr.Logger
@@ -241,11 +246,50 @@ func (pco *PodmanCliOrchestrator) getStatus(ctx context.Context) containers.Cont
 		}
 	}
 
+	if osutil.IsWindows() {
+		if versionErr := pco.checkWindowsClientVersion(ctx); versionErr != nil {
+			return containers.ContainerRuntimeStatus{
+				Installed: true,
+				Error:     versionErr.Error(),
+			}
+		}
+	}
+
 	// Info command returned successfully, assume runtime is ready
 	return containers.ContainerRuntimeStatus{
 		Installed: true,
 		Running:   true,
 	}
+}
+
+// checkWindowsClientVersion verifies that the Windows Podman client can copy archives from stdin into containers.
+func (pco *PodmanCliOrchestrator) checkWindowsClientVersion(ctx context.Context) error {
+	cmd := makePodmanCommand("version", "--format", "json")
+	outBuf, errBuf, runErr := pco.runBufferedPodmanCommand(ctx, "Version", cmd, nil, nil, ordinaryPodmanCommandTimeout)
+	if runErr != nil {
+		return fmt.Errorf("checking Podman client version: %w", errors.Join(runErr, normalizeCliErrors(errBuf)))
+	}
+
+	var diagnostics containers.ContainerDiagnostics
+	if decodeErr := unmarshalDiagnostics(outBuf.Bytes(), &diagnostics); decodeErr != nil {
+		return fmt.Errorf("output from the Podman version command was invalid: %w", decodeErr)
+	}
+	return validateWindowsClientVersion(diagnostics.ClientVersion)
+}
+
+func validateWindowsClientVersion(version string) error {
+	normalized := strings.TrimSpace(version)
+	if normalized == "" {
+		return fmt.Errorf("output from the Podman version command did not contain a client version")
+	}
+	parsedVersion, parseErr := k8s_version.ParseSemantic(normalized)
+	if parseErr != nil {
+		return fmt.Errorf("parsing Podman client version %q: %w", version, parseErr)
+	}
+	if !parsedVersion.AtLeast(minimumSupportedWindowsPodmanVersion) {
+		return fmt.Errorf("podman client version %s is unsupported on Windows; DCP requires Podman %s or newer", version, minimumWindowsPodmanVersion)
+	}
+	return nil
 }
 
 func (pco *PodmanCliOrchestrator) GetDiagnostics(ctx context.Context) (containers.ContainerDiagnostics, error) {
@@ -880,15 +924,7 @@ func (pco *PodmanCliOrchestrator) CopyFiles(ctx context.Context, options contain
 	if options.Container == "" || !path.IsAbs(options.Destination) || options.Archive == nil {
 		return fmt.Errorf("container, absolute destination, and archive are required")
 	}
-	args := []string{"container", "cp", "-a=false", "-", options.Container + ":" + options.Destination}
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		// TODO: Remove this workaround once podman cli supports copy via stdio on Windows
-		cmd = makePodmanMachineCommand(args...)
-	} else {
-		cmd = makePodmanCommand(args...)
-	}
-
+	cmd := makePodmanCommand("container", "cp", "-a=false", "-", options.Container+":"+options.Destination)
 	cmd.Stdin = options.Archive
 
 	if options.Timeout == 0 {
@@ -1417,12 +1453,6 @@ func (pco *PodmanCliOrchestrator) MakeCommand(args ...string) *exec.Cmd {
 
 func (pco *PodmanCliOrchestrator) RunBufferedCommand(ctx context.Context, opName string, cmd *exec.Cmd, stdout io.WriteCloser, stderr io.WriteCloser, timeout time.Duration) (*bytes.Buffer, *bytes.Buffer, error) {
 	return pco.runBufferedPodmanCommand(ctx, opName, cmd, stdout, stderr, timeout)
-}
-
-func makePodmanMachineCommand(args ...string) *exec.Cmd {
-	args = append([]string{"machine", "ssh", "podman"}, args...)
-	cmd := exec.Command("podman", args...)
-	return cmd
 }
 
 // Podman CLI returns a JSON array for most of its commands, so unmarshal the entire output as an array of values.

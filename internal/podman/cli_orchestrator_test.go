@@ -22,23 +22,44 @@ import (
 	internal_testutil "github.com/microsoft/dcp/internal/testutil"
 	"github.com/microsoft/dcp/internal/testutil/commandstreams"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
-	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
-// Verifies that Podman copies caller-owned tar streams through its native or machine transport
+// Verifies that Podman copies caller-owned tar streams by running podman container cp directly
 // and surfaces command launch failures.
 func TestCopyFilesArchive(t *testing.T) {
 	t.Parallel()
-	prefix := []string{"podman"}
-	if osutil.IsWindows() {
-		prefix = append(prefix, "machine", "ssh", "podman")
-	}
-	commandstreams.VerifyTarCopy(t, prefix, func(ctx context.Context, executor process.Executor, archive io.Reader) error {
+	commandstreams.VerifyTarCopy(t, []string{"podman"}, func(ctx context.Context, executor process.Executor, archive io.Reader) error {
 		orchestrator := NewPodmanCliOrchestrator(testr.New(t), executor)
 		return orchestrator.CopyFiles(ctx, containers.CopyFilesOptions{Container: "pinned-id", Destination: "/workspace", Archive: archive})
 	})
+}
+
+// Verifies that validateWindowsClientVersion accepts Podman 5.5.0 and newer, and rejects older,
+// pre-release, empty and unparseable client versions.
+func TestValidateWindowsClientVersion(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		version   string
+		supported bool
+	}{
+		{version: "5.5.0", supported: true},
+		{version: "5.6.1", supported: true},
+		{version: "6.0.0-dev", supported: true},
+		{version: "5.4.2", supported: false},
+		{version: "5.5.0-rc1", supported: false},
+		{version: "", supported: false},
+		{version: "unknown", supported: false},
+	}
+	for _, testCase := range testCases {
+		validateErr := validateWindowsClientVersion(testCase.version)
+		if testCase.supported {
+			require.NoError(t, validateErr, testCase.version)
+		} else {
+			require.Error(t, validateErr, testCase.version)
+		}
+	}
 }
 
 // Verifies that Podman exec forwards caller-owned stdin without a TTY, preserves raw duplex IO,
