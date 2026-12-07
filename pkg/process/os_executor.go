@@ -900,7 +900,7 @@ func (e *OSExecutor) CheckProcessRunning(handle ProcessHandle) error {
 	return nil
 }
 
-func (e *OSExecutor) WaitForProcessExit(ctx context.Context, handle ProcessHandle) error {
+func (e *OSExecutor) WaitProcess(ctx context.Context, handle ProcessHandle) error {
 	if handleErr := handle.Validate(); handleErr != nil {
 		return handleErr
 	}
@@ -920,23 +920,8 @@ func (e *OSExecutor) WaitForProcessExit(ctx context.Context, handle ProcessHandl
 			return nil
 		}
 	}
-	timer := time.NewTimer(0)
-	defer timer.Stop()
-	for {
-		select {
-		case <-watchCtx.Done():
-			return watchCtx.Err()
-		case <-timer.C:
-			inspectErr := e.CheckProcessRunning(handle)
-			if IsProcessGoneErr(inspectErr) {
-				return nil
-			}
-			if inspectErr != nil {
-				return inspectErr
-			}
-			timer.Reset(defaultWaitPollInterval)
-		}
-	}
+	// A native wait cannot be cancelled on Windows and would reap an untracked child on Unix, so poll instead.
+	return pollProcessExit(watchCtx, handle, fixedWaitPollPolicy(defaultWaitPollInterval))
 }
 
 func (e *OSExecutor) FindProcessHandle(pid Pid_t) (ProcessHandle, error) {

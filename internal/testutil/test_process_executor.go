@@ -266,7 +266,7 @@ func (e *TestProcessExecutor) FindProcessHandle(pid process.Pid_t) (process.Proc
 	return process.NewHandle(pid, execution.StartedAt), nil
 }
 
-func (e *TestProcessExecutor) WaitForProcessExit(ctx context.Context, handle process.ProcessHandle) error {
+func (e *TestProcessExecutor) WaitProcess(ctx context.Context, handle process.ProcessHandle) error {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {

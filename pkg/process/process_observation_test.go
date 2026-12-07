@@ -41,7 +41,7 @@ func TestExecutorExitObserversPreserveExitCode(t *testing.T) {
 		observers.Add(1)
 		go func() {
 			defer observers.Done()
-			results <- executor.WaitForProcessExit(ctx, handle)
+			results <- executor.WaitProcess(ctx, handle)
 		}()
 	}
 	observers.Wait()
@@ -57,9 +57,9 @@ func TestExecutorExitObserversPreserveExitCode(t *testing.T) {
 	}
 }
 
-// Verifies that exit observation handles owned and adopted processes without competing with
+// Verifies that Executor.WaitProcess observes owned and adopted processes without competing with
 // the owner's wait or exit callback, and cancellation never stops the observed process.
-func TestExecutorWaitForProcessExit(t *testing.T) {
+func TestExecutorWaitProcess(t *testing.T) {
 	t.Parallel()
 	for _, adopted := range []bool{false, true} {
 		name := "started"
@@ -88,7 +88,7 @@ func TestExecutorWaitForProcessExit(t *testing.T) {
 			startWait()
 			watchCtx, cancelWatch := context.WithCancel(ctx)
 			done := make(chan error, 1)
-			go func() { done <- executor.WaitForProcessExit(watchCtx, handle) }()
+			go func() { done <- executor.WaitProcess(watchCtx, handle) }()
 			cancelWatch()
 			select {
 			case waitErr := <-done:
@@ -99,9 +99,9 @@ func TestExecutorWaitForProcessExit(t *testing.T) {
 			require.NoError(t, owner.CheckProcessRunning(handle))
 			mismatched := handle
 			mismatched.IdentityTime = handle.IdentityTime.Add(-process.ProcessIdentityTimeMaximumDifference * 2)
-			require.NoError(t, executor.WaitForProcessExit(ctx, mismatched))
+			require.NoError(t, executor.WaitProcess(ctx, mismatched))
 			require.NoError(t, owner.CheckProcessRunning(handle))
-			go func() { done <- executor.WaitForProcessExit(ctx, handle) }()
+			go func() { done <- executor.WaitProcess(ctx, handle) }()
 			require.NoError(t, owner.StopProcess(ctx, handle))
 			select {
 			case waitErr := <-done:

@@ -951,7 +951,7 @@ func (*stopRunTestExecutor) CheckProcessRunning(process.ProcessHandle) error {
 	return nil
 }
 
-func (*stopRunTestExecutor) WaitForProcessExit(ctx context.Context, _ process.ProcessHandle) error {
+func (*stopRunTestExecutor) WaitProcess(ctx context.Context, _ process.ProcessHandle) error {
 	<-ctx.Done()
 	return ctx.Err()
 }

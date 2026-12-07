@@ -28,12 +28,12 @@ type adoptedProcessWatchExecutor struct {
 	canceled chan struct{}
 }
 
-func (executor *adoptedProcessWatchExecutor) WaitForProcessExit(ctx context.Context, handle process.ProcessHandle) error {
+func (executor *adoptedProcessWatchExecutor) WaitProcess(ctx context.Context, handle process.ProcessHandle) error {
 	if executor.failed.CompareAndSwap(false, true) {
 		return errors.New("injected process watch inspection failure")
 	}
 	close(executor.started)
-	waitErr := executor.Executor.WaitForProcessExit(ctx, handle)
+	waitErr := executor.Executor.WaitProcess(ctx, handle)
 	if ctx.Err() != nil {
 		close(executor.canceled)
 	}

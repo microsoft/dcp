@@ -226,7 +226,7 @@ func (r *PhysicalProcessReconciler) watchAdoptedPhysicalProcess(resource *apiv2.
 	name, uid, handle := resource.NamespacedName(), resource.UID, data.handle
 	go func() {
 		defer cancelWatch()
-		waitErr := r.processExecutor.WaitForProcessExit(watchCtx, handle)
+		waitErr := r.processExecutor.WaitProcess(watchCtx, handle)
 		if watchCtx.Err() != nil {
 			return
 		}

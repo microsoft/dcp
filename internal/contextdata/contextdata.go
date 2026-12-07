@@ -69,7 +69,7 @@ func (*dummyProcessExecutor) CheckProcessRunning(_ process.ProcessHandle) error 
 	return fmt.Errorf("there is no process executor configured, no processes can be checked")
 }
 
-func (*dummyProcessExecutor) WaitForProcessExit(_ context.Context, _ process.ProcessHandle) error {
+func (*dummyProcessExecutor) WaitProcess(_ context.Context, _ process.ProcessHandle) error {
 	return fmt.Errorf("there is no process executor configured, no processes can be watched")
 }
 
