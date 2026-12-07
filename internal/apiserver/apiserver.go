@@ -117,7 +117,8 @@ func (s *ApiServer) Name() string {
 }
 
 // Runs the API server. Canceling runCtx starts graceful shutdown and cancels long-running requests.
-// The returned channel closes after finite requests finish or the server shutdown timeout elapses.
+// The returned channel closes after finite requests finish or the server shutdown timeout elapses, and API storage,
+// including debug sessions and their adapters, has been destroyed.
 func (s *ApiServer) Run(runCtx context.Context, runConfig ApiServerRunConfig) (<-chan struct{}, error) {
 	log := s.logger.WithName(s.name)
 
@@ -459,7 +460,7 @@ func runServerFromCompletedConfig(
 	}
 
 	stopCh := ctx.Done()
-	stoppedCh, _, err := kubeapiserver.RunServer(&http.Server{
+	httpStoppedCh, _, err := kubeapiserver.RunServer(&http.Server{
 		Addr:           serving.Listener.Addr().String(),
 		Handler:        prepared.Handler,
 		MaxHeaderBytes: 1 << 20,
@@ -471,6 +472,14 @@ func runServerFromCompletedConfig(
 
 	server.GenericAPIServer.RunPostStartHooks(ctx)
 
+	stoppedCh := make(chan struct{})
+	go func() {
+		<-httpStoppedCh
+		// Like GenericAPIServer.RunWithContext, destroy storage after serving stops; hijacked connections such as
+		// debug sessions outlive HTTP shutdown and release their resources only when their storage is destroyed.
+		server.GenericAPIServer.Destroy()
+		close(stoppedCh)
+	}()
 	return stoppedCh, nil
 }
 

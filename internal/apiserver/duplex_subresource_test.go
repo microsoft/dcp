@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -249,3 +250,72 @@ func TestDuplexSubresourceWebSocketTransport(t *testing.T) {
 var _ rest.Storage = (*duplexProbeStorage)(nil)
 var _ rest.Connecter = (*duplexProbeStorage)(nil)
 var _ rest.Scoper = (*duplexProbeStorage)(nil)
+
+// destroyProbeStorage blocks Destroy until released, so tests can observe when server shutdown waits for it.
+type destroyProbeStorage struct {
+	duplexProbeStorage
+	destroyStarted chan struct{}
+	releaseDestroy chan struct{}
+	startOnce      sync.Once
+}
+
+func (storage *destroyProbeStorage) Destroy() {
+	storage.startOnce.Do(func() { close(storage.destroyStarted) })
+	<-storage.releaseDestroy
+}
+
+// Verifies that runServerFromCompletedConfig destroys installed API storage after serving stops and reports the
+// server stopped only once storage destruction has completed.
+func TestRunServerDestroysStorageBeforeReportingStopped(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	log := testutil.NewLogForTesting(t.Name())
+	probe := &destroyProbeStorage{destroyStarted: make(chan struct{}), releaseDestroy: make(chan struct{})}
+	parent := &apiv2.ProjectProcess{}
+	serverBuilder := builder.NewServerBuilder().
+		WithResourceMemoryStorage(parent, "data").
+		WithOpenAPIDefinitions("destroy-probe", "1", openapi.GetOpenAPIDefinitions).
+		WithBearerToken("destroy-probe-test-token")
+	for _, additional := range apiv2.AdditionalTypes {
+		serverBuilder.WithResource(additional)
+	}
+	serverBuilder.WithSubResourceAndHandler(parent, "destroyprobe", tiltapiserver.StorageProvider(
+		func(_ *runtime.Scheme, _ generic.RESTOptionsGetter) (rest.Storage, error) { return probe, nil }))
+	options, optionsErr := serverBuilder.ToServerOptions()
+	require.NoError(t, optionsErr)
+	listener, listenErr := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, listenErr)
+	t.Cleanup(func() { _ = listener.Close() })
+	options.ServingOptions.Listener = listener
+	options.ServingOptions.BindAddress = net.ParseIP("127.0.0.1")
+	options.ServingOptions.BindPort = listener.Addr().(*net.TCPAddr).Port
+	config, configErr := options.Config()
+	require.NoError(t, configErr)
+	require.NoError(t, configureForLogServing(config, log))
+	runCtx, stopServer := context.WithCancel(ctx)
+	defer stopServer()
+	stopped, startErr := runServerFromCompletedConfig(config.Complete(), runCtx, ApiServerRunConfig{
+		RequestShutdown: func(ApiServerResourceCleanup) { stopServer() },
+	}, log)
+	require.NoError(t, startErr)
+	releaseDestroy := sync.OnceFunc(func() { close(probe.releaseDestroy) })
+	defer releaseDestroy()
+
+	stopServer()
+	select {
+	case <-probe.destroyStarted:
+	case <-ctx.Done():
+		t.Fatal("server shutdown did not destroy API storage")
+	}
+	select {
+	case <-stopped:
+		t.Fatal("server reported stopped before API storage destruction completed")
+	default:
+	}
+	releaseDestroy()
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal("server did not report stopped after API storage destruction completed")
+	}
+}
