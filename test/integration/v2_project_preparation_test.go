@@ -66,48 +66,54 @@ func TestV2ProjectContainerPreparesImageBeforeNetworks(t *testing.T) {
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, image)
 }
 
-// Verifies that stopping ProjectContainer before preparation publishes no unrealized inline image reference,
-// and stopping after image preparation still observes image capture completion without launching execution.
-func TestV2ProjectContainerStopPreservesPreparedImageLifecycle(t *testing.T) {
+// Verifies that stopping ProjectContainer before preparation publishes no unrealized inline image reference
+// and never acquires the image.
+func TestV2ProjectContainerStopBeforePreparationSkipsImage(t *testing.T) {
 	t.Parallel()
-	for _, prepare := range []bool{false, true} {
-		name := "unprepared"
-		if prepare {
-			name = "prepared"
-		}
-		t.Run(name, func(t *testing.T) {
-			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-			defer cancel()
-			namespace := createActiveV2Namespace(t, ctx, "v2-project-stop-image-"+name)
-			source := namespace.Name + "-image"
-			releasePull := sync.OnceFunc(containerOrchestrator.BlockPullImage(source))
-			t.Cleanup(releasePull)
-			resource := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
-				Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir(), Stop: !prepare}, Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{Image: &apiv2.PhysicalContainerImageConfig{Image: source},
-					Networks: []apiv2.LogicalContainerNetworkConnectionConfig{{NetworkRef: "missing-network"}}},
-				}, DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}}
-			require.NoError(t, client.Create(ctx, resource))
-			if prepare {
-				waitObjectAssumesState(t, ctx, resource.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
-					return current.Status.StartupLogs != nil && current.Status.StartupLogs.Available && !current.Status.StartupLogs.Complete, nil
-				})
-				require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
-			}
-			stopped := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseStopped)
-			require.Empty(t, stopped.Status.PhysicalContainerRef)
-			if prepare {
-				require.NotEmpty(t, stopped.Status.ImageRef)
-				releasePull()
-				waitObjectAssumesState(t, ctx, resource.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
-					return current.Status.Phase == apiv2.ProjectPhaseStopped && current.Status.StartupLogs != nil && current.Status.StartupLogs.Complete, nil
-				})
-			} else {
-				require.Empty(t, stopped.Status.ImageRef)
-				require.Nil(t, stopped.Status.StartupLogs)
-				require.Zero(t, containerOrchestrator.PullImageCallCount(source))
-			}
-		})
-	}
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	namespace := createActiveV2Namespace(t, ctx, "v2-project-stop-image-unprepared")
+	source := namespace.Name + "-image"
+	releasePull := sync.OnceFunc(containerOrchestrator.BlockPullImage(source))
+	t.Cleanup(releasePull)
+	resource := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
+		Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir(), Stop: true}, Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{Image: &apiv2.PhysicalContainerImageConfig{Image: source},
+			Networks: []apiv2.LogicalContainerNetworkConnectionConfig{{NetworkRef: "missing-network"}}},
+		}, DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}}
+	require.NoError(t, client.Create(ctx, resource))
+	stopped := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseStopped)
+	require.Empty(t, stopped.Status.PhysicalContainerRef)
+	require.Empty(t, stopped.Status.ImageRef)
+	require.Nil(t, stopped.Status.StartupLogs)
+	require.Zero(t, containerOrchestrator.PullImageCallCount(source))
+}
+
+// Verifies that stopping ProjectContainer after image preparation still observes image capture completion
+// without launching execution.
+func TestV2ProjectContainerStopAfterImagePreparationCompletesStartupLogs(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	namespace := createActiveV2Namespace(t, ctx, "v2-project-stop-image-prepared")
+	source := namespace.Name + "-image"
+	releasePull := sync.OnceFunc(containerOrchestrator.BlockPullImage(source))
+	t.Cleanup(releasePull)
+	resource := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
+		Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{Image: &apiv2.PhysicalContainerImageConfig{Image: source},
+			Networks: []apiv2.LogicalContainerNetworkConnectionConfig{{NetworkRef: "missing-network"}}},
+		}, DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}}
+	require.NoError(t, client.Create(ctx, resource))
+	waitObjectAssumesState(t, ctx, resource.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
+		return current.Status.StartupLogs != nil && current.Status.StartupLogs.Available && !current.Status.StartupLogs.Complete, nil
+	})
+	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
+	stopped := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseStopped)
+	require.Empty(t, stopped.Status.PhysicalContainerRef)
+	require.NotEmpty(t, stopped.Status.ImageRef)
+	releasePull()
+	waitObjectAssumesState(t, ctx, resource.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
+		return current.Status.Phase == apiv2.ProjectPhaseStopped && current.Status.StartupLogs != nil && current.Status.StartupLogs.Complete, nil
+	})
 }
 
 // Verifies that an owned image's logical hold preserves startup capture for late ProjectContainer followers
