@@ -995,9 +995,9 @@ func (dco *DockerCliOrchestrator) CopyFiles(ctx context.Context, options contain
 	if options.Timeout == 0 {
 		options.Timeout = containers.CopyFilesTimeout
 	}
-	_, errBuf, err := dco.runBufferedDockerCommand(ctx, "CopyFile", cmd, nil, nil, options.Timeout)
+	_, errBuf, err := dco.runBufferedDockerCommand(ctx, "CopyFiles", cmd, nil, nil, options.Timeout)
 	if err != nil {
-		return errors.Join(err, normalizeCliErrors(errBuf))
+		return errors.Join(err, normalizeCliErrors(errBuf, newContainerNotFoundErrorMatch.MaxObjects(1)))
 	}
 
 	return nil

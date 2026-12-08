@@ -304,7 +304,8 @@ type ContainerCopyFileContext struct {
 	// within the directory are rejected.
 	Directory string `json:"directory,omitempty"`
 	// ExecutableFiles lists regular files relative to Directory that receive executable permissions in the archive.
-	// Paths use forward slashes without "." or ".." components; source files are not modified.
+	// Paths use forward slashes without "." or ".." components, must match file names exactly including case,
+	// and source files are not modified.
 	// +listType=atomic
 	ExecutableFiles []string `json:"executableFiles,omitempty"`
 	// The default UID applied to entries copied from Directory. Requires Directory.

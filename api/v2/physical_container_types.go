@@ -243,6 +243,10 @@ type PhysicalContainerConfig struct {
 
 	// OpenStdin keeps standard input open without allocating a terminal, so the client that starts the container can attach to it.
 	OpenStdin bool `json:"openStdin,omitempty"`
+
+	// DisableLogCapture stops DCP from capturing and serving the container's stdout and stderr, which are reported as
+	// empty completed streams. The container runtime's own log store is unaffected.
+	DisableLogCapture bool `json:"disableLogCapture,omitempty"`
 }
 
 // ShouldStart reports whether the controller should start the created container.
@@ -355,6 +359,9 @@ func (pc *PhysicalContainer) GetResourceId() string {
 
 // GetLogSource describes the runtime capture selected by the observed container lifecycle.
 func (pc *PhysicalContainer) GetLogSource() *LogSource {
+	if pc.Spec.Container != nil && pc.Spec.Container.DisableLogCapture {
+		return &LogSource{Name: pc.Name, UID: pc.UID, Complete: true}
+	}
 	complete := pc.Status.Phase == PhysicalContainerPhaseExited || pc.Status.Phase == PhysicalContainerPhaseFailed
 	available := pc.Status.ContainerID != "" && (!pc.Status.StartedAt.IsZero() || complete)
 	if ready := apimeta.FindStatusCondition(pc.Status.Conditions, string(ConditionReady)); ready != nil &&

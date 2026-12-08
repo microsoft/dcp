@@ -1030,7 +1030,7 @@ func projectContainerSpec(resource *apiv2.ProjectContainer, data *projectContain
 	}
 	entrypoint, command, env := desired.Entrypoint, desired.Command, desired.Env
 	var start *bool
-	openStdin := false
+	openStdin, disableLogCapture := false, false
 	if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeAdapter {
 		// The adapter is the container's primary process; the debug runtime starts the container attached to it.
 		adapter := resource.Spec.DebugAdapter
@@ -1043,6 +1043,7 @@ func projectContainerSpec(resource *apiv2.ProjectContainer, data *projectContain
 		entrypoint, command = args[0], args[1:]
 		env = projectAdapterContainerEnv(env, adapter.Env)
 		openStdin = adapter.EffectiveMode() == apiv2.DebugAdapterModeStdio
+		disableLogCapture = !adapter.CaptureOutput
 		start = new(bool)
 	}
 	volumeMounts := desired.VolumeMounts
@@ -1056,6 +1057,7 @@ func projectContainerSpec(resource *apiv2.ProjectContainer, data *projectContain
 		Entrypoint: entrypoint, Command: command, RunArgs: desired.RunArgs, Env: env,
 		Ports: physicalPorts, VolumeMounts: volumeMounts,
 		CreateFiles: desired.CreateFiles, CopyFiles: copyFiles, Labels: labels, OpenStdin: openStdin,
+		DisableLogCapture: disableLogCapture,
 	}}
 }
 

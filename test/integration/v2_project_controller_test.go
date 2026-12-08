@@ -163,7 +163,8 @@ func TestV2ProjectProcessNamespaceAndEarlyStop(t *testing.T) {
 
 // Verifies that ProjectContainer owns a physical container and inline image, preserves explicit mounts and run arguments,
 // creates the container with its adapter as the unstarted primary process, observes the start performed by a debug session,
-// shares runtime capture, retains its prepared lifecycle while paused, and removes execution on stop/deletion.
+// serves no adapter output as runtime logs by default, retains its prepared lifecycle while paused, and removes execution
+// on stop/deletion.
 func TestV2ProjectContainerLifecycle(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -190,6 +191,7 @@ func TestV2ProjectContainerLifecycle(t *testing.T) {
 	require.Equal(t, "not-started", physical.Spec.Container.Entrypoint)
 	require.Empty(t, physical.Spec.Container.Command)
 	require.True(t, physical.Spec.Container.OpenStdin)
+	require.True(t, physical.Spec.Container.DisableLogCapture, "adapter output is not captured unless captureOutput is set")
 	require.Equal(t, resource.Spec.Container.Command, prepared.Status.EffectiveArgs)
 	require.NotEmpty(t, prepared.Status.ContainerID)
 	require.True(t, prepared.Status.StartedAt.IsZero())
@@ -202,10 +204,10 @@ func TestV2ProjectContainerLifecycle(t *testing.T) {
 	var logical apiv2.LogicalContainerList
 	require.NoError(t, client.List(ctx, &logical, ctrl_client.InNamespace(namespace.Name)))
 	require.Empty(t, logical.Items)
-	require.NoError(t, containerOrchestrator.SimulateContainerLogging(running.Status.ContainerID, apiv1.LogStreamSourceStdout, []byte("container-project\n")))
-	output, outputErr := readV2ContainerLog(ctx, resource, apiv2.ResourceLogOptions{})
+	require.NoError(t, containerOrchestrator.SimulateContainerLogging(running.Status.ContainerID, apiv1.LogStreamSourceStdout, []byte("Content-Length: 2\r\n\r\n{}")))
+	output, outputErr := readV2ContainerLog(ctx, resource, apiv2.ResourceLogOptions{Follow: true})
 	require.NoError(t, outputErr)
-	require.Equal(t, "container-project\n", output)
+	require.Empty(t, output, "a stdio adapter's DAP traffic must not be served as runtime logs")
 	require.NoError(t, containerOrchestrator.SimulateContainerStatus(ctx, running.Status.ContainerID, containers.ContainerStatusPaused))
 	paused := waitObjectAssumesStateEx(t, ctx, client, resource.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
 		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))

@@ -134,10 +134,10 @@ func TestTarDirectoryContents(t *testing.T) {
 }
 
 // Verifies that executable-file declarations make only selected tar entries executable without modifying sources,
-// and reject invalid, missing, directory, or symlink paths.
+// and reject invalid, missing, directory, symlink, or case-mismatched paths.
 func TestTarDirectoryExecutableFiles(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"selected", "missing", "directory", "escape", "absolute", "Windows-path", "symlink", "symlink-parent"} {
+	for _, scenario := range []string{"selected", "missing", "directory", "escape", "absolute", "Windows-path", "symlink", "symlink-parent", "case-mismatch"} {
 		t.Run(scenario, func(t *testing.T) {
 			if (scenario == "symlink" || scenario == "symlink-parent") && osutil.IsWindows() {
 				t.Skip("creating symlinks requires Windows developer mode or elevated privileges")
@@ -169,6 +169,9 @@ func TestTarDirectoryExecutableFiles(t *testing.T) {
 			case "symlink-parent":
 				require.NoError(t, os.Symlink("bin", filepath.Join(root, "link")))
 				name = "link/adapter"
+			case "case-mismatch":
+				// Case-insensitive host file systems resolve this name, but the case-sensitive container would not.
+				name = "Bin/Adapter"
 			}
 			stream := usvc_io.OpenDirectoryTar(ctx, root, "adapter", 0, 0, []string{name}, osutil.DefaultUmaskBitmask)
 			archive, readErr := io.ReadAll(stream)
@@ -203,14 +206,16 @@ func TestTarDirectoryExecutableFiles(t *testing.T) {
 	}
 }
 
-// Verifies that TarWriter.CopyDirectory preserves internal relative symlinks and rejects
-// absolute, dangling and escaping links, including internal link chains that escape the directory.
+// Verifies that TarWriter.CopyDirectory preserves internal relative symlinks, resolving targets through intermediate
+// links as the container will, and rejects absolute, dangling, escaping and case-mismatched links, including internal
+// link chains that escape the directory.
 func TestTarDirectorySymlinks(t *testing.T) {
 	if osutil.IsWindows() {
 		t.Skip("creating symlinks requires Windows developer mode or elevated privileges")
 	}
 	t.Parallel()
-	for _, scenario := range []string{"internal", "absolute", "escaping", "dangling", "chained-escape", "composed-escape", "composed-internal"} {
+	for _, scenario := range []string{"internal", "absolute", "escaping", "dangling", "chained-escape", "composed-escape", "composed-internal",
+		"physical-parent", "case-mismatch"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := testutil.GetTestContext(t, 0)
 			defer cancel()
@@ -234,11 +239,25 @@ func TestTarDirectorySymlinks(t *testing.T) {
 			case "composed-internal":
 				require.NoError(t, os.Symlink("bin", filepath.Join(root, "alias")))
 				target = "../alias/../dependency"
+			case "physical-parent":
+				// ".." after a link resolves from the link's target, so this names nested/target rather than ./target.
+				require.NoError(t, os.MkdirAll(filepath.Join(root, "nested", "deeper"), 0755))
+				require.NoError(t, usvc_io.WriteFile(filepath.Join(root, "nested", "target"), []byte("library"), 0644))
+				require.NoError(t, os.Symlink("nested/deeper", filepath.Join(root, "alias")))
+				target = "../alias/../target"
+			case "case-mismatch":
+				target = "../Dependency"
 			}
 			require.NoError(t, os.Symlink(target, filepath.Join(root, "bin", "link")))
 			writer := usvc_io.NewTarWriter()
 			copyErr := writer.CopyDirectory(ctx, root, "adapter", 0, 0, nil, osutil.DefaultUmaskBitmask)
-			if scenario != "internal" && scenario != "composed-internal" {
+			if scenario == "case-mismatch" {
+				// Case-insensitive hosts reach the exact-name check; case-sensitive hosts reject the dangling link.
+				require.Error(t, copyErr)
+				require.NoError(t, writer.Close())
+				return
+			}
+			if scenario != "internal" && scenario != "composed-internal" && scenario != "physical-parent" {
 				require.ErrorContains(t, copyErr, "must be relative and remain within")
 				require.NoError(t, writer.Close())
 				return

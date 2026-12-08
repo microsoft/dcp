@@ -327,15 +327,36 @@ func (streamer *resourceLogStreamer) followFile(
 		readerOptions.Timestamps, readerOptions.LineNumbers = true, true
 	}
 	source = usvc_io.NewTimestampAwareReader(source, readerOptions)
+	var quiet *resiliency.DebounceLastAction
+	streamer.lock.Lock()
+	// A running container's capture writes its history asynchronously, so a one-shot read can reach the end of the
+	// capture file before the history is complete. It stops once the capture stops growing instead.
+	waitForQuiet := !opts.Follow && session.capture.ContainerID != "" && !session.capture.Complete
+	streamer.lock.Unlock()
+	if waitForQuiet {
+		quiet = resiliency.NewDebounceLastAction(func() {
+			streamer.lock.Lock()
+			quietWriter := session.writer
+			streamer.lock.Unlock()
+			// An earlier quiet period cannot end a read whose follower is not installed; installation re-arms it.
+			if quietWriter != nil {
+				quietWriter.StopFollow()
+			}
+		}, runningCaptureQuietDelay, logs.FollowStreamCancellationDelay)
+		dest = &quietPeriodWriter{Writer: dest, ctx: ctx, quiet: quiet}
+	}
 	writer := usvc_io.NewFollowWriter(ctx, source, dest,
 		usvc_io.WithNoDataStopRetries(3), usvc_io.WithCloseSourceOnCancel())
 	streamer.lock.Lock()
 	session.writer = writer
 	session.captureClosed = captureClosed
 	if session.finishing {
-		if session.capture.Complete && captureClosed != nil {
+		switch {
+		case session.capture.Complete && captureClosed != nil:
 			stopFollowingWhenCaptured(writer, captureClosed)
-		} else {
+		case quiet != nil:
+			quiet.Run(ctx)
+		default:
 			writer.StopFollow()
 		}
 	}
@@ -440,6 +461,21 @@ func (streamer *resourceLogStreamer) Dispose() error {
 		<-session.done
 	}
 	return disposeErrors
+}
+
+// runningCaptureQuietDelay is how long a running container's capture must stop growing before a one-shot read ends.
+const runningCaptureQuietDelay = time.Second
+
+// quietPeriodWriter postpones a one-shot read's end each time output is forwarded.
+type quietPeriodWriter struct {
+	io.Writer
+	ctx   context.Context
+	quiet *resiliency.DebounceLastAction
+}
+
+func (writer *quietPeriodWriter) Write(payload []byte) (int, error) {
+	writer.quiet.Run(writer.ctx)
+	return writer.Writer.Write(payload)
 }
 
 // Stops following once a completed runtime capture has written all output, signalled by its capture file closing.

@@ -930,9 +930,9 @@ func (pco *PodmanCliOrchestrator) CopyFiles(ctx context.Context, options contain
 	if options.Timeout == 0 {
 		options.Timeout = containers.CopyFilesTimeout
 	}
-	_, errBuf, err := pco.runBufferedPodmanCommand(ctx, "CopyFile", cmd, nil, nil, options.Timeout)
+	_, errBuf, err := pco.runBufferedPodmanCommand(ctx, "CopyFiles", cmd, nil, nil, options.Timeout)
 	if err != nil {
-		return errors.Join(err, normalizeCliErrors(errBuf))
+		return errors.Join(err, normalizeCliErrors(errBuf, newContainerNotFoundErrorMatch.MaxObjects(1)))
 	}
 
 	return nil

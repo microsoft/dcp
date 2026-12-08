@@ -803,7 +803,7 @@ func (wco *WslcCliOrchestrator) CopyFiles(ctx context.Context, options container
 	}
 	_, errBuf, runErr := wco.runBufferedWslcCommand(
 		ctx,
-		"CreateFiles",
+		"CopyFiles",
 		cmd,
 		nil,
 		nil,

@@ -342,6 +342,36 @@ func TestCompletedContainerCaptureOneShotReadWaitsForCaptureClose(t *testing.T) 
 	require.Less(t, time.Since(start), logs.FollowStreamCancellationDelay)
 }
 
+// Verifies that a one-shot read of a running container's capture returns output the capture writes after a pause in
+// its history, and ends once the capture stops growing rather than at the first end of the capture file.
+func TestRunningContainerCaptureOneShotReadWaitsForQuietCapture(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	ctx = context.WithValue(ctx, contextdata.HostLifetimeContextKey, ctx)
+	// The gap exceeds the follow reader's retry interval, so the reader reaches the end of the file between lines.
+	streamer := &resourceLogStreamer{
+		sessions: make(map[types.UID]map[uint64]*logSession), source: &delayedLogSource{delay: runningCaptureQuietDelay / 2},
+		captures: logs.NewLogDescriptorSet(ctx, t.TempDir(), logr.Discard()), log: logr.Discard(),
+	}
+	defer func() { require.NoError(t, streamer.Dispose()) }()
+	physical := &apiv2.PhysicalContainer{
+		ObjectMeta: metav1.ObjectMeta{Name: "physical", Namespace: "namespace", UID: "running-one-shot-uid"},
+		Status: apiv2.PhysicalContainerStatus{ContainerID: "runtime-id", Phase: apiv2.PhysicalContainerPhaseRunning,
+			StartedAt: metav1.NowMicro()},
+	}
+	var output bytes.Buffer
+	status, done, streamErr := streamer.StreamLogs(ctx, &output, physical, &apiv2.ResourceLogOptions{}, logr.Discard())
+	require.NoError(t, streamErr)
+	require.Equal(t, logstream.ResourceStreamStatusStreaming, status)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		require.FailNow(t, "one-shot running container log stream did not finish")
+	}
+	require.Equal(t, "delayed-first\ndelayed-second\n", output.String())
+}
+
 // gatedLogSource holds capture startup until released, then writes delayed output like delayedLogSource.
 type gatedLogSource struct {
 	delayedLogSource

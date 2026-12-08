@@ -4483,7 +4483,7 @@ func schema_microsoft_dcp_api_v2_ContainerCopyFileContext(ref common.ReferenceCa
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "ExecutableFiles lists regular files relative to Directory that receive executable permissions in the archive. Paths use forward slashes without \".\" or \"..\" components; source files are not modified.",
+							Description: "ExecutableFiles lists regular files relative to Directory that receive executable permissions in the archive. Paths use forward slashes without \".\" or \"..\" components, must match file names exactly including case, and source files are not modified.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -4625,7 +4625,7 @@ func schema_microsoft_dcp_api_v2_ContainerDebugAdapterConfig(ref common.Referenc
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "ExecutableFiles lists regular files relative to Directory that gain execute permissions when copied into the container. Paths use forward slashes without \".\" or \"..\" components.",
+							Description: "ExecutableFiles lists regular files relative to Directory that gain execute permissions when copied into the container. Paths use forward slashes without \".\" or \"..\" components and must match file names exactly, including case.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -4662,6 +4662,13 @@ func schema_microsoft_dcp_api_v2_ContainerDebugAdapterConfig(ref common.Referenc
 						SchemaProps: spec.SchemaProps{
 							Description: "TCP configures the internal listener for tcp-connect adapters.",
 							Ref:         ref(v2.DebugAdapterTCPConfig{}.OpenAPIModelName()),
+						},
+					},
+					"captureOutput": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CaptureOutput serves the stdout and stderr of an adapter-mode container, whose primary process is the adapter, as the Project's runtime logs. It is off by default because adapter output is not application output; enable it for adapters such as Delve that forward the application's output. A stdio adapter's stdout carries DAP traffic.",
+							Type:        []string{"boolean"},
+							Format:      "",
 						},
 					},
 				},
@@ -8039,6 +8046,13 @@ func schema_microsoft_dcp_api_v2_PhysicalContainerConfig(ref common.ReferenceCal
 					"openStdin": {
 						SchemaProps: spec.SchemaProps{
 							Description: "OpenStdin keeps standard input open without allocating a terminal, so the client that starts the container can attach to it.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"disableLogCapture": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DisableLogCapture stops DCP from capturing and serving the container's stdout and stderr, which are reported as empty completed streams. The container runtime's own log store is unaffected.",
 							Type:        []string{"boolean"},
 							Format:      "",
 						},

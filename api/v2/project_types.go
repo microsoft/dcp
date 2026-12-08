@@ -129,7 +129,7 @@ type ContainerDebugAdapterConfig struct {
 	// Adapters executed in a running container use it as their working directory.
 	ContainerDirectory string `json:"containerDirectory,omitempty"`
 	// ExecutableFiles lists regular files relative to Directory that gain execute permissions when copied into the container.
-	// Paths use forward slashes without "." or ".." components.
+	// Paths use forward slashes without "." or ".." components and must match file names exactly, including case.
 	// +listType=atomic
 	ExecutableFiles []string `json:"executableFiles,omitempty"`
 	// The default UID applied to adapter files copied into the container.
@@ -144,6 +144,10 @@ type ContainerDebugAdapterConfig struct {
 	Umask *fs.FileMode `json:"umask,omitempty"`
 	// TCP configures the internal listener for tcp-connect adapters.
 	TCP *DebugAdapterTCPConfig `json:"tcp,omitempty"`
+	// CaptureOutput serves the stdout and stderr of an adapter-mode container, whose primary process is the adapter, as
+	// the Project's runtime logs. It is off by default because adapter output is not application output; enable it for
+	// adapters such as Delve that forward the application's output. A stdio adapter's stdout carries DAP traffic.
+	CaptureOutput bool `json:"captureOutput,omitempty"`
 }
 
 // DebugAdapterTCPConfig declares the internal container listener, not its runtime-assigned host binding.
