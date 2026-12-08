@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientgorest "k8s.io/client-go/rest"
+	ctrl_cache "sigs.k8s.io/controller-runtime/pkg/cache"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/stretchr/testify/require"
@@ -63,6 +65,16 @@ var (
 	containerOrchestrator            *ctrl_testutil.TestContainerOrchestrator
 	testStateStore                   *statestore.Store
 	testResourceLeaseOwner           process.ProcessHandle
+	// testOutputCleanupQueue is the shared environment's output cleanup queue.
+	testOutputCleanupQueue *resiliency.WorkQueue
+	// testTunnelControlClient is the shared environment's tunnel control client.
+	testTunnelControlClient *ctrl_testutil.TestTunnelControlClient
+	// testSessionFolder is the shared environment's session folder.
+	testSessionFolder string
+	// testLog is the shared environment's logger.
+	testLog logr.Logger
+	// testCache is the shared manager's cache for registering informer event handlers.
+	testCache ctrl_cache.Cache
 )
 
 const pollImmediately = true // Don't wait before polling for the first time
@@ -156,6 +168,11 @@ func TestMain(m *testing.M) {
 	ideRunner = teInfo.TestIdeRunner
 	testStateStore = teInfo.StateStore
 	testResourceLeaseOwner = teInfo.ResourceLeaseOwner
+	testOutputCleanupQueue = teInfo.OutputCleanupQueue
+	testTunnelControlClient = teInfo.TestTunnelControlClient
+	testSessionFolder = teInfo.SessionFolder
+	testLog = teInfo.Log
+	testCache = teInfo.Cache
 
 	networking.EnableStrictMruPortHandling(log)
 

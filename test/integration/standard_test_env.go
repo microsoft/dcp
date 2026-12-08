@@ -51,8 +51,10 @@ type TestEnvironmentInfo struct {
 	OutputCleanupQueue               *resiliency.WorkQueue
 	Log                              logr.Logger
 	SessionFolder                    string
-	afterShutdownLock                sync.Mutex
-	afterShutdown                    []func()
+	// Cache exposes the manager's cache for registering informer event handlers.
+	Cache             ctrl_cache.Cache
+	afterShutdownLock sync.Mutex
+	afterShutdown     []func()
 }
 
 type TestEnvironmentOptions struct {
@@ -716,6 +718,7 @@ func StartTestEnvironmentWithOptions(
 		OutputCleanupQueue:               outputCleanupQueue,
 		Log:                              log,
 		SessionFolder:                    sessionFolder,
+		Cache:                            mgr.GetCache(),
 	}
 	return serverInfo, testEnvironmentInfo, nil
 }

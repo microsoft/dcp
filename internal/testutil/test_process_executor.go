@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	std_slices "slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -31,8 +32,16 @@ type TestProcessExecutor struct {
 	nextPID        int64
 	Executions     []*ProcessExecution
 	AutoExecutions []AutoExecution
+	startBlocks    []*blockedProcessStart
 	m              *sync.RWMutex
 	lifetimeCtx    context.Context
+}
+
+type blockedProcessStart struct {
+	criteria ProcessSearchCriteria
+	started  chan struct{}
+	release  chan struct{}
+	entered  bool
 }
 
 const (
@@ -74,6 +83,29 @@ func (e *TestProcessExecutor) Dispose() {
 	e.Close()
 }
 
+// BlockStartProcess holds matching starts before recording them until released or their context is cancelled.
+// The started channel closes when the first matching call enters; release removes the block and is idempotent.
+func (e *TestProcessExecutor) BlockStartProcess(criteria ProcessSearchCriteria) (started <-chan struct{}, release func()) {
+	criteria.Command = std_slices.Clone(criteria.Command)
+	block := &blockedProcessStart{
+		criteria: criteria,
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	e.m.Lock()
+	e.startBlocks = append(e.startBlocks, block)
+	e.m.Unlock()
+
+	return block.started, sync.OnceFunc(func() {
+		e.m.Lock()
+		e.startBlocks = std_slices.DeleteFunc(e.startBlocks, func(candidate *blockedProcessStart) bool {
+			return candidate == block
+		})
+		e.m.Unlock()
+		close(block.release)
+	})
+}
+
 func (e *TestProcessExecutor) StartProcess(
 	ctx context.Context,
 	cmd *exec.Cmd,
@@ -111,6 +143,31 @@ func (e *TestProcessExecutor) StartProcess(
 		pe.startWaitingChan = make(chan struct{})
 	}
 
+	var matchingBlocks []*blockedProcessStart
+	for _, block := range e.startBlocks {
+		if block.criteria.Matches(&pe) {
+			if !block.entered {
+				close(block.started)
+				block.entered = true
+			}
+			matchingBlocks = append(matchingBlocks, block)
+		}
+	}
+	if len(matchingBlocks) > 0 {
+		e.m.Unlock()
+		for _, block := range matchingBlocks {
+			select {
+			case <-ctx.Done():
+			case <-block.release:
+			}
+		}
+		e.m.Lock()
+		if contextErr := ctx.Err(); contextErr != nil {
+			return process.ProcessHandle{Pid: process.UnknownPID}, nil, fmt.Errorf("could not start process: %w", contextErr)
+		}
+		startTimestamp = time.Now()
+		pe.StartedAt = startTimestamp
+	}
 	e.Executions = append(e.Executions, &pe)
 
 	startWaitingForExit := func() {

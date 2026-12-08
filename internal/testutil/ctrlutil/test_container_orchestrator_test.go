@@ -6,6 +6,7 @@
 package ctrlutil
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -18,8 +19,314 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 
 	"github.com/microsoft/dcp/internal/containers"
+	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
+
+// Verifies that BlockInspectContainer, BlockInspectNetwork, and BlockStopContainers count attempts before
+// blocking by name or ID, allow unrelated operations, and honor cancellation and idempotent release.
+func TestResourceOperationBlocks(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name      string
+		network   bool
+		block     func(*TestContainerOrchestrator, string) func()
+		callCount func(*TestContainerOrchestrator, string) int
+		invoke    func(context.Context, *TestContainerOrchestrator, []string) error
+	}{
+		{
+			name:      "inspect container",
+			block:     (*TestContainerOrchestrator).BlockInspectContainer,
+			callCount: (*TestContainerOrchestrator).InspectContainerCallCount,
+			invoke: func(ctx context.Context, orchestrator *TestContainerOrchestrator, names []string) error {
+				_, inspectErr := orchestrator.InspectContainers(ctx, containers.InspectContainersOptions{Containers: names})
+				return inspectErr
+			},
+		},
+		{
+			name:      "inspect network",
+			network:   true,
+			block:     (*TestContainerOrchestrator).BlockInspectNetwork,
+			callCount: (*TestContainerOrchestrator).InspectNetworkCallCount,
+			invoke: func(ctx context.Context, orchestrator *TestContainerOrchestrator, names []string) error {
+				_, inspectErr := orchestrator.InspectNetworks(ctx, containers.InspectNetworksOptions{Networks: names})
+				return inspectErr
+			},
+		},
+		{
+			name:      "stop container",
+			block:     (*TestContainerOrchestrator).BlockStopContainers,
+			callCount: (*TestContainerOrchestrator).StopContainerCallCount,
+			invoke: func(ctx context.Context, orchestrator *TestContainerOrchestrator, names []string) error {
+				_, stopErr := orchestrator.StopContainers(ctx, containers.StopContainersOptions{Containers: names})
+				return stopErr
+			},
+		},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			for _, identifier := range []string{"name", "ID"} {
+				for _, ending := range []string{"release", "cancel"} {
+					t.Run(identifier+"/"+ending, func(t *testing.T) {
+						t.Parallel()
+						ctx, cancel := testutil.GetTestContext(t, 0)
+						defer cancel()
+						orchestrator, orchestratorErr := NewTestContainerOrchestrator(ctx, logr.Discard(), TcoOptionNone)
+						require.NoError(t, orchestratorErr)
+						defer func() { require.NoError(t, orchestrator.Close()) }()
+						imageID, pullErr := orchestrator.PullImage(ctx, containers.PullImageOptions{Image: "block-image"})
+						require.NoError(t, pullErr)
+
+						resourceIDs := make([]string, 0, 2)
+						for _, name := range []string{"blocked", "unrelated"} {
+							var resourceID string
+							if testCase.network {
+								var createErr error
+								resourceID, createErr = orchestrator.CreateNetwork(ctx, containers.CreateNetworkOptions{Name: name})
+								require.NoError(t, createErr)
+							} else {
+								var runErr error
+								resourceID, runErr = orchestrator.RunContainer(ctx, containers.RunContainerOptions{
+									CreateContainerOptions: containers.CreateContainerOptions{Name: name, Image: imageID},
+								})
+								require.NoError(t, runErr)
+							}
+							resourceIDs = append(resourceIDs, resourceID)
+						}
+						blockedID := resourceIDs[0]
+						blockIdentifier, requestIdentifier := "blocked", blockedID
+						if identifier == "ID" {
+							blockIdentifier, requestIdentifier = blockedID, "blocked"
+						}
+						release := testCase.block(orchestrator, blockIdentifier)
+						operationCtx, cancelOperation := context.WithCancel(ctx)
+						results := make(chan error, 1)
+						var operations sync.WaitGroup
+						defer func() {
+							cancelOperation()
+							release()
+							operations.Wait()
+						}()
+						operations.Go(func() {
+							results <- testCase.invoke(operationCtx, orchestrator, []string{resourceIDs[1], requestIdentifier})
+						})
+						require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(context.Context) (bool, error) {
+							return testCase.callCount(orchestrator, "blocked") == 1, nil
+						}))
+						require.Equal(t, 1, testCase.callCount(orchestrator, blockedID))
+						require.Equal(t, 1, testCase.callCount(orchestrator, "unrelated"))
+						select {
+						case operationErr, ok := <-results:
+							require.True(t, ok)
+							t.Fatalf("operation completed before release: %v", operationErr)
+						default:
+						}
+						require.NoError(t, testCase.invoke(ctx, orchestrator, []string{resourceIDs[1]}))
+						if !testCase.network {
+							beforeStop, inspectBeforeErr := orchestrator.ListContainers(ctx, containers.ListContainersOptions{All: true})
+							require.NoError(t, inspectBeforeErr)
+							for _, container := range beforeStop {
+								if container.Id == blockedID {
+									require.Equal(t, containers.ContainerStatusRunning, container.Status)
+								}
+							}
+						}
+						if ending == "cancel" {
+							cancelOperation()
+						} else {
+							release()
+							release()
+						}
+						select {
+						case operationErr, ok := <-results:
+							require.True(t, ok)
+							if ending == "cancel" {
+								require.ErrorIs(t, operationErr, context.Canceled)
+							} else {
+								require.NoError(t, operationErr)
+							}
+						case <-ctx.Done():
+							t.Fatal(ctx.Err())
+						}
+						if testCase.name == "stop container" {
+							afterStop, inspectAfterErr := orchestrator.InspectContainers(ctx, containers.InspectContainersOptions{Containers: []string{blockedID}})
+							require.NoError(t, inspectAfterErr)
+							require.Len(t, afterStop, 1)
+							expectedStatus := containers.ContainerStatusExited
+							if ending == "cancel" {
+								expectedStatus = containers.ContainerStatusRunning
+							}
+							require.Equal(t, expectedStatus, afterStop[0].Status)
+						}
+						release()
+						release()
+						require.NoError(t, testCase.invoke(ctx, orchestrator, []string{"blocked", blockedID}))
+						require.Equal(t, 2, testCase.callCount(orchestrator, "blocked"))
+						require.Equal(t, 2, testCase.callCount(orchestrator, blockedID))
+					})
+				}
+			}
+		})
+	}
+}
+
+// Verifies that FailInspectContainer persistently omits only the failed container, matches names and IDs,
+// counts failed attempts, supplies a default error, and restores inspection after an idempotent reset.
+func TestFailInspectContainer(t *testing.T) {
+	t.Parallel()
+	for _, identifier := range []string{"name", "ID"} {
+		t.Run(identifier, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := testutil.GetTestContext(t, 0)
+			defer cancel()
+			orchestrator, orchestratorErr := NewTestContainerOrchestrator(ctx, logr.Discard(), TcoOptionNone)
+			require.NoError(t, orchestratorErr)
+			defer func() { require.NoError(t, orchestrator.Close()) }()
+			imageID, pullErr := orchestrator.PullImage(ctx, containers.PullImageOptions{Image: "inspect-failure-image"})
+			require.NoError(t, pullErr)
+			containerID, createErr := orchestrator.CreateContainer(ctx, containers.CreateContainerOptions{Name: "failed", Image: imageID})
+			require.NoError(t, createErr)
+			otherID, createOtherErr := orchestrator.CreateContainer(ctx, containers.CreateContainerOptions{Name: "other", Image: imageID})
+			require.NoError(t, createOtherErr)
+
+			failureIdentifier, requestIdentifier := "failed", containerID
+			if identifier == "ID" {
+				failureIdentifier, requestIdentifier = containerID, "failed"
+			}
+			injectedErr := errors.New("container inspection unavailable")
+			reset := orchestrator.FailInspectContainer(failureIdentifier, injectedErr)
+			defer reset()
+			options := containers.InspectContainersOptions{Containers: []string{requestIdentifier, otherID}}
+			for range 2 {
+				inspected, inspectErr := orchestrator.InspectContainers(ctx, options)
+				require.ErrorIs(t, inspectErr, injectedErr)
+				require.ErrorIs(t, inspectErr, containers.ErrIncomplete)
+				require.NotErrorIs(t, inspectErr, containers.ErrNotFound)
+				require.Len(t, inspected, 1)
+				require.Equal(t, otherID, inspected[0].Id)
+			}
+			require.Equal(t, 2, orchestrator.InspectContainerCallCount("failed"))
+			require.Equal(t, 2, orchestrator.InspectContainerCallCount(containerID))
+			require.Equal(t, 2, orchestrator.InspectContainerCallCount("other"))
+			reset()
+			reset()
+			recovered, recoveryErr := orchestrator.InspectContainers(ctx, options)
+			require.NoError(t, recoveryErr)
+			require.Len(t, recovered, 2)
+			require.Equal(t, 3, orchestrator.InspectContainerCallCount("failed"))
+
+			resetDefault := orchestrator.FailInspectContainer(failureIdentifier, nil)
+			defer resetDefault()
+			_, defaultErr := orchestrator.InspectContainers(ctx, options)
+			require.ErrorContains(t, defaultErr, "simulated container inspection failure")
+			resetDefault()
+			_, retryErr := orchestrator.InspectContainers(ctx, options)
+			require.NoError(t, retryErr)
+		})
+	}
+}
+
+// Verifies that BuildImageOptions observes in-flight and failed builds, preserves all build options,
+// omits live streams, and isolates stored snapshots from input and output mutation.
+func TestBuildImageOptionsSnapshots(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, 0)
+	defer cancel()
+	orchestrator, orchestratorErr := NewTestContainerOrchestrator(ctx, logr.Discard(), TcoOptionNone)
+	require.NoError(t, orchestratorErr)
+	defer func() { require.NoError(t, orchestrator.Close()) }()
+	missing, foundMissing := orchestrator.BuildImageOptions("missing")
+	require.False(t, foundMissing)
+	require.Equal(t, containers.BuildImageOptions{}, missing)
+
+	const tag = "build-snapshot:latest"
+	options := containers.BuildImageOptions{
+		Pull: true,
+		ContainerBuildContext: &containers.ContainerBuildContext{
+			Context: "context", Dockerfile: "Dockerfile", Digest: "digest", Stage: "stage", Platform: "linux/amd64",
+			ContextArchive: &containers.ContainerBuildContextArchive{Source: "archive.tar", SHA256: "hash", RawContents: "contents"},
+			Tags:           []string{tag, "build-snapshot:alias"},
+			Args:           []containers.EnvVar{{Name: "ARG", Value: "value"}},
+			Secrets:        []containers.ContainerBuildSecret{{Type: containers.EnvSecret, ID: "secret", Source: "SECRET", Value: "value"}},
+			Labels:         map[string]string{"label": "value"},
+		},
+		StreamCommandOptions: containers.StreamCommandOptions{
+			StdOutStream: usvc_io.NopWriteCloser(&bytes.Buffer{}),
+			StdErrStream: usvc_io.NopWriteCloser(&bytes.Buffer{}),
+		},
+		TimeoutOption: containers.TimeoutOption{Timeout: time.Minute},
+	}
+	release := orchestrator.BlockBuildImage(tag)
+	results := make(chan error, 1)
+	var builds sync.WaitGroup
+	defer func() {
+		cancel()
+		release()
+		builds.Wait()
+	}()
+	builds.Go(func() { results <- orchestrator.BuildImage(ctx, options) })
+	require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(context.Context) (bool, error) {
+		return orchestrator.BuildImageCallCount(tag) == 1, nil
+	}))
+	snapshot, found := orchestrator.BuildImageOptions(tag)
+	require.True(t, found)
+	expected := options
+	expected.StreamCommandOptions = containers.StreamCommandOptions{}
+	require.Equal(t, expected, snapshot)
+	release()
+	select {
+	case buildErr, ok := <-results:
+		require.True(t, ok)
+		require.NoError(t, buildErr)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	options.Context = "changed context"
+	options.ContextArchive.Source = "changed source"
+	options.Tags[0] = "changed tag"
+	options.Args[0].Value = "changed arg"
+	options.Secrets[0].Value = "changed secret"
+	options.Labels["label"] = "changed label"
+	require.Equal(t, "context", snapshot.Context)
+	require.Equal(t, "archive.tar", snapshot.ContextArchive.Source)
+	require.Equal(t, tag, snapshot.Tags[0])
+	require.Equal(t, "value", snapshot.Args[0].Value)
+	require.Equal(t, "value", snapshot.Secrets[0].Value)
+	require.Equal(t, "value", snapshot.Labels["label"])
+
+	snapshot.Context = "changed snapshot context"
+	snapshot.ContextArchive.RawContents = "changed contents"
+	snapshot.Tags[0] = "changed snapshot tag"
+	snapshot.Args[0].Value = "changed snapshot arg"
+	snapshot.Secrets[0].Value = "changed snapshot secret"
+	snapshot.Labels["label"] = "changed snapshot label"
+	observedAgain, foundAgain := orchestrator.BuildImageOptions("build-snapshot:alias")
+	require.True(t, foundAgain)
+	require.Equal(t, "context", observedAgain.Context)
+	require.Equal(t, "contents", observedAgain.ContextArchive.RawContents)
+	require.Equal(t, tag, observedAgain.Tags[0])
+	require.Equal(t, "value", observedAgain.Args[0].Value)
+	require.Equal(t, "value", observedAgain.Secrets[0].Value)
+	require.Equal(t, "value", observedAgain.Labels["label"])
+	sameTag, foundSameTag := orchestrator.BuildImageOptions(tag)
+	require.True(t, foundSameTag)
+	require.Equal(t, observedAgain, sameTag)
+
+	cancelledCtx, cancelBuild := context.WithCancel(ctx)
+	cancelBuild()
+	latest := containers.BuildImageOptions{
+		IidFile: "unused-iid",
+		ContainerBuildContext: &containers.ContainerBuildContext{
+			Tags: []string{tag}, Stage: "latest",
+		},
+	}
+	require.ErrorIs(t, orchestrator.BuildImage(cancelledCtx, latest), context.Canceled)
+	lastSnapshot, foundLast := orchestrator.BuildImageOptions(tag)
+	require.True(t, foundLast)
+	require.Equal(t, latest, lastSnapshot)
+}
 
 // Verifies that simulated exec leaves input ownership with its caller on completion or cancellation
 // and omits live streams from recorded invocation snapshots.
