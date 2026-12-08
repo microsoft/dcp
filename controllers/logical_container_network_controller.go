@@ -361,7 +361,7 @@ func (r *LogicalContainerNetworkReconciler) createPhysicalContainerNetwork(
 	physical := &apiv2.PhysicalContainerNetwork{
 		ObjectMeta: metav1.ObjectMeta{Name: "logical-" + string(network.UID), Namespace: network.Namespace}, Spec: spec,
 	}
-	InitializePhysicalResourceFinalizers(physical, physicalContainerNetworkFinalizer)
+	AddLogicalPhysicalHoldFinalizer(physical)
 	ownerErr := ctrl.SetControllerReference(network, physical, r.Scheme())
 	if ownerErr != nil {
 		return nil, fmt.Errorf("set physical network owner: %w", ownerErr)

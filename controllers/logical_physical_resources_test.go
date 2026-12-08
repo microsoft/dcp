@@ -49,7 +49,7 @@ func TestCreatePhysicalResourcePreservesCreationFlow(t *testing.T) {
 			existing := desired.DeepCopy()
 			existing.UID = "committed-image"
 			existing.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(owner, apiv2.GroupVersion.WithKind("LogicalContainer"))}
-			InitializePhysicalResourceFinalizers(existing, physicalContainerImageFinalizer)
+			AddLogicalPhysicalHoldFinalizer(existing)
 			builder := fake.NewClientBuilder().WithScheme(scheme)
 			if scenario != "success" {
 				builder = builder.WithObjects(existing)
@@ -63,7 +63,7 @@ func TestCreatePhysicalResourcePreservesCreationFlow(t *testing.T) {
 			var pending unobservedLogicalChildren
 			var uid types.UID
 			validated := false
-			declared, declarationErr := createPhysicalResource(t.Context(), client, reader, owner, desired, physicalContainerImageFinalizer,
+			declared, declarationErr := createPhysicalResource(t.Context(), client, reader, owner, desired,
 				&uid, &pending, func(*apiv2.PhysicalContainerImage) error { validated = true; return nil })
 			require.Equal(t, 1, client.calls)
 			require.Len(t, pending, 1)
@@ -178,16 +178,16 @@ func TestLogicalChildTrackingClonesIndependently(t *testing.T) {
 	}
 }
 
-// Verifies that InitializePhysicalResourceFinalizers preserves existing finalizers without aliasing
-// their storage and installs each required finalizer only once.
-func TestInitializePhysicalResourceFinalizers(t *testing.T) {
+// Verifies that AddLogicalPhysicalHoldFinalizer preserves existing finalizers without aliasing
+// their storage and installs the logical hold finalizer only once.
+func TestAddLogicalPhysicalHoldFinalizer(t *testing.T) {
 	t.Parallel()
 	existing := make([]string, 1, 3)
 	existing[0] = "other.example.com/owner"
 	image := &apiv2.PhysicalContainerImage{ObjectMeta: metav1.ObjectMeta{Finalizers: existing}}
-	InitializePhysicalResourceFinalizers(image, physicalContainerImageFinalizer)
-	InitializePhysicalResourceFinalizers(image, physicalContainerImageFinalizer)
-	require.Equal(t, []string{existing[0], LogicalPhysicalHoldFinalizer, physicalContainerImageFinalizer}, image.Finalizers)
+	AddLogicalPhysicalHoldFinalizer(image)
+	AddLogicalPhysicalHoldFinalizer(image)
+	require.Equal(t, []string{existing[0], LogicalPhysicalHoldFinalizer}, image.Finalizers)
 	require.Equal(t, []string{existing[0], "", ""}, existing[:cap(existing)])
 }
 

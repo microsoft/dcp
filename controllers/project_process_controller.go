@@ -270,7 +270,7 @@ func (r *ProjectProcessReconciler) createProjectProcess(
 		ObjectMeta: metav1.ObjectMeta{Name: projectProcessPhysicalName(resource), Namespace: resource.Namespace},
 		Spec:       projectProcessPhysicalSpec(resource, data),
 	}
-	declared, declarationErr := createPhysicalResource(ctx, r.Client, r.NoCacheClient, resource, physical, physicalProcessFinalizer,
+	declared, declarationErr := createPhysicalResource(ctx, r.Client, r.NoCacheClient, resource, physical,
 		&data.physicalUID, &data.unobservedChildren, nil)
 	if declarationErr == nil && declared != physical {
 		data.adoptPreparedProcess(declared)

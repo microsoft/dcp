@@ -608,7 +608,7 @@ func (r *LogicalContainerReconciler) createPhysicalContainerImage(
 		ObjectMeta: metav1.ObjectMeta{Name: physicalName, Namespace: container.Namespace},
 		Spec:       apiv2.PhysicalContainerImageSpec{Image: container.Spec.Container.Image.DeepCopy()},
 	}
-	return createPhysicalResource(ctx, r.Client, r.NoCacheClient, container, image, physicalContainerImageFinalizer,
+	return createPhysicalResource(ctx, r.Client, r.NoCacheClient, container, image,
 		&data.physicalImageUID, &data.unobservedChildren, func(existing *apiv2.PhysicalContainerImage) error {
 			if !reflect.DeepEqual(existing.Spec, image.Spec) {
 				return fmt.Errorf("physical image %q has a different spec", existing.NamespacedName())
@@ -625,7 +625,7 @@ func (r *LogicalContainerReconciler) createPhysicalContainer(
 		ObjectMeta: metav1.ObjectMeta{Name: "logical-" + string(container.UID), Namespace: container.Namespace},
 		Spec:       spec,
 	}
-	declared, declarationErr := createPhysicalResource(ctx, r.Client, r.NoCacheClient, container, physical, physicalContainerFinalizer,
+	declared, declarationErr := createPhysicalResource(ctx, r.Client, r.NoCacheClient, container, physical,
 		&data.physicalContainerUID, &data.unobservedChildren, nil)
 	if declarationErr == nil && declared != physical {
 		existing := declared

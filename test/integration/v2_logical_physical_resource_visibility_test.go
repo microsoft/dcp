@@ -333,7 +333,7 @@ func TestV2LogicalDeletionConfirmsUnrecordedPhysicalResourcesByName(t *testing.T
 					ObjectMeta: metav1.ObjectMeta{Name: "visible", Namespace: logicalName.Namespace, OwnerReferences: physicalResource.GetOwnerReferences()},
 					Spec:       apiv2.PhysicalProcessSpec{PID: &pid},
 				}
-				controllers.InitializePhysicalResourceFinalizers(visible, apiv2.GroupName+"/physicalprocess-reconciler")
+				controllers.AddLogicalPhysicalHoldFinalizer(visible)
 				require.NoError(t, server.Client.Create(ctx, visible))
 				require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, true, func(context.Context) (bool, error) {
 					return physicalResourceClient.processVisibleLists.Load() > 0, nil

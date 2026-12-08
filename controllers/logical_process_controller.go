@@ -416,7 +416,7 @@ func (r *LogicalProcessReconciler) ensureLogicalPhysicalProcess(
 		if ownerErr != nil {
 			return nil, fmt.Errorf("could not set physical process owner: %w", ownerErr)
 		}
-		InitializePhysicalResourceFinalizers(physical, physicalProcessFinalizer)
+		AddLogicalPhysicalHoldFinalizer(physical)
 		data.unobservedChildren.recordCreateAttempt(physical)
 		createErr := r.Create(ctx, physical)
 		if physical.UID != "" {

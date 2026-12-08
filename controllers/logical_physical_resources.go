@@ -150,10 +150,10 @@ const LogicalPhysicalHoldFinalizer = "usvc-dev.developer.microsoft.com/logical-p
 // validateExisting checks immutable inputs where an earlier committed declaration is not authoritative.
 func createPhysicalResource[T commonapi.ObjectStruct, PT commonapi.PObjectStruct[T]](
 	ctx context.Context, client ctrl_client.Client, reader ctrl_client.Reader, owner ctrl_client.Object,
-	child PT, physicalFinalizer string, expectedUID *types.UID, pending *unobservedLogicalChildren,
+	child PT, expectedUID *types.UID, pending *unobservedLogicalChildren,
 	validateExisting func(PT) error,
 ) (PT, error) {
-	InitializePhysicalResourceFinalizers(child, physicalFinalizer)
+	AddLogicalPhysicalHoldFinalizer(child)
 	if ownerErr := ctrl.SetControllerReference(owner, child, client.Scheme()); ownerErr != nil {
 		return nil, fmt.Errorf("set physical resource owner: %w", ownerErr)
 	}
@@ -189,13 +189,11 @@ func validatePhysicalResourceIdentity(owner, physical ctrl_client.Object, expect
 	return nil
 }
 
-// InitializePhysicalResourceFinalizers installs the logical hold and physical cleanup finalizer at creation.
-func InitializePhysicalResourceFinalizers(obj ctrl_client.Object, physicalFinalizer string) {
+// AddLogicalPhysicalHoldFinalizer installs the logical owner's hold finalizer on a physical resource at creation.
+func AddLogicalPhysicalHoldFinalizer(obj ctrl_client.Object) {
 	finalizers := slices.Clone(obj.GetFinalizers())
-	for _, finalizer := range []string{LogicalPhysicalHoldFinalizer, physicalFinalizer} {
-		if !slices.Contains(finalizers, finalizer) {
-			finalizers = append(finalizers, finalizer)
-		}
+	if !slices.Contains(finalizers, LogicalPhysicalHoldFinalizer) {
+		finalizers = append(finalizers, LogicalPhysicalHoldFinalizer)
 	}
 	obj.SetFinalizers(finalizers)
 }

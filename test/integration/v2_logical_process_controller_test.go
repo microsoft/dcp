@@ -119,11 +119,11 @@ func TestV2LogicalProcessControllerFailsWhenPersistentPhysicalDisappears(t *test
 			case <-ctx.Done():
 				t.Fatal("physical process was not created")
 			}
-			require.Contains(t, physical.Finalizers, controllers.LogicalPhysicalHoldFinalizer)
-			require.Contains(t, physical.Finalizers, apiv2.GroupName+"/physicalprocess-reconciler")
+			require.Equal(t, []string{controllers.LogicalPhysicalHoldFinalizer}, physical.Finalizers)
 			running := waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalProcess) (bool, error) {
 				return current.Status.Phase == apiv2.PhysicalProcessPhaseRunning, nil
 			})
+			require.Contains(t, running.Finalizers, apiv2.GroupName+"/physicalprocess-reconciler")
 			pid, pidErr := process.Int64_ToPidT(*running.Status.PID)
 			require.NoError(t, pidErr)
 			handle := process.NewHandle(pid, running.Status.IdentityTimestamp.Time)
@@ -248,13 +248,13 @@ func TestV2LogicalProcessControllerRecoversCreatedChildBeforeForwardingStop(t *t
 				case <-ctx.Done():
 					t.Fatal("physical creation did not complete")
 				}
-				require.Contains(t, physical.Finalizers, controllers.LogicalPhysicalHoldFinalizer)
-				require.Contains(t, physical.Finalizers, apiv2.GroupName+"/physicalprocess-reconciler")
+				require.Equal(t, []string{controllers.LogicalPhysicalHoldFinalizer}, physical.Finalizers)
 				require.Equal(t, []string{"8080"}, physical.Spec.Process.Args)
 				require.Equal(t, []commonapi.EnvVar{{Name: "PORT", Value: "8080"}}, physical.Spec.Process.Env)
 				running := waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalProcess) (bool, error) {
 					return current.Status.Phase == apiv2.PhysicalProcessPhaseRunning, nil
 				})
+				require.Contains(t, running.Finalizers, apiv2.GroupName+"/physicalprocess-reconciler")
 				require.NoError(t, server.Client.Patch(ctx, logical,
 					ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
 				unblock()

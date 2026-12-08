@@ -271,7 +271,7 @@ func (reconciler *LogicalContainerExecReconciler) ensureLogicalPhysicalContainer
 			data.fail(apiv2.LogicalContainerExecReasonFailedToStart, ownerErr.Error())
 			return noChange
 		}
-		InitializePhysicalResourceFinalizers(physical, physicalContainerExecFinalizer)
+		AddLogicalPhysicalHoldFinalizer(physical)
 		data.unobservedChildren.recordCreateAttempt(physical)
 		createErr := reconciler.Create(ctx, physical)
 		if physical.UID != "" {
