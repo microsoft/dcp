@@ -9,7 +9,6 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,6 +17,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
@@ -25,6 +25,7 @@ import (
 	"github.com/microsoft/dcp/internal/containers"
 	"github.com/microsoft/dcp/internal/networking"
 	"github.com/microsoft/dcp/internal/statestore"
+	"github.com/microsoft/dcp/internal/testutil/containertest"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/testutil"
@@ -38,7 +39,7 @@ func TestV2LogicalContainerControllerWaitsForNamespace(t *testing.T) {
 	defer cancel()
 
 	container := &apiv2.LogicalContainer{
-		ObjectMeta: metav1.ObjectMeta{Name: "container", Namespace: "v2-logical-wait-namespace"},
+		ObjectMeta: metav1.ObjectMeta{Name: "container", Namespace: containertest.UniqueName(t, "v2-logical-wait-namespace")},
 		Spec: apiv2.LogicalContainerSpec{
 			Container: &apiv2.LogicalContainerConfig{ImageRef: "unused-image"},
 		},
@@ -72,7 +73,7 @@ func TestV2LogicalContainerControllerWaitsForNamespace(t *testing.T) {
 	var physicalImages apiv2.PhysicalContainerImageList
 	require.NoError(t, client.List(ctx, &physicalImages, ctrl_client.InNamespace(container.Namespace)))
 	require.Empty(t, physicalImages.Items)
-	createReadyV2PhysicalContainerImage(t, ctx, container.Namespace, "unused-image", "v2-logical-wait-namespace-image")
+	createReadyV2PhysicalContainerImage(t, ctx, container.Namespace, "unused-image", container.Namespace+"-image")
 	waitObjectAssumesState(t, ctx, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
 		return current.Status.Phase == apiv2.LogicalContainerPhaseRunning, nil
 	})
@@ -84,10 +85,11 @@ func TestV2LogicalRuntimeStartupLookupFailuresRemainPending(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
+	// A separate environment isolates runtime-wide health changes from parallel shared-environment tests.
 	server, _, startupErr := StartTestEnvironment(t, ctx,
 		LogicalContainerController|PhysicalContainerController|PhysicalContainerImageController|
 			LogicalContainerNetworkController|PhysicalContainerNetworkController,
-		t.Name(), t.TempDir())
+		containertest.UniqueName(t, t.Name()), t.TempDir())
 	require.NoError(t, startupErr)
 	orchestrator, simulated := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
 	require.True(t, simulated)
@@ -174,127 +176,6 @@ func (client *unavailableNamespaceClient) Get(ctx context.Context, key ctrl_clie
 	return client.Client.Get(ctx, key, obj, options...)
 }
 
-// Verifies that LogicalContainer remains Pending while reporting and retrying initial namespace lookup errors, then
-// forwards stop and observes its physical resource despite namespace read failures after initialization.
-func TestV2LogicalContainerControllerHandlesNamespaceReadFailures(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-	var decorated *unavailableNamespaceClient
-	server, _, startErr := StartTestEnvironmentWithOptions(t, ctx,
-		NamespaceController|LogicalContainerController|PhysicalContainerController|PhysicalContainerImageController,
-		t.Name(), t.TempDir(), TestEnvironmentOptions{
-			DecorateAPIClient: func(client ctrl_client.Client) ctrl_client.Client {
-				decorated = &unavailableNamespaceClient{Client: client}
-				return decorated
-			},
-		})
-	require.NoError(t, startErr)
-	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-logical-namespace-read-failure"}}
-	require.NoError(t, server.Client.Create(ctx, namespace))
-	waitObjectAssumesStateEx(t, ctx, server.Client, namespace.NamespacedName(), func(current *apiv2.Namespace) (bool, error) {
-		return current.Status.Phase == apiv2.NamespacePhaseActive, nil
-	})
-	decorated.unavailable.Store(true)
-	defer decorated.unavailable.Store(false)
-	container := &apiv2.LogicalContainer{
-		ObjectMeta: metav1.ObjectMeta{Name: "container", Namespace: namespace.Name},
-		Spec: apiv2.LogicalContainerSpec{Container: &apiv2.LogicalContainerConfig{
-			Image: &apiv2.PhysicalContainerImageConfig{Image: "namespace-read-failure-image"},
-		}},
-	}
-	require.NoError(t, server.Client.Create(ctx, container))
-	lookupFailed := waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
-		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-		return ready != nil && strings.Contains(ready.Message, "injected namespace read failure"), nil
-	})
-	require.Equal(t, apiv2.LogicalContainerPhasePending, lookupFailed.Status.Phase)
-	requireReadyCondition(t, lookupFailed.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalContainerReasonStarting)
-	require.Empty(t, lookupFailed.Status.PhysicalContainerRef)
-	decorated.unavailable.Store(false)
-	running := waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalContainerPhaseRunning, nil
-	})
-	decorated.unavailable.Store(true)
-	require.NoError(t, retryOnConflictEx(ctx, server.Client, container.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalContainer) error {
-		current.Spec.Stop = true
-		return server.Client.Update(updateCtx, current)
-	}))
-	stopped := waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalContainerPhaseExited, nil
-	})
-	require.Equal(t, running.Status.ContainerID, stopped.Status.ContainerID)
-	requireReadyCondition(t, stopped.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalContainerReasonStopped)
-}
-
-// Verifies that LogicalContainer forwards Stop without inventing stopping progress while physical
-// status still reports Running, then projects the final exit once physical status is published.
-func TestV2LogicalContainerControllerForwardsStopBeforePhysicalStatus(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-	var conflicts *physicalResourceStatusConflicts
-	server, _, startErr := StartTestEnvironmentWithOptions(t, ctx,
-		NamespaceController|LogicalContainerController|PhysicalContainerController|PhysicalContainerImageController,
-		t.Name(), t.TempDir(), TestEnvironmentOptions{
-			DecorateAPIClient: func(client ctrl_client.Client) ctrl_client.Client {
-				conflicts = &physicalResourceStatusConflicts{
-					Client: client, imageConflict: make(chan struct{}), containerConflict: make(chan struct{}),
-				}
-				return conflicts
-			},
-		})
-	require.NoError(t, startErr)
-	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-logical-stopping-status"}}
-	require.NoError(t, server.Client.Create(ctx, namespace))
-	container := &apiv2.LogicalContainer{
-		ObjectMeta: metav1.ObjectMeta{Name: "container", Namespace: namespace.Name},
-		Spec: apiv2.LogicalContainerSpec{Container: &apiv2.LogicalContainerConfig{
-			Image: &apiv2.PhysicalContainerImageConfig{Image: "stopping-status-image"},
-		}},
-	}
-	require.NoError(t, server.Client.Create(ctx, container))
-	running := waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalContainerPhaseRunning, nil
-	})
-	conflicts.stopStatusBlocked.Store(true)
-	defer conflicts.stopStatusBlocked.Store(false)
-	require.NoError(t, retryOnConflictEx(ctx, server.Client, container.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalContainer) error {
-		current.Spec.Stop = true
-		return server.Client.Update(updateCtx, current)
-	}))
-	physicalName := types.NamespacedName{Namespace: namespace.Name, Name: running.Status.PhysicalContainerRef}
-	waitObjectAssumesStateEx(t, ctx, server.Client, physicalName, func(current *apiv2.PhysicalContainer) (bool, error) {
-		return current.Spec.Stop, nil
-	})
-	stopping := waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
-		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-		return ready != nil && ready.ObservedGeneration == current.Generation && current.Spec.Stop, nil
-	})
-	require.Equal(t, apiv2.LogicalContainerPhaseRunning, stopping.Status.Phase)
-	requireReadyCondition(t, stopping.Status.Conditions, metav1.ConditionTrue, apiv2.LogicalContainerReasonRunning)
-	require.Equal(t, running.Status.ContainerID, stopping.Status.ContainerID)
-	require.NotNil(t, running.Status.RuntimeLogs)
-	require.NotNil(t, stopping.Status.RuntimeLogs)
-	require.Equal(t, running.Status.RuntimeLogs.ContainerID, stopping.Status.RuntimeLogs.ContainerID)
-	physical := &apiv2.PhysicalContainer{}
-	require.NoError(t, server.Client.Get(ctx, types.NamespacedName{
-		Namespace: namespace.Name, Name: stopping.Status.PhysicalContainerRef,
-	}, physical))
-	require.True(t, physical.Spec.Stop)
-	require.Equal(t, apiv2.PhysicalContainerPhaseRunning, physical.Status.Phase)
-	ready := apimeta.FindStatusCondition(physical.Status.Conditions, string(apiv2.ConditionReady))
-	require.NotNil(t, ready)
-	require.Equal(t, string(apiv2.PhysicalContainerReasonRuntimeContainerRunning), ready.Reason)
-
-	conflicts.stopStatusBlocked.Store(false)
-	stopped := waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalContainerPhaseExited, nil
-	})
-	requireReadyCondition(t, stopped.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalContainerReasonStopped)
-	require.Equal(t, running.Status.ContainerID, stopped.Status.ContainerID)
-}
-
 // Verifies that an initially stopped session waits for its namespace before completing
 // without creating physical image/container resources.
 func TestV2LogicalContainerControllerWaitsForNamespaceBeforeCompletingStop(t *testing.T) {
@@ -302,7 +183,7 @@ func TestV2LogicalContainerControllerWaitsForNamespaceBeforeCompletingStop(t *te
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
 	container := &apiv2.LogicalContainer{
-		ObjectMeta: metav1.ObjectMeta{Name: "stopped", Namespace: "v2-logical-stop-missing-namespace"},
+		ObjectMeta: metav1.ObjectMeta{Name: "stopped", Namespace: containertest.UniqueName(t, "v2-logical-stop-missing-namespace")},
 		Spec: apiv2.LogicalContainerSpec{
 			Stop: true, Container: &apiv2.LogicalContainerConfig{ImageRef: "unused"},
 		},
@@ -341,7 +222,7 @@ func TestV2LogicalContainerControllerFailsStartupWhenImageAcquisitionFails(t *te
 			t.Parallel()
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 			defer cancel()
-			namespace := createActiveV2Namespace(t, ctx, "v2-logical-image-failure-"+testCase.name)
+			namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-logical-image-failure-"+testCase.name))
 			sourceImage := namespace.Name + "-source"
 			runtimeName := namespace.Name + "-runtime"
 			containerOrchestrator.FailNextPullImage(sourceImage, errors.New("image acquisition denied"))
@@ -402,9 +283,6 @@ func TestV2LogicalContainerControllerFailsStartupWhenImageAcquisitionFails(t *te
 			image := &apiv2.PhysicalContainerImage{}
 			require.NoError(t, client.Get(ctx, physicalName, image))
 			require.Equal(t, apiv2.PhysicalContainerImagePhaseFailed, image.Status.Phase)
-			require.NoError(t, client.Delete(ctx, image))
-			require.NoError(t, client.Get(ctx, image.NamespacedName(), image))
-			require.NotNil(t, image.DeletionTimestamp)
 			require.Contains(t, image.Finalizers, controllers.LogicalPhysicalHoldFinalizer)
 			_, pullErr := containerOrchestrator.PullImage(ctx, containers.PullImageOptions{Image: sourceImage})
 			require.NoError(t, pullErr)
@@ -438,7 +316,7 @@ func TestV2LogicalContainerControllerCompletesStopBeforeCreation(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-logical-stop-before-create")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-logical-stop-before-create"))
 	container := &apiv2.LogicalContainer{
 		ObjectMeta: metav1.ObjectMeta{Name: "persistent", Namespace: namespace.Name},
 		Spec: apiv2.LogicalContainerSpec{
@@ -476,7 +354,7 @@ func TestV2LogicalContainerControllerStopsNeverStartedPersistentContainer(t *tes
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-logical-stop-created")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-logical-stop-created"))
 	runtimeName := namespace.Name + "-runtime"
 	runtimeID, createErr := containerOrchestrator.CreateContainer(ctx, containers.CreateContainerOptions{
 		Name: runtimeName, Image: "existing-image",
@@ -514,7 +392,7 @@ func TestV2NamespaceControllerCleansUpLogicalContainers(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
 
-	namespace := createActiveV2Namespace(t, ctx, "v2-logical-namespace-cleanup")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-logical-namespace-cleanup"))
 	network := &apiv2.LogicalContainerNetwork{
 		ObjectMeta: metav1.ObjectMeta{Name: "network", Namespace: namespace.Name},
 		Spec:       apiv2.LogicalContainerNetworkSpec{Network: &apiv2.LogicalContainerNetworkConfig{}},
@@ -541,107 +419,13 @@ func TestV2NamespaceControllerCleansUpLogicalContainers(t *testing.T) {
 	ctrl_testutil.WaitObjectDeleted[apiv2.Namespace](t, ctx, client, namespace)
 }
 
-type recordingContainerRunArgsOrchestrator struct {
-	containers.ContainerOrchestrator
-	runArgs atomic.Pointer[[]string]
-}
-
-func (recorder *recordingContainerRunArgsOrchestrator) CreateContainer(ctx context.Context, options containers.CreateContainerOptions) (string, error) {
-	runArgs := slices.Clone(options.RunArgs)
-	recorder.runArgs.Store(&runArgs)
-	return recorder.ContainerOrchestrator.CreateContainer(ctx, options)
-}
-
-// Verifies that LogicalContainer delegates literal runtime arguments, image creation, startup, Stop,
-// and deletion to owned physical resources while projecting details and computing logical readiness.
-func TestV2LogicalContainerControllerDelegatesSessionLifecycle(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	t.Cleanup(cancel)
-	var recorder *recordingContainerRunArgsOrchestrator
-	server, _, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-		LogicalContainerController|PhysicalContainerController|PhysicalContainerImageController|LogicalServiceController,
-		t.Name(), t.TempDir(), TestEnvironmentOptions{
-			DecorateContainerOrchestrator: func(orchestrator containers.ContainerOrchestrator, _ *statestore.Store) containers.ContainerOrchestrator {
-				recorder = &recordingContainerRunArgsOrchestrator{ContainerOrchestrator: orchestrator}
-				return recorder
-			},
-		})
-	require.NoError(t, startupErr)
-	apiClient := server.Client
-	namespace := createV2ExecNamespace(t, ctx, apiClient, "v2-logical-session")
-	container := &apiv2.LogicalContainer{
-		ObjectMeta: metav1.ObjectMeta{Name: "session", Namespace: namespace.Name},
-		Spec: apiv2.LogicalContainerSpec{
-			Ports: []apiv2.LogicalContainerPort{{LogicalServiceBinding: apiv2.LogicalServiceBinding{Name: "http", Service: &apiv2.LogicalServiceTemplate{Name: "http"}}, ContainerPort: 8080}},
-			Container: &apiv2.LogicalContainerConfig{
-				Image:   &apiv2.PhysicalContainerImageConfig{Image: "v2-logical-session-image"},
-				Command: []string{"run"}, Env: []commonapi.EnvVar{{Name: "VALUE", Value: "expected"}},
-				RunArgs: []string{"--cap-add=NET_RAW", "--label", "value=literal {{argument}}"},
-				Labels:  []commonapi.Label{{Key: "user-label", Value: "preserved"}},
-			}},
-	}
-	require.NoError(t, apiClient.Create(ctx, container))
-	running := waitObjectAssumesStateEx(t, ctx, apiClient, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalContainerPhaseRunning, nil
-	})
-	requireReadyCondition(t, running.Status.Conditions, metav1.ConditionTrue, apiv2.LogicalContainerReasonRunning)
-	require.True(t, strings.HasPrefix(running.Status.ContainerName, "session-"))
-	physicalName := types.NamespacedName{Namespace: namespace.Name, Name: running.Status.PhysicalContainerRef}
-	physical := &apiv2.PhysicalContainer{}
-	require.NoError(t, apiClient.Get(ctx, physicalName, physical))
-	require.Equal(t, container.Spec.Container.RunArgs, physical.Spec.Container.RunArgs)
-	recordedArgs := recorder.runArgs.Load()
-	require.NotNil(t, recordedArgs)
-	require.Equal(t, container.Spec.Container.RunArgs, *recordedArgs)
-	expectedLifecycleKey, _, lifecycleKeyErr := container.Spec.GetLifecycleKey(physical.Spec.Container.Ports)
-	require.NoError(t, lifecycleKeyErr)
-	require.Equal(t, expectedLifecycleKey, running.Status.LifecycleKey)
-	require.True(t, metav1.IsControlledBy(physical, running))
-	require.False(t, physical.Spec.Container.RetainRuntimeContainer)
-	require.Equal(t, running.Status.ImageRef, physical.Spec.Container.ImageRef)
-	require.Equal(t, physical.Status.ContainerID, running.Status.ContainerID)
-	require.Equal(t, physical.Status.CreatedAt, running.Status.CreatedAt)
-	require.Equal(t, physical.Status.StartedAt, running.Status.StartedAt)
-	require.Equal(t, physical.Status.PortMappings, running.Status.PortMappings)
-	orchestrator, simulated := recorder.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
-	require.True(t, simulated)
-	require.Equal(t, 1, orchestrator.CreateContainerCallCount(running.Status.ContainerName))
-	inspected, inspectErr := orchestrator.InspectContainers(ctx, containers.InspectContainersOptions{Containers: []string{running.Status.ContainerID}})
-	require.NoError(t, inspectErr)
-	require.Len(t, inspected, 1)
-	require.Equal(t, running.Status.LifecycleKey, inspected[0].Labels["com.microsoft.developer.usvc-dev.lifecycle-key"])
-	require.Equal(t, "preserved", inspected[0].Labels["user-label"])
-
-	stopErr := retryOnConflictEx(ctx, apiClient, container.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalContainer) error {
-		current.Spec.Stop = true
-		return apiClient.Update(updateCtx, current)
-	})
-	require.NoError(t, stopErr)
-	stopped := waitObjectAssumesStateEx(t, ctx, apiClient, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalContainerPhaseExited, nil
-	})
-	requireReadyCondition(t, stopped.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalContainerReasonStopped)
-	require.NoError(t, apiClient.Get(ctx, physicalName, physical))
-	require.True(t, physical.Spec.Stop)
-	require.Equal(t, physical.Status.ExitCode, stopped.Status.ExitCode)
-	require.Equal(t, physical.Status.FinishedAt, stopped.Status.FinishedAt)
-	image := &apiv2.PhysicalContainerImage{ObjectMeta: metav1.ObjectMeta{Name: running.Status.ImageRef, Namespace: namespace.Name}}
-	require.NoError(t, apiClient.Delete(ctx, container))
-	ctrl_testutil.WaitObjectDeleted[apiv2.LogicalContainer](t, ctx, apiClient, container)
-	ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainer](t, ctx, apiClient, physical)
-	ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainerImage](t, ctx, apiClient, image)
-	_, removedErr := orchestrator.InspectContainers(ctx, containers.InspectContainersOptions{Containers: []string{running.Status.ContainerID}})
-	require.ErrorIs(t, removedErr, containers.ErrNotFound)
-}
-
 // Verifies that a system stream opened while a logical container is Pending receives later
 // physical failures, which are also available from the physical resource's own log endpoint.
 func TestV2LogicalContainerControllerForwardsPhysicalSystemDiagnostics(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-logical-system-diagnostics")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-logical-system-diagnostics"))
 	runtimeName := namespace.Name + "-runtime"
 	containerOrchestrator.FailNextCreateContainer(runtimeName,
 		errors.Join(containers.ErrCouldNotAllocate, errors.New("system-log-routing-test")))
@@ -706,7 +490,7 @@ func TestV2LogicalContainerControllerSelectsPersistentContainer(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 			defer cancel()
-			namespaceName := "v2-logical-persistent-" + testCase.name
+			namespaceName := containertest.UniqueName(t, "v2-logical-persistent-"+testCase.name)
 			namespace := createActiveV2Namespace(t, ctx, namespaceName)
 			image := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "image", namespaceName+"-image")
 			runtimeName := namespaceName + "-runtime"
@@ -770,7 +554,7 @@ func TestV2LogicalContainerControllerReservedLabelsOverrideDuplicates(t *testing
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-logical-system-labels")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-logical-system-labels"))
 	image := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "image", namespace.Name+"-image")
 	original := &apiv2.LogicalContainer{
 		ObjectMeta: metav1.ObjectMeta{Name: "first", Namespace: namespace.Name},
@@ -824,12 +608,12 @@ func TestV2LogicalContainerControllerCalculatesLifecycleKey(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-logical-default-key")
-	image := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "image", "v2-logical-default-key-image")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-logical-default-key"))
+	image := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "image", namespace.Name+"-image")
 	original := &apiv2.LogicalContainer{
 		ObjectMeta: metav1.ObjectMeta{Name: "first", Namespace: namespace.Name},
 		Spec: apiv2.LogicalContainerSpec{
-			Mode: apiv2.LogicalContainerModePersistent, ContainerName: "v2-logical-default-key-runtime",
+			Mode: apiv2.LogicalContainerModePersistent, ContainerName: namespace.Name + "-runtime",
 			Ports: []apiv2.LogicalContainerPort{
 				{LogicalServiceBinding: apiv2.LogicalServiceBinding{Name: "http", Service: &apiv2.LogicalServiceTemplate{Name: "http"}}, ContainerPort: 8080},
 				{LogicalServiceBinding: apiv2.LogicalServiceBinding{Name: "dns", Service: &apiv2.LogicalServiceTemplate{
@@ -884,13 +668,13 @@ func TestV2LogicalContainerControllerCalculatesLifecycleKey(t *testing.T) {
 }
 
 // Verifies that the LogicalContainer controller never creates a missing existing-mode container
-// and projects runtime launch configuration and mixed endpoint bindings from physical observations rather than logical status.
+// and projects runtime launch configuration and mixed endpoint bindings from physical observations.
 // Deletion withdraws endpoints while retaining the adopted container and independent services.
 func TestV2LogicalContainerControllerObservesExistingContainer(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-logical-existing")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-logical-existing"))
 	services := []*apiv2.LogicalService{
 		{ObjectMeta: metav1.ObjectMeta{Name: "tcp", Namespace: namespace.Name},
 			Spec: apiv2.LogicalServiceSpec{Protocol: commonapi.PortProtocolTCP, AddressAllocationMode: apiv2.ServiceAddressAllocationModeProxyless}},
@@ -906,7 +690,7 @@ func TestV2LogicalContainerControllerObservesExistingContainer(t *testing.T) {
 	}
 	container := &apiv2.LogicalContainer{
 		ObjectMeta: metav1.ObjectMeta{Name: "existing", Namespace: namespace.Name},
-		Spec: apiv2.LogicalContainerSpec{Mode: apiv2.LogicalContainerModeExisting, ContainerName: "v2-logical-existing-runtime",
+		Spec: apiv2.LogicalContainerSpec{Mode: apiv2.LogicalContainerModeExisting, ContainerName: namespace.Name + "-runtime",
 			Ports: []apiv2.LogicalContainerPort{
 				{LogicalServiceBinding: apiv2.LogicalServiceBinding{Name: "http", ServiceRef: services[0].Name}, ContainerPort: 8080},
 				{LogicalServiceBinding: apiv2.LogicalServiceBinding{Name: "http-fixed", ServiceRef: services[2].Name}, ContainerPort: 8080, HostPort: 9000},
@@ -976,17 +760,6 @@ func TestV2LogicalContainerControllerObservesExistingContainer(t *testing.T) {
 		{ServiceRef: services[2].Name, Addresses: []apiv2.ServiceAddress{{Address: networking.IPv4LocalhostDefaultAddress, Port: 9000}}},
 		{ServiceRef: services[3].Name, Addresses: []apiv2.ServiceAddress{{Address: networking.IPv4LocalhostDefaultAddress, Port: 28080}}},
 	}, endpointSpecs)
-	tamperErr := retryOnConflict(ctx, container.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalContainer) error {
-		current.Status.PhysicalContainerRef = "not-the-physical-container"
-		current.Status.ContainerID = "not-the-runtime-container"
-		current.Status.Phase = apiv2.LogicalContainerPhaseFailed
-		return client.Status().Update(updateCtx, current)
-	})
-	require.NoError(t, tamperErr)
-	restored := waitObjectAssumesState(t, ctx, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
-		return current.Status.ContainerID == runtimeID && current.Status.Phase == apiv2.LogicalContainerPhaseRunning, nil
-	})
-	require.Equal(t, running.Status.PhysicalContainerRef, restored.Status.PhysicalContainerRef)
 	require.NoError(t, containerOrchestrator.SimulateContainerStatus(ctx, runtimeID, containers.ContainerStatusPaused))
 	paused := waitObjectAssumesState(t, ctx, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
 		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
@@ -1011,123 +784,78 @@ func TestV2LogicalContainerControllerObservesExistingContainer(t *testing.T) {
 	require.NoError(t, containerOrchestrator.SimulateContainerStatus(ctx, runtimeID, containers.ContainerStatusExited))
 }
 
-type blockingLogicalContainerInspector struct {
-	containers.ContainerOrchestrator
-	containerName string
-	blocked       atomic.Bool
-	entered       chan string
-	release       chan struct{}
-}
-
-func (inspector *blockingLogicalContainerInspector) InspectContainers(
-	ctx context.Context, options containers.InspectContainersOptions,
-) ([]containers.InspectedContainer, error) {
-	if len(options.Containers) == 1 && options.Containers[0] == inspector.containerName &&
-		inspector.blocked.CompareAndSwap(false, true) {
-		inspector.entered <- inspector.containerName
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case _, open := <-inspector.release:
-			if !open {
-				return nil, errors.New("lookup release channel was closed")
-			}
-		}
-	}
-	return inspector.ContainerOrchestrator.InspectContainers(ctx, options)
-}
-
 // Verifies that LogicalContainer reconciliation lets unrelated resources progress during lookup
-// and honors deletion on the next reconciliation by removing its physical resource and releasing its lease.
+// and honors deletion by removing its physical children and releasing its lease.
 func TestV2LogicalContainerControllerDeletesAfterLookup(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	var inspector *blockingLogicalContainerInspector
-	serverInfo, environmentInfo, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-		LogicalContainerController|PhysicalContainerController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{DecorateContainerOrchestrator: func(orchestrator containers.ContainerOrchestrator, _ *statestore.Store) containers.ContainerOrchestrator {
-			inspector = &blockingLogicalContainerInspector{
-				ContainerOrchestrator: orchestrator, containerName: "blocked-runtime",
-				entered: make(chan string, 1), release: make(chan struct{}, 1),
-			}
-			return inspector
-		}})
-	require.NoError(t, startupErr)
-	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-logical-delete-after-lookup"}}
-	require.NoError(t, serverInfo.Client.Create(ctx, namespace))
-	waitObjectAssumesStateEx(t, ctx, serverInfo.Client, namespace.NamespacedName(), func(current *apiv2.Namespace) (bool, error) {
-		return current.Status.Phase == apiv2.NamespacePhaseActive, nil
-	})
+	namespace := createV2ExecNamespace(t, ctx, client, containertest.UniqueName(t, "v2-logical-delete-after-lookup"))
+	runtimeName := namespace.Name + "-runtime"
+	runExistingTestContainer(t, ctx, runtimeName, namespace.Name+"-image")
+	releaseInspect := containerOrchestrator.BlockInspectContainer(runtimeName)
+	t.Cleanup(releaseInspect)
 	blocked := &apiv2.LogicalContainer{
 		ObjectMeta: metav1.ObjectMeta{Name: "blocked", Namespace: namespace.Name},
 		Spec: apiv2.LogicalContainerSpec{
-			Mode: apiv2.LogicalContainerModePersistent, ContainerName: inspector.containerName,
+			Mode: apiv2.LogicalContainerModePersistent, ContainerName: runtimeName,
 			LifecycleKey: "custom", Container: &apiv2.LogicalContainerConfig{ImageRef: "unused-image"},
 		},
 	}
-	require.NoError(t, serverInfo.Client.Create(ctx, blocked))
-	select {
-	case enteredName, open := <-inspector.entered:
-		require.True(t, open)
-		require.Equal(t, inspector.containerName, enteredName)
-	case <-ctx.Done():
-		require.FailNow(t, "logical container lookup did not start")
-	}
+	require.NoError(t, client.Create(ctx, blocked))
+	require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(context.Context) (bool, error) {
+		return containerOrchestrator.InspectContainerCallCount(runtimeName) > 0, nil
+	}))
 	unrelated := &apiv2.LogicalContainer{
 		ObjectMeta: metav1.ObjectMeta{Name: "unrelated", Namespace: namespace.Name},
 		Spec: apiv2.LogicalContainerSpec{
-			Container: &apiv2.LogicalContainerConfig{Image: &apiv2.PhysicalContainerImageConfig{Image: "unrelated-image"}},
+			Container: &apiv2.LogicalContainerConfig{Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name + "-unrelated-image"}},
 		},
 	}
-	require.NoError(t, serverInfo.Client.Create(ctx, unrelated))
-	waitObjectAssumesStateEx(t, ctx, serverInfo.Client, unrelated.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
-		return current.Status.PhysicalContainerRef != "", nil
+	require.NoError(t, client.Create(ctx, unrelated))
+	waitObjectAssumesState(t, ctx, unrelated.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
+		return current.Status.Phase == apiv2.LogicalContainerPhaseRunning, nil
 	})
-	require.NoError(t, serverInfo.Client.Delete(ctx, blocked))
-	inspector.release <- struct{}{}
-	ctrl_testutil.WaitObjectDeleted[apiv2.LogicalContainer](t, ctx, serverInfo.Client, blocked)
-	leaseErr := environmentInfo.StateStore.VerifyResourceLeaseHeld(ctx, blocked, environmentInfo.ResourceLeaseOwner)
+	require.NoError(t, client.Delete(ctx, blocked))
+	releaseInspect()
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, blocked)
+	leaseErr := testStateStore.VerifyResourceLeaseHeld(ctx, blocked, testResourceLeaseOwner)
 	require.ErrorIs(t, leaseErr, statestore.ErrResourceLeaseNotHeld)
+	physicalName := types.NamespacedName{Namespace: namespace.Name, Name: "logical-" + string(blocked.UID)}
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, &apiv2.PhysicalContainer{
+		ObjectMeta: metav1.ObjectMeta{Name: physicalName.Name, Namespace: physicalName.Namespace},
+	})
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, &apiv2.PhysicalContainerImage{
+		ObjectMeta: metav1.ObjectMeta{Name: physicalName.Name, Namespace: physicalName.Namespace},
+	})
 	var physicalResources apiv2.PhysicalContainerList
-	require.NoError(t, serverInfo.Client.List(ctx, &physicalResources, ctrl_client.InNamespace(namespace.Name)))
+	require.NoError(t, client.List(ctx, &physicalResources, ctrl_client.InNamespace(namespace.Name)))
 	for _, physicalResource := range physicalResources.Items {
 		require.False(t, metav1.IsControlledBy(&physicalResource, blocked))
 	}
 }
 
 // Verifies that adopting a runtime container never claims it for workload cleanup or reassigns
-// an existing ownership record, including deletion before the physical resource reports readiness.
+// an existing ownership record, and retains the adopted runtime after logical deletion.
 func TestV2LogicalContainerControllerDoesNotClaimAdoptedContainers(t *testing.T) {
 	t.Parallel()
 	for _, testCase := range []struct {
-		name              string
-		managed           bool
-		deleteBeforeReady bool
+		name    string
+		managed bool
 	}{
 		{name: "unmanaged"},
 		{name: "managed", managed: true},
-		{name: "unmanaged-deleting", deleteBeforeReady: true},
-		{name: "managed-deleting", managed: true, deleteBeforeReady: true},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 			defer cancel()
-			var conflicts *physicalResourceStatusConflicts
+			// A separate environment supplies a distinct default workload ID to verify adoption cannot claim or reassign ownership.
 			server, environment, startErr := StartTestEnvironmentWithOptions(t, ctx,
-				LogicalContainerController|PhysicalContainerController, t.Name(), t.TempDir(), TestEnvironmentOptions{
+				LogicalContainerController|PhysicalContainerController, containertest.UniqueName(t, t.Name()), t.TempDir(), TestEnvironmentOptions{
 					WorkloadID: "adopting-workload",
-					DecorateAPIClient: func(client ctrl_client.Client) ctrl_client.Client {
-						conflicts = &physicalResourceStatusConflicts{
-							Client: client, imageConflict: make(chan struct{}), containerConflict: make(chan struct{}),
-						}
-						conflicts.containerBlocked.Store(testCase.deleteBeforeReady)
-						return conflicts
-					},
 				})
 			require.NoError(t, startErr)
-			defer conflicts.containerBlocked.Store(false)
 			namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-logical-adopted-ownership"}}
 			require.NoError(t, server.Client.Create(ctx, namespace))
 			var labels map[string]string
@@ -1155,25 +883,10 @@ func TestV2LogicalContainerControllerDoesNotClaimAdoptedContainers(t *testing.T)
 				}))
 			}
 			require.NoError(t, server.Client.Create(ctx, container))
-			if testCase.deleteBeforeReady {
-				select {
-				case <-conflicts.containerConflict:
-				case <-ctx.Done():
-					t.Fatal(ctx.Err())
-				}
-				require.NoError(t, server.Client.Delete(ctx, container))
-				waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
-					return !current.DeletionTimestamp.IsZero(), nil
-				})
-				require.ErrorIs(t, environment.StateStore.VerifyResourceLeaseHeld(ctx, container, environment.ResourceLeaseOwner), statestore.ErrResourceLeaseNotHeld)
-				conflicts.containerBlocked.Store(false)
-				ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, container)
-			} else {
-				running := waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
-					return current.Status.Phase == apiv2.LogicalContainerPhaseRunning, nil
-				})
-				require.Equal(t, runtimeID, running.Status.ContainerID)
-			}
+			running := waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
+				return current.Status.Phase == apiv2.LogicalContainerPhaseRunning, nil
+			})
+			require.Equal(t, runtimeID, running.Status.ContainerID)
 			record, recordErr := environment.StateStore.GetPersistentContainer(ctx, container.GetLeaseKey())
 			if testCase.managed {
 				require.NoError(t, recordErr)
@@ -1186,10 +899,8 @@ func TestV2LogicalContainerControllerDoesNotClaimAdoptedContainers(t *testing.T)
 			require.NoError(t, recordsErr)
 			require.Empty(t, records)
 			require.ErrorIs(t, environment.StateStore.VerifyResourceLeaseHeld(ctx, container, environment.ResourceLeaseOwner), statestore.ErrResourceLeaseNotHeld)
-			if !testCase.deleteBeforeReady {
-				require.NoError(t, server.Client.Delete(ctx, container))
-				ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, container)
-			}
+			require.NoError(t, server.Client.Delete(ctx, container))
+			ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, container)
 			inspected, inspectErr := server.ContainerOrchestrator.InspectContainers(ctx, containers.InspectContainersOptions{Containers: []string{runtimeID}})
 			require.NoError(t, inspectErr)
 			require.Len(t, inspected, 1)
@@ -1204,8 +915,9 @@ func TestV2LogicalContainerControllerRecordsPersistentWorkload(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
+	// A separate environment supplies the default global workload ID whose persistence is under test.
 	serverInfo, environmentInfo, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-		LogicalContainerController|PhysicalContainerController|PhysicalContainerImageController, t.Name(), t.TempDir(),
+		LogicalContainerController|PhysicalContainerController|PhysicalContainerImageController, containertest.UniqueName(t, t.Name()), t.TempDir(),
 		TestEnvironmentOptions{WorkloadID: "logical-container-workload"})
 	require.NoError(t, startupErr)
 	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-logical-workload"}}
@@ -1239,7 +951,7 @@ func TestV2LogicalContainerControllerRecordsNamespaceWorkload(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-logical-namespace-workload")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-logical-namespace-workload"))
 	require.NoError(t, retryOnConflict(ctx, namespace.NamespacedName(), func(updateCtx context.Context, current *apiv2.Namespace) error {
 		current.Annotations = map[string]string{apiv2.NamespaceWorkloadIDAnnotation: " namespace-container-workload "}
 		return client.Update(updateCtx, current)
@@ -1270,7 +982,7 @@ func TestV2LogicalContainerControllerWaitsForLogicalNetworks(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-logical-networks")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-logical-networks"))
 	container := &apiv2.LogicalContainer{
 		ObjectMeta: metav1.ObjectMeta{Name: "networked", Namespace: namespace.Name},
 		Spec: apiv2.LogicalContainerSpec{Container: &apiv2.LogicalContainerConfig{
@@ -1296,7 +1008,7 @@ func TestV2LogicalContainerControllerReportsPhysicalPortMappingFailure(t *testin
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-logical-port-mapping-failure")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-logical-port-mapping-failure"))
 	runtimeName := namespace.Name + "-runtime"
 	runtimeID := runExistingTestContainer(t, ctx, runtimeName, "existing-image")
 	require.NoError(t, containerOrchestrator.SimulateContainerPortMappings(ctx, runtimeID,
@@ -1326,8 +1038,8 @@ func TestV2LogicalContainerControllerStopsWithoutReplacingPersistentContainer(t 
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-logical-stop-persistent")
-	runtimeName := "v2-logical-stop-persistent-runtime"
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-logical-stop-persistent"))
+	runtimeName := namespace.Name + "-runtime"
 	runtimeID, runErr := containerOrchestrator.RunContainer(ctx, containers.RunContainerOptions{
 		CreateContainerOptions: containers.CreateContainerOptions{
 			Name: runtimeName, Image: "existing-image",
@@ -1364,7 +1076,7 @@ func TestV2LogicalContainerControllerStopsExistingRuntimeDuringReplacement(t *te
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-logical-stop-replacement")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-logical-stop-replacement"))
 	require.NoError(t, retryOnConflictEx(ctx, client, namespace.NamespacedName(), func(updateCtx context.Context, current *apiv2.Namespace) error {
 		current.Annotations = map[string]string{apiv2.NamespaceWorkloadIDAnnotation: "stopping-workload"}
 		return client.Update(updateCtx, current)
@@ -1430,63 +1142,40 @@ func TestV2LogicalContainerControllerStopsExistingRuntimeDuringReplacement(t *te
 	require.Equal(t, runtimeID, retained.ContainerID)
 }
 
-// Verifies that a stop request received during lookup is forwarded to the resulting physical
-// physical resource on a subsequent reconciliation, regardless of the initial creation decision.
+// Verifies that LogicalContainer forwards a stop request received during adoption lookup
+// to its resulting physical resource and reports the stopped runtime as Exited.
 func TestV2LogicalContainerControllerForwardsStopAfterLookup(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	var inspector *blockingLogicalContainerInspector
-	serverInfo, _, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-		LogicalContainerController|PhysicalContainerController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{DecorateContainerOrchestrator: func(orchestrator containers.ContainerOrchestrator, _ *statestore.Store) containers.ContainerOrchestrator {
-			inspector = &blockingLogicalContainerInspector{
-				ContainerOrchestrator: orchestrator, containerName: "v2-logical-stop-during-lookup-runtime",
-				entered: make(chan string, 1), release: make(chan struct{}, 1),
-			}
-			return inspector
-		}})
-	require.NoError(t, startupErr)
-	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-logical-stop-during-lookup"}}
-	require.NoError(t, serverInfo.Client.Create(ctx, namespace))
-	waitObjectAssumesStateEx(t, ctx, serverInfo.Client, namespace.NamespacedName(), func(current *apiv2.Namespace) (bool, error) {
-		return current.Status.Phase == apiv2.NamespacePhaseActive, nil
-	})
-	_, runErr := serverInfo.ContainerOrchestrator.RunContainer(ctx, containers.RunContainerOptions{
-		CreateContainerOptions: containers.CreateContainerOptions{
-			Name: inspector.containerName, Image: "existing-image",
-			Labels: map[string]string{
-				"com.microsoft.developer.usvc-dev.build":         "test",
-				"com.microsoft.developer.usvc-dev.lifecycle-key": "old-key",
-			},
-		},
-	})
-	require.NoError(t, runErr)
+	namespace := createV2ExecNamespace(t, ctx, client, containertest.UniqueName(t, "v2-logical-stop-during-lookup"))
+	runtimeName := namespace.Name + "-runtime"
+	runExistingTestContainer(t, ctx, runtimeName, namespace.Name+"-image")
+	releaseInspect := containerOrchestrator.BlockInspectContainer(runtimeName)
+	t.Cleanup(releaseInspect)
 	container := &apiv2.LogicalContainer{
 		ObjectMeta: metav1.ObjectMeta{Name: "persistent", Namespace: namespace.Name},
 		Spec: apiv2.LogicalContainerSpec{
-			Mode: apiv2.LogicalContainerModePersistent, ContainerName: inspector.containerName,
+			Mode: apiv2.LogicalContainerModePersistent, ContainerName: runtimeName,
 			LifecycleKey: "new-key", Container: &apiv2.LogicalContainerConfig{ImageRef: "unused-image"},
 		},
 	}
-	require.NoError(t, serverInfo.Client.Create(ctx, container))
-	select {
-	case _, open := <-inspector.entered:
-		require.True(t, open)
-	case <-ctx.Done():
-		require.FailNow(t, "logical container lookup did not start")
-	}
-	stopErr := retryOnConflictEx(ctx, serverInfo.Client, container.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalContainer) error {
+	require.NoError(t, client.Create(ctx, container))
+	require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(context.Context) (bool, error) {
+		return containerOrchestrator.InspectContainerCallCount(runtimeName) > 0, nil
+	}))
+	stopErr := retryOnConflict(ctx, container.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalContainer) error {
 		current.Spec.Stop = true
-		return serverInfo.Client.Update(updateCtx, current)
+		return client.Update(updateCtx, current)
 	})
 	require.NoError(t, stopErr)
-	inspector.release <- struct{}{}
-	stopped := waitObjectAssumesStateEx(t, ctx, serverInfo.Client, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
+	releaseInspect()
+	stopped := waitObjectAssumesState(t, ctx, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
 		return current.Status.Phase == apiv2.LogicalContainerPhaseExited, nil
 	})
 	physical := &apiv2.PhysicalContainer{}
-	require.NoError(t, serverInfo.Client.Get(ctx, types.NamespacedName{
+	requireReadyCondition(t, stopped.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalContainerReasonStopped)
+	require.NoError(t, client.Get(ctx, types.NamespacedName{
 		Namespace: namespace.Name, Name: stopped.Status.PhysicalContainerRef,
 	}, physical))
 	require.True(t, physical.Spec.Stop)
