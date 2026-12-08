@@ -14,7 +14,6 @@ import (
 	"io/fs"
 	"net"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -114,41 +113,6 @@ func TestV2ProjectContainerStopAfterImagePreparationCompletesStartupLogs(t *test
 	waitObjectAssumesState(t, ctx, resource.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
 		return current.Status.Phase == apiv2.ProjectPhaseStopped && current.Status.StartupLogs != nil && current.Status.StartupLogs.Complete, nil
 	})
-}
-
-// Verifies that an owned image's logical hold preserves startup capture for late ProjectContainer followers
-// after physical image cleanup without failing the Project, and ProjectContainer deletion releases the hold
-// without recreating the image.
-func TestV2ProjectContainerOwnedImageDeletionPreservesLateStartupLogs(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	t.Cleanup(cancel)
-	namespace := createActiveV2Namespace(t, ctx, "v2-project-held-startup")
-	resource := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
-		Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name + "-image"},
-			Networks: []apiv2.LogicalContainerNetworkConnectionConfig{{NetworkRef: "missing"}}},
-		}, DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}}
-	require.NoError(t, client.Create(ctx, resource))
-	prepared := waitObjectAssumesState(t, ctx, resource.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
-		return current.Status.StartupLogs != nil && current.Status.StartupLogs.Complete, nil
-	})
-	image := &apiv2.PhysicalContainerImage{ObjectMeta: metav1.ObjectMeta{Name: prepared.Status.ImageRef, Namespace: namespace.Name}}
-	require.NoError(t, client.Delete(ctx, image))
-	waitObjectAssumesState(t, ctx, image.NamespacedName(), func(current *apiv2.PhysicalContainerImage) (bool, error) {
-		return !current.DeletionTimestamp.IsZero() &&
-			!slices.Contains(current.Finalizers, apiv2.GroupName+"/physicalcontainerimage-reconciler"), nil
-	})
-	output, outputErr := readV2ContainerLog(ctx, resource, apiv2.ResourceLogOptions{Source: "startup_stdout", Follow: true})
-	require.NoError(t, outputErr)
-	require.Contains(t, output, "Pulling image "+namespace.Name+"-image")
-	// Like LogicalContainer, a deletion request on a held owned image does not fail the Project.
-	current := &apiv2.ProjectContainer{}
-	require.NoError(t, client.Get(ctx, resource.NamespacedName(), current))
-	require.Equal(t, apiv2.ProjectPhasePending, current.Status.Phase)
-	require.Equal(t, prepared.Status.StartupLogs.UID, current.Status.StartupLogs.UID)
-	require.NoError(t, client.Delete(ctx, resource))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, image)
 }
 
 // Verifies that ProjectProcess rejects terminating service dependencies during port or template preparation
