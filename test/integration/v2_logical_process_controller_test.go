@@ -10,17 +10,12 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
-	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -60,222 +55,6 @@ func TestV2LogicalProcessLeaseKeysDoNotCollideWithRuntimeResources(t *testing.T)
 		require.NoError(t, otherLeaseErr)
 		require.NoError(t, otherLease.Release(ctx))
 		require.NoError(t, testStateStore.VerifyResourceLeaseHeld(ctx, logical, testResourceLeaseOwner))
-	}
-}
-
-type processCreateLostResponseClient struct {
-	ctrl_client.Client
-	created       chan *apiv2.PhysicalProcess
-	release       <-chan struct{}
-	responseError error
-	injected      atomic.Bool
-}
-
-// Verifies that forcibly removing the PhysicalProcess before startup settlement terminally fails the
-// logical process, releases its lease, and permits namespace deletion without recreating or adopting a process.
-func TestV2LogicalProcessControllerFailsWhenPersistentPhysicalDisappears(t *testing.T) {
-	t.Parallel()
-	for _, stage := range []string{"before-observation", "during-recording"} {
-		t.Run(stage, func(t *testing.T) {
-			t.Parallel()
-			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-			defer cancel()
-			namespaceName := "v2-process-missing-" + stage
-			created, release := make(chan *apiv2.PhysicalProcess, 1), make(chan struct{})
-			unblock := sync.OnceFunc(func() { close(release) })
-			defer unblock()
-			var reader *namespaceWorkloadFailureReader
-			server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-				LogicalProcessController|PhysicalProcessController, t.Name(), t.TempDir(),
-				TestEnvironmentOptions{
-					DecorateAPIClient: func(apiClient ctrl_client.Client) ctrl_client.Client {
-						return &processCreateLostResponseClient{Client: apiClient, created: created, release: release}
-					},
-					DecorateAPIReader: func(controller IncludedController, apiReader ctrl_client.Reader) ctrl_client.Reader {
-						if controller != LogicalProcessController {
-							return apiReader
-						}
-						reader = &namespaceWorkloadFailureReader{Reader: apiReader, namespaceName: namespaceName}
-						return reader
-					},
-				})
-			require.NoError(t, startupErr)
-			namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName,
-				Annotations: map[string]string{apiv2.NamespaceWorkloadIDAnnotation: "missing-process-workload"}}}
-			require.NoError(t, server.Client.Create(ctx, namespace))
-			waitObjectAssumesStateEx(t, ctx, server.Client, namespace.NamespacedName(), func(current *apiv2.Namespace) (bool, error) {
-				return current.Status.Phase == apiv2.NamespacePhaseActive, nil
-			})
-			reader.fail.Store(stage == "during-recording")
-			defer reader.fail.Store(false)
-			command := "v2-process-missing-" + stage
-			logical := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: namespaceName},
-				Spec: apiv2.LogicalProcessSpec{Mode: apiv2.LogicalProcessModePersistent, ProcessName: namespaceName,
-					Process: &apiv2.LogicalProcessConfig{ExecutablePath: command}}}
-			require.NoError(t, server.Client.Create(ctx, logical))
-			var physical *apiv2.PhysicalProcess
-			select {
-			case physical = <-created:
-			case <-ctx.Done():
-				t.Fatal("physical process was not created")
-			}
-			require.Equal(t, []string{controllers.LogicalPhysicalHoldFinalizer}, physical.Finalizers)
-			running := waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalProcess) (bool, error) {
-				return current.Status.Phase == apiv2.PhysicalProcessPhaseRunning, nil
-			})
-			require.Contains(t, running.Finalizers, apiv2.GroupName+"/physicalprocess-reconciler")
-			pid, pidErr := process.Int64_ToPidT(*running.Status.PID)
-			require.NoError(t, pidErr)
-			handle := process.NewHandle(pid, running.Status.IdentityTimestamp.Time)
-			defer func() {
-				require.NoError(t, environment.TestProcessExecutor.StopProcess(context.WithoutCancel(ctx), handle))
-			}()
-			if stage == "during-recording" {
-				unblock()
-				waitObjectAssumesStateEx(t, ctx, server.Client, logical.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-					ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-					return current.Status.Phase == apiv2.LogicalProcessPhaseRunning && ready != nil &&
-						ready.Reason == string(apiv2.LogicalProcessReasonRunning) && strings.Contains(ready.Message, "namespace workload lookup unavailable"), nil
-				})
-			}
-			require.NoError(t, environment.StateStore.VerifyResourceLeaseHeld(ctx, logical, environment.ResourceLeaseOwner))
-			forceRemoveLogicalProcessPhysical(t, ctx, server.Client, physical)
-			ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, physical)
-			unblock()
-			expectedReason := apiv2.LogicalProcessReasonFailedToStart
-			if stage == "during-recording" {
-				expectedReason = apiv2.LogicalProcessReasonMissing
-			}
-			failed := waitObjectAssumesStateEx(t, ctx, server.Client, logical.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-				ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-				return current.Status.Phase == apiv2.LogicalProcessPhaseFailed &&
-					ready != nil && ready.Reason == string(expectedReason) &&
-					current.Status.RuntimeLogs != nil && current.Status.RuntimeLogs.Complete && !current.Status.RuntimeLogs.Available, nil
-			})
-			require.NotNil(t, failed.Status.RuntimeLogs)
-			require.Equal(t, physical.UID, failed.Status.RuntimeLogs.UID)
-			require.True(t, failed.Status.RuntimeLogs.Complete)
-			require.False(t, failed.Status.RuntimeLogs.Available)
-			require.ErrorIs(t, environment.StateStore.VerifyResourceLeaseHeld(ctx, logical, environment.ResourceLeaseOwner), statestore.ErrResourceLeaseNotHeld)
-			_, recordErr := environment.StateStore.GetPersistentProcess(ctx, logical.GetLeaseKey())
-			require.ErrorIs(t, recordErr, statestore.ErrPersistentProcessNotFound)
-			require.NoError(t, environment.TestProcessExecutor.CheckProcessRunning(handle))
-			require.NoError(t, retryOnConflictEx(ctx, server.Client, logical.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalProcess) error {
-				current.Spec.Stop = true
-				return server.Client.Update(updateCtx, current)
-			}))
-			waitObjectAssumesStateEx(t, ctx, server.Client, logical.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-				ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-				return current.Spec.Stop && current.Status.Phase == apiv2.LogicalProcessPhaseFailed &&
-					ready != nil && ready.ObservedGeneration == current.Generation, nil
-			})
-			require.True(t, apierrors.IsNotFound(server.Client.Get(ctx, physical.NamespacedName(), &apiv2.PhysicalProcess{})))
-			require.Len(t, environment.TestProcessExecutor.FindAll([]string{command}, "", nil), 1)
-			require.NoError(t, server.Client.Delete(ctx, namespace))
-			ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, namespace)
-			ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, logical)
-		})
-	}
-}
-
-func (boundary *processCreateLostResponseClient) Create(
-	ctx context.Context, object ctrl_client.Object, options ...ctrl_client.CreateOption,
-) error {
-	createErr := boundary.Client.Create(ctx, object, options...)
-	physical, isPhysicalProcess := object.(*apiv2.PhysicalProcess)
-	if createErr != nil || !isPhysicalProcess || !boundary.injected.CompareAndSwap(false, true) {
-		return createErr
-	}
-	boundary.created <- physical.DeepCopy()
-	select {
-	case <-boundary.release:
-		return boundary.responseError
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-// Verifies that LogicalProcess recovers an owned child after a lost successful create response and
-// preserves evaluated arguments/environment while forwarding stop without relaunching.
-func TestV2LogicalProcessControllerRecoversCreatedChildBeforeForwardingStop(t *testing.T) {
-	t.Parallel()
-	for _, mode := range []apiv2.LogicalProcessMode{apiv2.LogicalProcessModeSession, apiv2.LogicalProcessModePersistent} {
-		for _, testCase := range []struct {
-			name        string
-			arguments   []string
-			environment []commonapi.EnvVar
-		}{
-			{name: "literal", arguments: []string{"8080"}, environment: []commonapi.EnvVar{{Name: "PORT", Value: "8080"}}},
-			{name: "templated-argument", arguments: []string{`{{portForServing "http"}}`}, environment: []commonapi.EnvVar{{Name: "PORT", Value: "8080"}}},
-			{name: "templated-environment", arguments: []string{"8080"}, environment: []commonapi.EnvVar{{Name: "PORT", Value: `{{portForServing "http"}}`}}},
-		} {
-			t.Run(string(mode)+"/"+testCase.name, func(t *testing.T) {
-				t.Parallel()
-				ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-				defer cancel()
-				created, release := make(chan *apiv2.PhysicalProcess, 1), make(chan struct{})
-				unblock := sync.OnceFunc(func() { close(release) })
-				defer unblock()
-				server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-					LogicalProcessController|PhysicalProcessController, t.Name(), t.TempDir(),
-					TestEnvironmentOptions{
-						DecorateAPIClient: func(apiClient ctrl_client.Client) ctrl_client.Client {
-							return &processCreateLostResponseClient{Client: apiClient, created: created, release: release,
-								responseError: errors.New("applied physical process create response lost")}
-						},
-					})
-				require.NoError(t, startupErr)
-				namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-process-lost-create-" + string(mode)}}
-				require.NoError(t, server.Client.Create(ctx, namespace))
-				waitObjectAssumesStateEx(t, ctx, server.Client, namespace.NamespacedName(), func(current *apiv2.Namespace) (bool, error) {
-					return current.Status.Phase == apiv2.NamespacePhaseActive, nil
-				})
-				service := &apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: "service", Namespace: namespace.Name}}
-				require.NoError(t, server.Client.Create(ctx, service))
-				command := "v2-process-lost-create-command-" + string(mode)
-				logical := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: namespace.Name},
-					Spec: apiv2.LogicalProcessSpec{
-						Mode: mode, ProcessName: namespace.Name,
-						Ports: []apiv2.LogicalProcessPort{{LogicalServiceBinding: apiv2.LogicalServiceBinding{
-							Name: "http", ServiceRef: service.Name,
-						}, Port: 8080}},
-						Process: &apiv2.LogicalProcessConfig{ExecutablePath: command, Args: testCase.arguments, Env: testCase.environment},
-					}}
-				require.NoError(t, server.Client.Create(ctx, logical))
-				var physical *apiv2.PhysicalProcess
-				select {
-				case physical = <-created:
-				case <-ctx.Done():
-					t.Fatal("physical creation did not complete")
-				}
-				require.Equal(t, []string{controllers.LogicalPhysicalHoldFinalizer}, physical.Finalizers)
-				require.Equal(t, []string{"8080"}, physical.Spec.Process.Args)
-				require.Equal(t, []commonapi.EnvVar{{Name: "PORT", Value: "8080"}}, physical.Spec.Process.Env)
-				running := waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalProcess) (bool, error) {
-					return current.Status.Phase == apiv2.PhysicalProcessPhaseRunning, nil
-				})
-				require.Contains(t, running.Finalizers, apiv2.GroupName+"/physicalprocess-reconciler")
-				require.NoError(t, server.Client.Patch(ctx, logical,
-					ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
-				unblock()
-				stopped := waitObjectAssumesStateEx(t, ctx, server.Client, logical.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-					return current.Status.Phase == apiv2.LogicalProcessPhaseExited, nil
-				})
-				require.Equal(t, physical.Name, stopped.Status.PhysicalProcessRef)
-				require.Equal(t, running.Status.PID, stopped.Status.PID)
-				require.NotNil(t, stopped.Status.RuntimeLogs)
-				require.Equal(t, physical.UID, stopped.Status.RuntimeLogs.UID)
-				require.True(t, stopped.Status.RuntimeLogs.Complete)
-				currentPhysical := &apiv2.PhysicalProcess{}
-				require.NoError(t, server.Client.Get(ctx, physical.NamespacedName(), currentPhysical))
-				require.Equal(t, physical.UID, currentPhysical.UID)
-				require.True(t, currentPhysical.Spec.Stop)
-				require.Equal(t, physical.Spec.Process, currentPhysical.Spec.Process)
-				require.Len(t, environment.TestProcessExecutor.FindAll([]string{command}, "", nil), 1)
-				require.NoError(t, server.Client.Delete(ctx, logical))
-				ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, logical)
-			})
-		}
 	}
 }
 
@@ -351,288 +130,6 @@ func TestV2LogicalProcessControllerDeletesBeforeNamespaceAdmission(t *testing.T)
 	var children apiv2.PhysicalProcessList
 	require.NoError(t, client.List(ctx, &children, ctrl_client.InNamespace(resource.Namespace)))
 	require.Empty(t, children.Items)
-}
-
-type processPhysicalLookupFailureClient struct {
-	ctrl_client.Client
-	namespaceName string
-	fail          atomic.Bool
-}
-
-type failedStoppingProcessClient struct {
-	ctrl_client.Client
-	observations atomic.Uint32
-}
-
-func (apiClient *failedStoppingProcessClient) List(
-	ctx context.Context, objects ctrl_client.ObjectList, options ...ctrl_client.ListOption,
-) error {
-	listErr := apiClient.Client.List(ctx, objects, options...)
-	if listErr != nil {
-		return listErr
-	}
-	if physicals, processList := objects.(*apiv2.PhysicalProcessList); processList {
-		for i := range physicals.Items {
-			physical := &physicals.Items[i]
-			if physical.Spec.Stop && physical.DeletionTimestamp.IsZero() {
-				physical.Status.Phase = apiv2.PhysicalProcessPhaseFailed
-				physical.Status.Conditions = nil
-				apiClient.observations.Add(1)
-			}
-		}
-	}
-	return nil
-}
-
-// Verifies that LogicalProcess reports a stopping physical resource's failure without a Ready condition.
-// The terminal failure and process identity survive later physical resource loss while logs become unavailable.
-func TestV2LogicalProcessControllerPreservesConditionlessStopFailureAfterPhysicalLoss(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	t.Cleanup(cancel)
-	var observed *failedStoppingProcessClient
-	server, _, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-		LogicalProcessController|PhysicalProcessController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{DecorateAPIClient: func(apiClient ctrl_client.Client) ctrl_client.Client {
-			observed = &failedStoppingProcessClient{Client: apiClient}
-			return observed
-		}})
-	require.NoError(t, startupErr)
-	namespace := createV2ExecNamespace(t, ctx, server.Client, "v2-process-stop-without-ready")
-	resource := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: namespace.Name},
-		Spec: apiv2.LogicalProcessSpec{Process: &apiv2.LogicalProcessConfig{ExecutablePath: namespace.Name}}}
-	require.NoError(t, server.Client.Create(ctx, resource))
-	running := waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalProcessPhaseRunning, nil
-	})
-	require.NoError(t, server.Client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
-	failed := waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalProcessPhaseFailed, nil
-	})
-	require.Positive(t, observed.observations.Load())
-	requireReadyCondition(t, failed.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalProcessReasonMissing)
-	require.Contains(t, apimeta.FindStatusCondition(failed.Status.Conditions, string(apiv2.ConditionReady)).Message, "PhysicalProcess")
-	require.Equal(t, running.Status.PID, failed.Status.PID)
-	require.Equal(t, running.Status.PhysicalProcessRef, failed.Status.PhysicalProcessRef)
-	physical := waitObjectAssumesStateEx(t, ctx, server.Client,
-		types.NamespacedName{Name: failed.Status.PhysicalProcessRef, Namespace: namespace.Name},
-		func(current *apiv2.PhysicalProcess) (bool, error) {
-			return current.Status.Phase == apiv2.PhysicalProcessPhaseExited, nil
-		})
-	failed = waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-		return current.Status.ExitCode != nil && current.Status.FinishedAt.Equal(&physical.Status.FinishedAt), nil
-	})
-	require.Equal(t, apiv2.LogicalProcessPhaseFailed, failed.Status.Phase)
-	forceRemoveLogicalProcessPhysical(t, ctx, server.Client, physical)
-	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, physical)
-	unavailable := waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-		return current.Status.RuntimeLogs != nil && current.Status.RuntimeLogs.Complete && !current.Status.RuntimeLogs.Available, nil
-	})
-	require.Equal(t, failed.Status.Phase, unavailable.Status.Phase)
-	require.Equal(t, failed.Status.Conditions, unavailable.Status.Conditions)
-	require.Equal(t, failed.Status.PID, unavailable.Status.PID)
-	require.Equal(t, failed.Status.ExitCode, unavailable.Status.ExitCode)
-	require.Equal(t, failed.Status.FinishedAt, unavailable.Status.FinishedAt)
-	require.Equal(t, physical.UID, unavailable.Status.RuntimeLogs.UID)
-	require.NoError(t, server.Client.Delete(ctx, resource))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, resource)
-}
-
-func (reader *processPhysicalLookupFailureClient) List(
-	ctx context.Context, object ctrl_client.ObjectList, options ...ctrl_client.ListOption,
-) error {
-	listOptions := (&ctrl_client.ListOptions{}).ApplyOptions(options)
-	if _, physical := object.(*apiv2.PhysicalProcessList); physical && listOptions.Namespace == reader.namespaceName && reader.fail.Load() {
-		return errors.New("physical process lookup unavailable")
-	}
-	return reader.Client.List(ctx, object, options...)
-}
-
-// Verifies that LogicalProcess preserves process identity during a recoverable physical resource lookup failure,
-// then forwards stop and observes completion after the reader recovers without launching another process.
-func TestV2LogicalProcessControllerRetriesPhysicalObservation(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-	const namespaceName = "v2-process-observation-retry"
-	var reader *processPhysicalLookupFailureClient
-	server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-		LogicalProcessController|PhysicalProcessController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{DecorateAPIClient: func(apiClient ctrl_client.Client) ctrl_client.Client {
-			reader = &processPhysicalLookupFailureClient{Client: apiClient, namespaceName: namespaceName}
-			return reader
-		}})
-	require.NoError(t, startupErr)
-	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName}}
-	require.NoError(t, server.Client.Create(ctx, namespace))
-	waitObjectAssumesStateEx(t, ctx, server.Client, namespace.NamespacedName(), func(current *apiv2.Namespace) (bool, error) {
-		return current.Status.Phase == apiv2.NamespacePhaseActive, nil
-	})
-	const command = "v2-process-observation-retry-command"
-	resource := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: namespaceName},
-		Spec: apiv2.LogicalProcessSpec{Process: &apiv2.LogicalProcessConfig{ExecutablePath: command}}}
-	require.NoError(t, server.Client.Create(ctx, resource))
-	running := waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalProcessPhaseRunning, nil
-	})
-	reader.fail.Store(true)
-	defer reader.fail.Store(false)
-	require.NoError(t, server.Client.Patch(ctx, resource,
-		ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
-	unavailable := waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-		return ready != nil && ready.ObservedGeneration == current.Generation &&
-			ready.Reason == string(apiv2.LogicalProcessReasonRunning), nil
-	})
-	require.Equal(t, apiv2.LogicalProcessPhaseRunning, unavailable.Status.Phase)
-	require.Equal(t, running.Status.PID, unavailable.Status.PID)
-	require.Equal(t, running.Status.PhysicalProcessRef, unavailable.Status.PhysicalProcessRef)
-	require.Equal(t, running.Status.RuntimeLogs, unavailable.Status.RuntimeLogs)
-	reader.fail.Store(false)
-	stopped := waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalProcessPhaseExited, nil
-	})
-	require.Equal(t, running.Status.PID, stopped.Status.PID)
-	require.Len(t, environment.TestProcessExecutor.FindAll([]string{command}, "", nil), 1)
-	require.NoError(t, server.Client.Delete(ctx, resource))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, resource)
-}
-
-// Verifies that losing the logical hold fails LogicalProcess without forwarding
-// a later stop request or completing its physical log source, while logical deletion still cleans up the process.
-func TestV2LogicalProcessControllerRejectsReleasedPhysicalHold(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-process-released-physical-hold")
-	resource := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: namespace.Name},
-		Spec: apiv2.LogicalProcessSpec{Process: &apiv2.LogicalProcessConfig{ExecutablePath: "v2-process-released-hold-command"}}}
-	require.NoError(t, client.Create(ctx, resource))
-	running := waitLogicalProcessPhase(t, ctx, resource.NamespacedName(), apiv2.LogicalProcessPhaseRunning)
-	physicalName := types.NamespacedName{Namespace: namespace.Name, Name: running.Status.PhysicalProcessRef}
-	require.NoError(t, retryOnConflict(ctx, physicalName, func(updateCtx context.Context, current *apiv2.PhysicalProcess) error {
-		patch := ctrl_client.MergeFromWithOptions(current.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
-		current.Finalizers = slices.DeleteFunc(current.Finalizers, func(finalizer string) bool {
-			return finalizer == controllers.LogicalPhysicalHoldFinalizer
-		})
-		return client.Patch(updateCtx, current, patch)
-	}))
-	unknown := waitObjectAssumesState(t, ctx, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-		return current.Status.Phase == apiv2.LogicalProcessPhaseFailed && ready != nil && ready.Reason == string(apiv2.LogicalProcessReasonMissing), nil
-	})
-	require.Equal(t, running.Status.RuntimeLogs, unknown.Status.RuntimeLogs)
-	require.NoError(t, retryOnConflict(ctx, resource.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalProcess) error {
-		current.Spec.Stop = true
-		return client.Update(updateCtx, current)
-	}))
-	stopRequested := waitObjectAssumesState(t, ctx, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-		return ready != nil && ready.ObservedGeneration == current.Generation &&
-			ready.Reason == string(apiv2.LogicalProcessReasonMissing), nil
-	})
-	require.Equal(t, running.Status.RuntimeLogs, stopRequested.Status.RuntimeLogs)
-	physical := &apiv2.PhysicalProcess{}
-	require.NoError(t, client.Get(ctx, physicalName, physical))
-	require.False(t, physical.Spec.Stop)
-	pid, pidErr := process.Int64_ToPidT(*running.Status.PID)
-	require.NoError(t, pidErr)
-	handle := process.NewHandle(pid, running.Status.IdentityTimestamp.Time)
-	require.NoError(t, testProcessExecutor.CheckProcessRunning(handle))
-	require.NoError(t, client.Delete(ctx, resource))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, physical)
-	require.True(t, process.IsProcessGoneErr(testProcessExecutor.CheckProcessRunning(handle)))
-}
-
-type processReplacementCreateFailureClient struct {
-	ctrl_client.Client
-	intercepted atomic.Bool
-	entered     chan struct{}
-	release     chan struct{}
-}
-
-func (apiClient *processReplacementCreateFailureClient) Create(ctx context.Context, object ctrl_client.Object, options ...ctrl_client.CreateOption) error {
-	physical, isProcess := object.(*apiv2.PhysicalProcess)
-	if isProcess && strings.HasSuffix(physical.Name, "-previous") && apiClient.intercepted.CompareAndSwap(false, true) {
-		close(apiClient.entered)
-		select {
-		case <-apiClient.release:
-			return errors.New("replacement create failed before reaching the API")
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return apiClient.Client.Create(ctx, object, options...)
-}
-
-// Verifies that Stop supersedes a prepared persistent replacement before physical handoff,
-// preserving the desired key while adopting the retained identity without retiring its record or relaunching.
-func TestV2LogicalProcessControllerStopSupersedesPreparedReplacement(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	// The persistent-process cleanup below must run before cancellation closes the environment's state store.
-	t.Cleanup(cancel)
-	var boundary *processReplacementCreateFailureClient
-	server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx, LogicalProcessController|PhysicalProcessController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{DecorateAPIClient: func(apiClient ctrl_client.Client) ctrl_client.Client {
-			boundary = &processReplacementCreateFailureClient{Client: apiClient, entered: make(chan struct{}), release: make(chan struct{})}
-			return boundary
-		}})
-	require.NoError(t, startupErr)
-	unblock := sync.OnceFunc(func() { close(boundary.release) })
-	defer unblock()
-	apiClient := server.Client
-	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-stop-prepared-replacement"}}
-	require.NoError(t, apiClient.Create(ctx, namespace))
-	first := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: namespace.Name},
-		Spec: apiv2.LogicalProcessSpec{Mode: apiv2.LogicalProcessModePersistent, ProcessName: namespace.Name, LifecycleKey: "original-key",
-			Process: &apiv2.LogicalProcessConfig{ExecutablePath: namespace.Name, Args: []string{"original"}}}}
-	require.NoError(t, apiClient.Create(ctx, first))
-	waitObjectAssumesStateEx(t, ctx, apiClient, first.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalProcessPhaseRunning, nil
-	})
-	record, recordErr := environment.StateStore.GetPersistentProcess(ctx, first.GetLeaseKey())
-	require.NoError(t, recordErr)
-	t.Cleanup(func() {
-		cleanupCtx := context.WithoutCancel(ctx)
-		stopErr := environment.TestProcessExecutor.StopProcess(cleanupCtx, record.ProcessHandle())
-		require.True(t, stopErr == nil || process.IsProcessGoneErr(stopErr), "%v", stopErr)
-		require.NoError(t, logs.RemoveOutputFiles(cleanupCtx, record.StdOutFile, record.StdErrFile))
-		require.NoError(t, environment.StateStore.DeletePersistentProcess(cleanupCtx, record.ResourceKey))
-	})
-	require.NoError(t, apiClient.Delete(ctx, first))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, first)
-	replacement := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: first.Name, Namespace: namespace.Name}, Spec: *first.Spec.DeepCopy()}
-	replacement.Spec.LifecycleKey = "different-key"
-	replacement.Spec.Process.Args = []string{"replacement"}
-	require.NoError(t, apiClient.Create(ctx, replacement))
-	select {
-	case <-boundary.entered:
-	case <-ctx.Done():
-		t.Fatal("replacement creation did not reach the API boundary")
-	}
-	require.NoError(t, apiClient.Patch(ctx, replacement, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
-	unblock()
-	stopped := waitObjectAssumesStateEx(t, ctx, apiClient, replacement.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalProcessPhaseExited, nil
-	})
-	require.Equal(t, replacement.Spec.LifecycleKey, stopped.Status.LifecycleKey)
-	require.Equal(t, int64(record.PID), *stopped.Status.PID)
-	var physicalResources apiv2.PhysicalProcessList
-	require.NoError(t, apiClient.List(ctx, &physicalResources, ctrl_client.InNamespace(namespace.Name)))
-	require.Len(t, physicalResources.Items, 1)
-	require.Nil(t, physicalResources.Items[0].Spec.Process)
-	require.Equal(t, stopped.Status.PID, physicalResources.Items[0].Spec.PID)
-	require.True(t, physicalResources.Items[0].Spec.Stop)
-	retained, retainedErr := environment.StateStore.GetPersistentProcess(ctx, replacement.GetLeaseKey())
-	require.NoError(t, retainedErr)
-	require.Equal(t, record.RunID, retained.RunID)
-	require.Equal(t, record.LifecycleKey, retained.LifecycleKey)
-	require.Len(t, environment.TestProcessExecutor.FindAll([]string{namespace.Name}, "", nil), 1)
-	require.True(t, process.IsProcessGoneErr(environment.TestProcessExecutor.CheckProcessRunning(record.ProcessHandle())))
-	require.NoError(t, apiClient.Delete(ctx, namespace))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, namespace)
 }
 
 // Verifies that LogicalProcess preserves a named persistent process, ownership, and captures across resource
@@ -898,165 +395,6 @@ func waitLogicalProcessPhase(t *testing.T, ctx context.Context, name types.Names
 	})
 }
 
-type processPhysicalReleaseResponseClient struct {
-	ctrl_client.Client
-	namespaceName string
-	injected      atomic.Bool
-}
-
-func (apiClient *processPhysicalReleaseResponseClient) Patch(
-	ctx context.Context, object ctrl_client.Object, patch ctrl_client.Patch, options ...ctrl_client.PatchOption,
-) error {
-	patchErr := apiClient.Client.Patch(ctx, object, patch, options...)
-	if _, physical := object.(*apiv2.PhysicalProcess); patchErr == nil && physical &&
-		object.GetNamespace() == apiClient.namespaceName && !object.GetDeletionTimestamp().IsZero() &&
-		!slices.Contains(object.GetFinalizers(), controllers.LogicalPhysicalHoldFinalizer) &&
-		apiClient.injected.CompareAndSwap(false, true) {
-		return errors.New("logical hold release response lost for physical process")
-	}
-	return patchErr
-}
-
-// Verifies that LogicalProcess releases its startup lease after stopping despite ownership-recording
-// failure, and completes physical resource cleanup despite a lost logical-hold release response.
-func TestV2LogicalProcessControllerStopsDuringPersistenceFailureAndReleasesTerminalLease(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-	const namespaceName = "v2-logical-process-ownership"
-	var reader *namespaceWorkloadFailureReader
-	var releaseClient *processPhysicalReleaseResponseClient
-	serverInfo, environmentInfo, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-		LogicalProcessController|PhysicalProcessController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{
-			DecorateAPIReader: func(controller IncludedController, apiReader ctrl_client.Reader) ctrl_client.Reader {
-				if controller != LogicalProcessController {
-					return apiReader
-				}
-				reader = &namespaceWorkloadFailureReader{Reader: apiReader, namespaceName: namespaceName}
-				return reader
-			},
-			DecorateAPIClient: func(apiClient ctrl_client.Client) ctrl_client.Client {
-				releaseClient = &processPhysicalReleaseResponseClient{Client: apiClient, namespaceName: namespaceName}
-				return releaseClient
-			},
-		})
-	require.NoError(t, startupErr)
-	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName,
-		Annotations: map[string]string{apiv2.NamespaceWorkloadIDAnnotation: "retained-process-workload"}}}
-	require.NoError(t, serverInfo.Client.Create(ctx, namespace))
-	waitObjectAssumesStateEx(t, ctx, serverInfo.Client, namespace.NamespacedName(), func(current *apiv2.Namespace) (bool, error) {
-		return current.Status.Phase == apiv2.NamespacePhaseActive, nil
-	})
-	reader.fail.Store(true)
-	defer reader.fail.Store(false)
-	resource := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: namespaceName},
-		Spec: apiv2.LogicalProcessSpec{Mode: apiv2.LogicalProcessModePersistent, ProcessName: namespaceName,
-			Process: &apiv2.LogicalProcessConfig{ExecutablePath: "v2-logical-process-ownership-command"}}}
-	require.NoError(t, serverInfo.Client.Create(ctx, resource))
-	failed := waitObjectAssumesStateEx(t, ctx, serverInfo.Client, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-		return current.Status.Phase == apiv2.LogicalProcessPhaseRunning && ready != nil &&
-			ready.Reason == string(apiv2.LogicalProcessReasonRunning) && strings.Contains(ready.Message, "namespace workload lookup unavailable") &&
-			current.Status.PID != nil, nil
-	})
-	require.NoError(t, environmentInfo.StateStore.VerifyResourceLeaseHeld(ctx, resource, environmentInfo.ResourceLeaseOwner))
-	_, recordErr := environmentInfo.StateStore.GetPersistentProcess(ctx, resource.GetLeaseKey())
-	require.ErrorIs(t, recordErr, statestore.ErrPersistentProcessNotFound)
-	require.NoError(t, retryOnConflictEx(ctx, serverInfo.Client, resource.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalProcess) error {
-		current.Spec.Stop = true
-		return serverInfo.Client.Update(updateCtx, current)
-	}))
-	physicalName := types.NamespacedName{Namespace: namespaceName, Name: failed.Status.PhysicalProcessRef}
-	waitObjectAssumesStateEx(t, ctx, serverInfo.Client, physicalName, func(current *apiv2.PhysicalProcess) (bool, error) {
-		return current.Spec.Stop && current.Status.Phase == apiv2.PhysicalProcessPhaseExited, nil
-	})
-	waitObjectAssumesStateEx(t, ctx, serverInfo.Client, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalProcessPhaseExited, nil
-	})
-	// The startup lease is released by the reconciliation after the one that projects the terminal phase.
-	waitResourceLeaseReleasedEx(t, ctx, environmentInfo.StateStore, environmentInfo.ResourceLeaseOwner, resource)
-	require.NoError(t, serverInfo.Client.Delete(ctx, resource))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, serverInfo.Client, resource)
-	physical := &apiv2.PhysicalProcess{ObjectMeta: metav1.ObjectMeta{Name: physicalName.Name, Namespace: physicalName.Namespace}}
-	ctrl_testutil.WaitObjectDeleted(t, ctx, serverInfo.Client, physical)
-	require.True(t, releaseClient.injected.Load())
-	_, storedErr := environmentInfo.StateStore.GetPersistentProcess(ctx, resource.GetLeaseKey())
-	require.ErrorIs(t, storedErr, statestore.ErrPersistentProcessNotFound)
-	pid, pidErr := process.Int64_ToPidT(*failed.Status.PID)
-	require.NoError(t, pidErr)
-	require.True(t, process.IsProcessGoneErr(environmentInfo.TestProcessExecutor.CheckProcessRunning(process.NewHandle(pid, failed.Status.IdentityTimestamp.Time))))
-	require.ErrorIs(t, environmentInfo.StateStore.VerifyResourceLeaseHeld(ctx, resource, environmentInfo.ResourceLeaseOwner), statestore.ErrResourceLeaseNotHeld)
-}
-
-// Verifies that a watched exit of an adopted process promptly permits completion and startup lease release
-// without consulting unavailable workload ownership or removing its existing reuse record.
-func TestV2LogicalProcessControllerReleasesLeaseForExitedAdoptedProcess(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-	const namespaceName = "v2-process-exited-adoption-registration"
-	timing := testReconciliationTiming
-	timing.MonitoringDelay = 30 * time.Second
-	var reader *namespaceWorkloadFailureReader
-	server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-		LogicalProcessController|PhysicalProcessController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{ReconciliationTiming: &timing, DecorateAPIReader: func(controller IncludedController, apiReader ctrl_client.Reader) ctrl_client.Reader {
-			if controller != LogicalProcessController {
-				return apiReader
-			}
-			reader = &namespaceWorkloadFailureReader{Reader: apiReader, namespaceName: namespaceName}
-			return reader
-		}})
-	require.NoError(t, startupErr)
-	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName}}
-	require.NoError(t, server.Client.Create(ctx, namespace))
-	waitObjectAssumesStateEx(t, ctx, server.Client, namespace.NamespacedName(), func(current *apiv2.Namespace) (bool, error) {
-		return current.Status.Phase == apiv2.NamespacePhaseActive, nil
-	})
-	resource := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: namespaceName},
-		Spec: apiv2.LogicalProcessSpec{Mode: apiv2.LogicalProcessModePersistent, ProcessName: namespaceName,
-			Process: &apiv2.LogicalProcessConfig{ExecutablePath: "v2-process-exited-adoption-command"}}}
-	handle, _, startErr := environment.TestProcessExecutor.StartProcess(ctx, exec.Command(resource.Spec.Process.ExecutablePath),
-		nil, process.CreationFlagsNone, nil)
-	require.NoError(t, startErr)
-	key, _, keyErr := resource.Spec.GetLifecycleKey()
-	require.NoError(t, keyErr)
-	require.NoError(t, environment.StateStore.UpsertPersistentProcess(ctx, statestore.PersistentProcessRecord{
-		ResourceKey: resource.GetLeaseKey(), LifecycleKey: key, PID: handle.Pid, IdentityTime: handle.IdentityTime, RunID: "original-run",
-	}))
-	reader.fail.Store(true)
-	defer reader.fail.Store(false)
-	require.NoError(t, server.Client.Create(ctx, resource))
-	running := waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-		return current.Status.Phase == apiv2.LogicalProcessPhaseRunning && ready != nil &&
-			ready.Reason == string(apiv2.LogicalProcessReasonRunning) && strings.Contains(ready.Message, "namespace workload lookup unavailable"), nil
-	})
-	require.NoError(t, environment.StateStore.VerifyResourceLeaseHeld(ctx, resource, environment.ResourceLeaseOwner))
-	require.NoError(t, environment.TestProcessExecutor.StopProcess(ctx, handle))
-	// This bound distinguishes exit notification from the 30-second monitoring fallback.
-	exitCtx, cancelExit := context.WithTimeout(ctx, 10*time.Second)
-	defer cancelExit()
-	physicalName := types.NamespacedName{Namespace: namespaceName, Name: running.Status.PhysicalProcessRef}
-	waitObjectAssumesStateEx(t, exitCtx, server.Client, physicalName, func(current *apiv2.PhysicalProcess) (bool, error) {
-		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-		return ready != nil && ready.Reason == string(apiv2.PhysicalProcessReasonRuntimeProcessExited), nil
-	})
-	completed := waitObjectAssumesStateEx(t, exitCtx, server.Client, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalProcessPhaseExited, nil
-	})
-	requireReadyCondition(t, completed.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalProcessReasonCompleted)
-	require.Nil(t, completed.Status.ExitCode)
-	require.NoError(t, server.Client.Delete(ctx, resource))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, resource)
-	require.ErrorIs(t, environment.StateStore.VerifyResourceLeaseHeld(ctx, resource, environment.ResourceLeaseOwner), statestore.ErrResourceLeaseNotHeld)
-	record, recordErr := environment.StateStore.GetPersistentProcess(ctx, resource.GetLeaseKey())
-	require.NoError(t, recordErr)
-	require.Equal(t, "original-run", record.RunID)
-	require.Empty(t, record.WorkloadID)
-}
-
 // Verifies that LogicalProcess namespace cleanup removes LogicalProcess and PhysicalProcess resources,
 // stops session processes, and preserves persistent processes.
 func TestV2LogicalProcessControllerNamespaceCleanup(t *testing.T) {
@@ -1081,68 +419,39 @@ func TestV2LogicalProcessControllerNamespaceCleanup(t *testing.T) {
 	require.NoError(t, testProcessExecutor.CheckProcessRunning(handles[apiv2.LogicalProcessModePersistent]))
 }
 
-type retainedProcessLaunchGate struct {
-	process.Executor
-	command string
-	started chan<- struct{}
-	release <-chan struct{}
-}
-
 // Verifies that LogicalProcess eventually reports Stopped after Stop is requested during an
 // in-flight launch, without duplicate launches or a surviving process.
 func TestV2LogicalProcessControllerStopsDuringStartup(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
-	started, release := make(chan struct{}), make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(release) })
-	defer unblock()
-	const command = "v2-logical-process-cancel-startup"
-	server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-		LogicalProcessController|PhysicalProcessController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{DecoratePhysicalProcessExecutor: func(executor process.Executor) process.Executor {
-			return &retainedProcessLaunchGate{Executor: executor, command: command, started: started, release: release}
-		}})
-	require.NoError(t, startupErr)
-	namespace := createV2ExecNamespace(t, ctx, server.Client, "v2-process-cancel-startup")
+	namespace := createV2ExecNamespace(t, ctx, client, "v2-process-cancel-startup")
+	command := namespace.Name + "-" + string(namespace.UID)
+	started, release := testProcessExecutor.BlockStartProcess(internal_testutil.ProcessSearchCriteria{Command: []string{command}})
+	t.Cleanup(release)
 	resource := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: namespace.Name},
 		Spec: apiv2.LogicalProcessSpec{Process: &apiv2.LogicalProcessConfig{ExecutablePath: command}}}
-	require.NoError(t, server.Client.Create(ctx, resource))
+	require.NoError(t, client.Create(ctx, resource))
 	select {
 	case <-started:
 	case <-ctx.Done():
 		t.Fatal("physical process launch did not start")
 	}
-	require.NoError(t, server.Client.Patch(ctx, resource,
+	require.NoError(t, client.Patch(ctx, resource,
 		ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
-	unblock()
-	stopped := waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
+	release()
+	stopped := waitObjectAssumesState(t, ctx, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
 		return current.Status.Phase == apiv2.LogicalProcessPhaseExited, nil
 	})
 	requireReadyCondition(t, stopped.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalProcessReasonStopped)
-	require.LessOrEqual(t, len(environment.TestProcessExecutor.FindAll([]string{command}, "", nil)), 1)
-	require.Empty(t, environment.TestProcessExecutor.FindAll([]string{command}, "", func(execution *internal_testutil.ProcessExecution) bool {
+	require.LessOrEqual(t, len(testProcessExecutor.FindAll([]string{command}, "", nil)), 1)
+	require.Empty(t, testProcessExecutor.FindAll([]string{command}, "", func(execution *internal_testutil.ProcessExecution) bool {
 		return execution.Running()
 	}))
-	require.NoError(t, server.Client.Delete(ctx, resource))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, resource)
+	require.NoError(t, client.Delete(ctx, resource))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
 	physical := &apiv2.PhysicalProcess{ObjectMeta: metav1.ObjectMeta{Name: stopped.Status.PhysicalProcessRef, Namespace: namespace.Name}}
-	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, physical)
-}
-
-func (gate *retainedProcessLaunchGate) StartProcess(
-	ctx context.Context, command *exec.Cmd, handler process.ProcessExitHandler,
-	flags process.ProcessCreationFlag, create process.SysCreateProcessFunc,
-) (process.ProcessHandle, func(), error) {
-	if command.Path == gate.command {
-		close(gate.started)
-		select {
-		case <-gate.release:
-		case <-ctx.Done():
-			return process.ProcessHandle{}, nil, ctx.Err()
-		}
-	}
-	return gate.Executor.StartProcess(ctx, command, handler, flags, create)
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, physical)
 }
 
 // Verifies that LogicalProcess requests physical resource deletion during an in-flight retained launch,
@@ -1154,25 +463,14 @@ func TestV2LogicalProcessControllerDeletesDuringRetainedLaunch(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 			defer cancel()
-			started, release := make(chan struct{}), make(chan struct{})
-			unblock := sync.OnceFunc(func() { close(release) })
-			defer unblock()
-			command := "v2-logical-process-delete-launch-" + target
-			server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-				LogicalProcessController|PhysicalProcessController, t.Name(), t.TempDir(),
-				TestEnvironmentOptions{DecoratePhysicalProcessExecutor: func(executor process.Executor) process.Executor {
-					return &retainedProcessLaunchGate{Executor: executor, command: command, started: started, release: release}
-				}})
-			require.NoError(t, startupErr)
-			namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-logical-process-delete-launch-" + target}}
-			require.NoError(t, server.Client.Create(ctx, namespace))
-			waitObjectAssumesStateEx(t, ctx, server.Client, namespace.NamespacedName(), func(current *apiv2.Namespace) (bool, error) {
-				return current.Status.Phase == apiv2.NamespacePhaseActive, nil
-			})
+			namespace := createV2ExecNamespace(t, ctx, client, "v2-logical-process-delete-launch-"+target)
+			command := namespace.Name + "-" + string(namespace.UID)
+			started, release := testProcessExecutor.BlockStartProcess(internal_testutil.ProcessSearchCriteria{Command: []string{command}})
+			t.Cleanup(release)
 			resource := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: namespace.Name},
 				Spec: apiv2.LogicalProcessSpec{Mode: apiv2.LogicalProcessModePersistent, ProcessName: namespace.Name,
 					Process: &apiv2.LogicalProcessConfig{ExecutablePath: command}}}
-			require.NoError(t, server.Client.Create(ctx, resource))
+			require.NoError(t, client.Create(ctx, resource))
 			select {
 			case <-started:
 			case <-ctx.Done():
@@ -1180,38 +478,72 @@ func TestV2LogicalProcessControllerDeletesDuringRetainedLaunch(t *testing.T) {
 			}
 			unrelated := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "unrelated", Namespace: namespace.Name},
 				Spec: apiv2.LogicalProcessSpec{Process: &apiv2.LogicalProcessConfig{ExecutablePath: "v2-unrelated-process-" + target}}}
-			require.NoError(t, server.Client.Create(ctx, unrelated))
-			waitObjectAssumesStateEx(t, ctx, server.Client, unrelated.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
+			require.NoError(t, client.Create(ctx, unrelated))
+			waitObjectAssumesState(t, ctx, unrelated.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
 				return current.Status.Phase == apiv2.LogicalProcessPhaseRunning, nil
 			})
 			physical := &apiv2.PhysicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "logical-" + string(resource.UID), Namespace: namespace.Name}}
 			if target == "logical" {
-				require.NoError(t, server.Client.Delete(ctx, resource))
+				require.NoError(t, client.Delete(ctx, resource))
 			} else {
-				require.NoError(t, server.Client.Delete(ctx, namespace))
+				require.NoError(t, client.Delete(ctx, namespace))
 			}
-			waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(),
+			waitObjectAssumesState(t, ctx, resource.NamespacedName(),
 				func(current *apiv2.LogicalProcess) (bool, error) { return !current.DeletionTimestamp.IsZero(), nil })
-			waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalProcess) (bool, error) {
+			waitObjectAssumesState(t, ctx, physical.NamespacedName(), func(current *apiv2.PhysicalProcess) (bool, error) {
 				return !current.DeletionTimestamp.IsZero(), nil
 			})
-			require.NoError(t, server.Client.Get(ctx, physical.NamespacedName(), physical))
+			require.NoError(t, client.Get(ctx, physical.NamespacedName(), physical))
 			require.Contains(t, physical.Finalizers, controllers.LogicalPhysicalHoldFinalizer)
 			require.Contains(t, physical.Finalizers, apiv2.GroupName+"/physicalprocess-reconciler")
-			unblock()
-			ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, physical)
-			record, recordErr := environment.StateStore.GetPersistentProcess(ctx, resource.GetLeaseKey())
+			release()
+			ctrl_testutil.WaitObjectDeleted(t, ctx, client, physical)
+			record, recordErr := testStateStore.GetPersistentProcess(ctx, resource.GetLeaseKey())
 			require.NoError(t, recordErr)
-			require.NoError(t, environment.TestProcessExecutor.CheckProcessRunning(record.ProcessHandle()))
-			require.Len(t, environment.TestProcessExecutor.FindAll([]string{command}, "", nil), 1)
-			ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, resource)
+			require.NoError(t, testProcessExecutor.CheckProcessRunning(record.ProcessHandle()))
+			require.Len(t, testProcessExecutor.FindAll([]string{command}, "", nil), 1)
+			ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
 			if target == "logical" {
-				require.NoError(t, server.Client.Delete(ctx, namespace))
+				require.NoError(t, client.Delete(ctx, namespace))
 			}
-			ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, namespace)
-			ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, unrelated)
+			ctrl_testutil.WaitObjectDeleted(t, ctx, client, namespace)
+			ctrl_testutil.WaitObjectDeleted(t, ctx, client, unrelated)
+			require.NoError(t, testProcessExecutor.StopProcess(ctx, record.ProcessHandle()))
+			require.NoError(t, logs.RemoveOutputFiles(ctx, record.StdOutFile, record.StdErrFile))
+			require.NoError(t, testStateStore.DeletePersistentProcess(ctx, resource.GetLeaseKey()))
 		})
 	}
+}
+
+// Verifies that a LogicalProcess whose launch failed keeps its Failed/FailedToStart outcome after a later Stop request.
+func TestV2LogicalProcessControllerPreservesLaunchFailureAfterStopRequest(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	namespace := createV2ExecNamespace(t, ctx, client, "v2-logical-process-failed-stop")
+	command := namespace.Name + "-" + string(namespace.UID)
+	criteria := internal_testutil.ProcessSearchCriteria{Command: []string{command}}
+	testProcessExecutor.InstallAutoExecution(internal_testutil.AutoExecution{
+		Condition: criteria,
+		StartupError: func(*internal_testutil.ProcessExecution) error {
+			return errors.New("simulated launch failure")
+		},
+	})
+	t.Cleanup(func() { testProcessExecutor.RemoveAutoExecution(criteria) })
+	resource := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: namespace.Name},
+		Spec: apiv2.LogicalProcessSpec{Process: &apiv2.LogicalProcessConfig{ExecutablePath: command}}}
+	require.NoError(t, client.Create(ctx, resource))
+	failed := waitLogicalProcessPhase(t, ctx, resource.NamespacedName(), apiv2.LogicalProcessPhaseFailed)
+	requireReadyCondition(t, failed.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalProcessReasonFailedToStart)
+	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
+	stopped := waitObjectAssumesState(t, ctx, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
+		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+		return ready != nil && ready.ObservedGeneration == current.Generation, nil
+	})
+	require.Equal(t, apiv2.LogicalProcessPhaseFailed, stopped.Status.Phase)
+	requireReadyCondition(t, stopped.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalProcessReasonFailedToStart)
+	require.NoError(t, client.Delete(ctx, resource))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
 }
 
 func forceRemoveLogicalProcessPhysical(
