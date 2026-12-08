@@ -1677,8 +1677,8 @@ func TestV2PhysicalContainerImageControllerFailsUnresolvedImageOnDeletion(t *tes
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
-	server, _, startErr := StartTestEnvironmentWithOptions(t, ctx, PhysicalContainerImageController|PhysicalContainerController,
-		t.Name(), t.TempDir(), TestEnvironmentOptions{})
+	// A dedicated environment isolates the runtime health change below, which affects every resource using the orchestrator.
+	server, _, startErr := StartTestEnvironment(t, ctx, PhysicalContainerImageController|PhysicalContainerController, t.Name(), t.TempDir())
 	require.NoError(t, startErr)
 	orchestrator, isTestOrchestrator := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
 	require.True(t, isTestOrchestrator)

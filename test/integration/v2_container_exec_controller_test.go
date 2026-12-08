@@ -383,9 +383,7 @@ func TestV2ContainerExecRejectsExitedTargets(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
-	server, _, startupErr := StartTestEnvironmentWithOptions(t, ctx, containerExecTestControllers, t.Name(), t.TempDir(), TestEnvironmentOptions{})
-	require.NoError(t, startupErr)
-	apiClient := server.Client
+	apiClient := client
 	target := createV2ExecTarget(t, ctx, apiClient, "v2-exec-unavailable-exited")
 	require.NoError(t, retryOnConflictEx(ctx, apiClient, target.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalContainer) error {
 		current.Spec.Stop = true
@@ -409,10 +407,8 @@ func TestV2ContainerExecRejectsExitedTargets(t *testing.T) {
 		return current.Status.Phase == apiv2.ContainerExecPhaseFailed, nil
 	})
 	requireReadyCondition(t, failedPhysical.Status.Conditions, metav1.ConditionFalse, apiv2.ContainerExecReasonContainerUnavailable)
-	orchestrator, simulated := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
-	require.True(t, simulated)
-	require.Zero(t, orchestrator.ExecContainerCallCount(logical.Spec.Execution.Command))
-	require.Zero(t, orchestrator.ExecContainerCallCount(physical.Spec.Execution.Command))
+	require.Zero(t, containerOrchestrator.ExecContainerCallCount(logical.Spec.Execution.Command))
+	require.Zero(t, containerOrchestrator.ExecContainerCallCount(physical.Spec.Execution.Command))
 	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: target.Namespace}}
 	require.NoError(t, apiClient.Delete(ctx, namespace))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, namespace)

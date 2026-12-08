@@ -24,11 +24,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/sets"
 	requestinfo "k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/generic"
 	"k8s.io/apiserver/pkg/registry/rest"
-	serverfilters "k8s.io/apiserver/pkg/server/filters"
 	clientrest "k8s.io/client-go/rest"
 	clientwebsocket "k8s.io/client-go/transport/websocket"
 	"k8s.io/streaming/pkg/httpstream"
@@ -105,8 +103,9 @@ func (storage *duplexProbeStorage) Connect(ctx context.Context, name string, _ r
 }
 
 // Verifies that tilt-apiserver accepts a namespaced Connecter subresource through its authenticated
-// TLS handler chain, permits pre-upgrade setup and bidirectional traffic beyond the ordinary timeout,
-// and retains normal timeouts on unclassified connectors without an application handshake.
+// TLS handler chain, permits pre-upgrade setup and bidirectional traffic beyond the ordinary timeout because production
+// configuration classifies the debug subresource as long-running, and retains normal timeouts on unclassified connectors
+// without an application handshake.
 func TestDuplexSubresourceWebSocketTransport(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -126,7 +125,8 @@ func TestDuplexSubresourceWebSocketTransport(t *testing.T) {
 	provider := func(_ *runtime.Scheme, _ generic.RESTOptionsGetter) (rest.Storage, error) {
 		return probe, nil
 	}
-	serverBuilder.WithSubResourceAndHandler(parent, "duplexprobe", tiltapiserver.StorageProvider(provider))
+	// The probe is served as the debug subresource so the production long-running classification applies to it.
+	serverBuilder.WithSubResourceAndHandler(parent, apiv2.DebugSubresourceName, tiltapiserver.StorageProvider(provider))
 	serverBuilder.WithSubResourceAndHandler(parent, "duplextimeout", tiltapiserver.StorageProvider(provider))
 	options, optionsErr := serverBuilder.ToServerOptions()
 	require.NoError(t, optionsErr)
@@ -141,9 +141,6 @@ func TestDuplexSubresourceWebSocketTransport(t *testing.T) {
 	require.NoError(t, configureForLogServing(config, log))
 	// A deliberately short timeout demonstrates that long-running classification is required.
 	config.GenericConfig.RequestTimeout = 250 * time.Millisecond
-	config.GenericConfig.LongRunningFunc = serverfilters.BasicLongRunningRequestCheck(
-		sets.NewString("watch"), sets.NewString(apiv2.LogSubresourceName, "duplexprobe"),
-	)
 	parentStorage, parentStorageErr := config.ExtraConfig.APIs[parent.GetGroupVersionResource()](config.ExtraConfig.Scheme, config.GenericConfig.RESTOptionsGetter)
 	require.NoError(t, parentStorageErr)
 	probe.parent = parentStorage.(rest.Getter)
@@ -162,7 +159,7 @@ func TestDuplexSubresourceWebSocketTransport(t *testing.T) {
 	apiClient, clientErr := ctrlclient.New(clientConfig, ctrlclient.Options{Scheme: dcpclient.NewScheme()})
 	require.NoError(t, clientErr)
 	require.NoError(t, apiClient.Create(ctx, project))
-	location := clientConfig.Host + "/apis/" + apiv2.GroupVersion.String() + "/namespaces/duplex/projectprocesses/probe/duplexprobe"
+	location := clientConfig.Host + "/apis/" + apiv2.GroupVersion.String() + "/namespaces/duplex/projectprocesses/probe/" + apiv2.DebugSubresourceName
 	for _, testCase := range []struct {
 		name     string
 		token    string
@@ -170,7 +167,7 @@ func TestDuplexSubresourceWebSocketTransport(t *testing.T) {
 	}{
 		{name: "invalid credentials", token: "invalid-probe-token", location: location},
 		{name: "missing parent", token: clientConfig.BearerToken, location: strings.Replace(location, "/projectprocesses/probe/", "/projectprocesses/missing/", 1)},
-		{name: "ordinary request timeout", token: clientConfig.BearerToken, location: strings.Replace(location, "/duplexprobe", "/duplextimeout", 1)},
+		{name: "ordinary request timeout", token: clientConfig.BearerToken, location: strings.Replace(location, "/"+apiv2.DebugSubresourceName, "/duplextimeout", 1)},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			rejectedConfig := clientrest.CopyConfig(clientConfig)

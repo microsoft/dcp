@@ -86,6 +86,7 @@ const (
 	operationInspectVolume
 	operationExecContainer
 	operationStartAttachedContainer
+	operationCopyFiles
 )
 
 type testContainerOperationKey struct {
@@ -114,6 +115,7 @@ type TestContainerOrchestrator struct {
 	execs                    map[string]*containerExec
 	execExitCodes            map[string]int32
 	createFiles              map[string][]*containerCreateFile
+	createdContainerStatuses map[string]containers.ContainerStatus
 	operationCallCounts      map[testContainerOperationKey]int
 	operationBlocks          map[testContainerOperationKey]chan struct{}
 	operationErrors          map[testContainerOperationKey][]error
@@ -235,6 +237,7 @@ func NewTestContainerOrchestrator(
 		containersToFail:         map[string]containerExit{},
 		containersToHealthcheck:  map[string]containers.ContainerHealthcheck{},
 		createFiles:              map[string][]*containerCreateFile{},
+		createdContainerStatuses: map[string]containers.ContainerStatus{},
 		operationCallCounts:      map[testContainerOperationKey]int{},
 		operationBlocks:          map[testContainerOperationKey]chan struct{}{},
 		operationErrors:          map[testContainerOperationKey][]error{},
@@ -1321,6 +1324,15 @@ func (to *TestContainerOrchestrator) ScheduleContainerCreationWithPostCreateFail
 	to.queueOperationError(operationPostCreateContainer, name, createErr)
 }
 
+// SetNextCreatedContainerStatus makes the next creation of the named container report the specified runtime status
+// instead of created.
+func (to *TestContainerOrchestrator) SetNextCreatedContainerStatus(name string, status containers.ContainerStatus) {
+	to.mutex.Lock()
+	defer to.mutex.Unlock()
+
+	to.createdContainerStatuses[name] = status
+}
+
 func (to *TestContainerOrchestrator) CreateContainerCallCount(name string) int {
 	return to.operationCallCount(operationCreateContainer, name)
 }
@@ -2071,6 +2083,10 @@ func (to *TestContainerOrchestrator) doCreateContainer(ctx context.Context, opti
 		stdoutLog:      testutil.NewBufferWriter(),
 		stderrLog:      testutil.NewBufferWriter(),
 	}
+	if status, found := to.createdContainerStatuses[name]; found {
+		container.Status = status
+		delete(to.createdContainerStatuses, name)
+	}
 	if options.Entrypoint != "" {
 		container.Entrypoint = []string{options.Entrypoint}
 	}
@@ -2818,7 +2834,7 @@ func (to *TestContainerOrchestrator) removeContainers(ctx context.Context, optio
 			events = append(events, stopEvents...)
 		}
 
-		id, removeEvent, removeErr := to.doRemoveContainer(ctx, container)
+		id, removeEvent, removeErr := to.doRemoveContainer(ctx, container, options.Force)
 		if removeErr != nil {
 			err = errors.Join(err, fmt.Errorf("failed to remove container '%s': %w", container.ID, removeErr))
 			continue
@@ -2835,12 +2851,13 @@ func (to *TestContainerOrchestrator) removeContainers(ctx context.Context, optio
 	return results, err
 }
 
-func (to *TestContainerOrchestrator) doRemoveContainer(ctx context.Context, container *testContainer) (string, containers.EventMessage, error) {
+// doRemoveContainer removes a stopped container; forced removal, like the runtimes' forced removal, accepts any status.
+func (to *TestContainerOrchestrator) doRemoveContainer(ctx context.Context, container *testContainer, force bool) (string, containers.EventMessage, error) {
 	if ctx.Err() != nil {
 		return "", containers.EventMessage{}, ctx.Err()
 	}
 
-	if container.Status != containers.ContainerStatusExited && container.Status != containers.ContainerStatusCreated && container.Status != containers.ContainerStatusDead {
+	if !force && container.Status != containers.ContainerStatusExited && container.Status != containers.ContainerStatusCreated && container.Status != containers.ContainerStatusDead {
 		return "", containers.EventMessage{}, fmt.Errorf("container is not in a state to be removed")
 	}
 
@@ -3084,9 +3101,41 @@ func (to *TestContainerOrchestrator) CreateFiles(ctx context.Context, options co
 	return nil
 }
 
+// FailNextCopyFiles fails the next file copy into the named container with the specified error.
+// A nil error selects a default simulated failure.
+func (to *TestContainerOrchestrator) FailNextCopyFiles(name string, copyErr error) {
+	if copyErr == nil {
+		copyErr = errors.New("simulated container file copy failure")
+	}
+
+	to.queueOperationError(operationCopyFiles, name, copyErr)
+}
+
+// BlockCopyFiles holds file copies into the named container until the returned function is called.
+func (to *TestContainerOrchestrator) BlockCopyFiles(name string) func() {
+	return to.blockOperation(operationCopyFiles, name)
+}
+
+// CopyFilesCallCount reports file copy attempts into the named container.
+func (to *TestContainerOrchestrator) CopyFilesCallCount(name string) int {
+	return to.operationCallCount(operationCopyFiles, name)
+}
+
 func (to *TestContainerOrchestrator) CopyFiles(ctx context.Context, options containers.CopyFilesOptions) error {
 	if options.Container == "" || !path.IsAbs(options.Destination) || options.Archive == nil {
 		return fmt.Errorf("container, absolute destination, and archive are required")
+	}
+	to.mutex.Lock()
+	name := options.Container
+	for _, container := range to.containers {
+		if container.matches(options.Container) {
+			name = container.Name
+			break
+		}
+	}
+	to.mutex.Unlock()
+	if operationErr := to.recordOperation(ctx, operationCopyFiles, name); operationErr != nil {
+		return operationErr
 	}
 	buffer := &bytes.Buffer{}
 	readCtx, cancelRead := context.WithCancel(ctx)

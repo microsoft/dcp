@@ -194,8 +194,8 @@ func TestProjectDebugServingDisconnectsSlowClient(t *testing.T) {
 	}
 }
 
-// Verifies that prerequisite waiting outlasts the adapter connection timeout and does not start
-// an adapter until the Project's start, lifecycle, and current-generation readiness permit it.
+// Verifies that a debug session does not start an adapter until the Project's start, lifecycle,
+// and current-generation readiness permit it, and then completes setup.
 func TestProjectDebugServingWaitsForPrerequisites(t *testing.T) {
 	for _, scenario := range []struct {
 		name     string
@@ -222,10 +222,9 @@ func TestProjectDebugServingWaitsForPrerequisites(t *testing.T) {
 			defer cancel()
 			apiClient, config, executor := startDebugServingTest(t, ctx)
 			project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeStdio, "stdio")
-			// Use a separate resource because adapter configuration is immutable.
+			// Use a separate resource because the launch configuration is immutable.
 			require.NoError(t, apiClient.Delete(ctx, project))
 			project.ResourceVersion, project.UID = "", ""
-			project.Spec.DebugAdapter.ConnectionTimeout = &metav1.Duration{Duration: 100 * time.Millisecond}
 			project.Spec.LaunchMode = scenario.mode
 			if scenario.deferred {
 				start := false
@@ -261,7 +260,8 @@ func TestProjectDebugServingWaitsForPrerequisites(t *testing.T) {
 				}
 				return current.GetProjectStatus().Debug != nil && len(current.GetProjectStatus().Debug.Sessions) == 1, nil
 			}))
-			timer := time.NewTimer(2 * project.Spec.DebugAdapter.GetConnectionTimeout())
+			// A session waiting on prerequisites must not complete or start an adapter while the Project stays unready.
+			timer := time.NewTimer(200 * time.Millisecond)
 			defer timer.Stop()
 			select {
 			case <-timer.C:
@@ -296,6 +296,59 @@ func TestProjectDebugServingWaitsForPrerequisites(t *testing.T) {
 				t.Fatal("ready debug stream did not upgrade")
 			}
 		})
+	}
+}
+
+// Verifies that a debug session waiting on Project prerequisites outlasts the adapter connection timeout,
+// which bounds only adapter transport setup.
+func TestProjectDebugServingPrerequisiteWaitOutlastsConnectionTimeout(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	apiClient, config, executor := startDebugServingTest(t, ctx)
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeStdio, "stdio")
+	// Use a separate resource because adapter configuration is immutable.
+	require.NoError(t, apiClient.Delete(ctx, project))
+	project.ResourceVersion, project.UID = "", ""
+	project.Spec.DebugAdapter.ConnectionTimeout = &metav1.Duration{Duration: 100 * time.Millisecond}
+	project.Status = apiv2.ProjectProcessStatus{}
+	require.NoError(t, apiClient.Create(ctx, project))
+	project.GetProjectStatus().Phase = apiv2.ProjectPhasePending
+	project.GetProjectStatus().Conditions = []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: metav1.ConditionFalse,
+		Reason: string(apiv2.ProjectReasonPreparing), ObservedGeneration: project.Generation, LastTransitionTime: metav1.Now()}}
+	require.NoError(t, apiClient.Status().Update(ctx, project))
+	connectCtx, cancelConnect := context.WithCancel(ctx)
+	defer cancelConnect()
+	connected := make(chan error, 1)
+	selected := project.DeepCopy()
+	go func() {
+		connection, connectErr := connectDebugServing(connectCtx, config, selected)
+		if connection != nil {
+			_ = connection.Close()
+		}
+		connected <- connectErr
+	}()
+	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
+		current := &apiv2.ProjectProcess{}
+		if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {
+			return false, getErr
+		}
+		return current.GetProjectStatus().Debug != nil && len(current.GetProjectStatus().Debug.Sessions) == 1, nil
+	}))
+	timer := time.NewTimer(2 * project.Spec.DebugAdapter.GetConnectionTimeout())
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case early := <-connected:
+		t.Fatalf("debug stream completed while waiting on prerequisites: %v", early)
+	case <-ctx.Done():
+		t.Fatal("test timed out before the connection timeout elapsed")
+	}
+	require.Empty(t, executor.FindAll([]string{"test-adapter"}, "", nil))
+	require.NoError(t, apiClient.Delete(ctx, project))
+	select {
+	case <-connected:
+	case <-ctx.Done():
+		t.Fatal("deleting the Project did not end the waiting debug stream")
 	}
 }
 

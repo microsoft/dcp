@@ -665,7 +665,8 @@ func TestBridgeShutdownBoundsClientBackpressure(t *testing.T) {
 	lifetime, cancelLifetime := testutil.GetTestContext(t, time.Minute)
 	defer cancelLifetime()
 	ctx, cancel := context.WithCancelCause(lifetime)
-	_, adapter, done := bridgeEndpoints(t, ctx, 20*time.Millisecond, nil)
+	// The grace must outlast the adapter reading the injected disconnect; the client never reads, so it still expires.
+	_, adapter, done := bridgeEndpoints(t, ctx, time.Second, nil)
 	require.NoError(t, adapter.WriteMessage(Message{
 		"seq": json.RawMessage("1"), "type": json.RawMessage(`"event"`), "event": json.RawMessage(`"output"`),
 	}))
