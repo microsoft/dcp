@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -17,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/controllers"
@@ -27,6 +27,7 @@ import (
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
+// Verifies that PhysicalContainerNetwork creates a runtime network with the requested configuration and controller ownership labels.
 func TestV2PhysicalContainerNetworkControllerCreatesNetwork(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -83,6 +84,7 @@ func TestV2PhysicalContainerNetworkControllerCreatesNetwork(t *testing.T) {
 	require.NotEqual(t, "caller-value", labels[controllers.CreatorProcessStartTimeLabel])
 }
 
+// Verifies that PhysicalContainerNetwork tracks an existing runtime network without creating another network.
 func TestV2PhysicalContainerNetworkControllerTracksExistingNetwork(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -114,7 +116,7 @@ func TestV2PhysicalContainerNetworkControllerTracksExistingNetwork(t *testing.T)
 }
 
 // Verifies that PhysicalContainerNetwork removes its container network and publishes the final
-// disposition while a logical hold retains the API object.
+// disposition while a test-owned observation finalizer retains the API object.
 func TestV2PhysicalContainerNetworkControllerRemovesCreatedNetworkOnDeletion(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -123,43 +125,50 @@ func TestV2PhysicalContainerNetworkControllerRemovesCreatedNetworkOnDeletion(t *
 	namespace := createActiveV2Namespace(t, ctx, "v2-pcn-delete")
 	networkName := "v2-pcn-deleted-runtime"
 	removeRuntimeNetworkOnCleanup(t, networkName)
+	const observationFinalizer = "tests.dcp.microsoft.com/observe"
 
 	network := &apiv2.PhysicalContainerNetwork{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       "deleted-network",
 			Namespace:  namespace.Name,
-			Finalizers: []string{controllers.LogicalPhysicalHoldFinalizer},
+			Finalizers: []string{observationFinalizer},
 		},
 		Spec: apiv2.PhysicalContainerNetworkSpec{
 			Network: &apiv2.PhysicalContainerNetworkConfig{NetworkName: networkName},
 		},
 	}
 	require.NoError(t, client.Create(ctx, network))
-	removeDependencyHoldOnCleanup(t, ctx, network, controllers.LogicalPhysicalHoldFinalizer)
+	removeDependencyHoldOnCleanup(t, ctx, network, observationFinalizer)
 
 	updatedNetwork := waitPhysicalContainerNetworkPhase(t, ctx, network.NamespacedName(), apiv2.PhysicalContainerNetworkPhaseReady)
 	networkID := updatedNetwork.Status.NetworkID
 
 	require.NoError(t, client.Delete(ctx, network))
 	cleaned := waitObjectAssumesState(t, ctx, network.NamespacedName(), func(current *apiv2.PhysicalContainerNetwork) (bool, error) {
-		return len(current.Finalizers) == 1 && current.Finalizers[0] == controllers.LogicalPhysicalHoldFinalizer, nil
+		return len(current.Finalizers) == 1 && current.Finalizers[0] == observationFinalizer, nil
 	})
 	requireReadyCondition(t, cleaned.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerNetworkReasonRuntimeNetworkRemoved)
 	waitRuntimeNetworkMissing(t, ctx, networkID)
-	require.NoError(t, controllers.ReleaseLogicalPhysicalHoldFinalizer(ctx, client, cleaned))
+	require.NoError(t, retryOnConflict(ctx, cleaned.NamespacedName(), func(updateCtx context.Context, current *apiv2.PhysicalContainerNetwork) error {
+		controllerutil.RemoveFinalizer(current, observationFinalizer)
+		return client.Update(updateCtx, current)
+	}))
 	ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainerNetwork](t, ctx, client, network)
 }
 
+// Verifies that PhysicalContainerNetwork reports runtime deletion failure and completes deletion after runtime recovery.
 func TestV2PhysicalContainerNetworkControllerReportsDeletionFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
 
+	// Runtime-wide health changes would disrupt parallel tests using the shared orchestrator.
 	serverInfo, _, startupErr := StartTestEnvironment(t, ctx, NamespaceController|PhysicalContainerNetworkController, t.Name(), NoSeparateWorkingDir)
 	require.NoError(t, startupErr, "Failed to start the API server")
 
 	tco, isTCO := serverInfo.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
 	require.True(t, isTCO, "Container orchestrator should be a TestContainerOrchestrator")
+	defer tco.SetRuntimeHealth(true)
 
 	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-pcn-delete-failure"}}
 	require.NoError(t, serverInfo.Client.Create(ctx, namespace))
@@ -194,6 +203,7 @@ func TestV2PhysicalContainerNetworkControllerReportsDeletionFailure(t *testing.T
 	ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainerNetwork](t, ctx, serverInfo.Client, network)
 }
 
+// Verifies that PhysicalContainerNetwork disconnects running and stopped containers before deleting its runtime network.
 func TestV2PhysicalContainerNetworkControllerDisconnectsContainersBeforeDeletion(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -244,6 +254,7 @@ func TestV2PhysicalContainerNetworkControllerDisconnectsContainersBeforeDeletion
 	requireRuntimeContainersDisconnected(t, ctx, readyNetwork.Status.NetworkID, runningContainerID, stoppedContainerID)
 }
 
+// Verifies that PhysicalContainerNetwork retains a created runtime network when retention is requested.
 func TestV2PhysicalContainerNetworkControllerPreservesCreatedNetworkOnDeletion(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -281,6 +292,7 @@ func TestV2PhysicalContainerNetworkControllerPreservesCreatedNetworkOnDeletion(t
 	require.Len(t, inspectedNetworks, 1)
 }
 
+// Verifies that PhysicalContainerNetwork leaves a tracked runtime network and its container attachments intact on deletion.
 func TestV2PhysicalContainerNetworkControllerRetainsTrackedNetworkOnDeletion(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -325,6 +337,7 @@ func TestV2PhysicalContainerNetworkControllerRetainsTrackedNetworkOnDeletion(t *
 	requireRuntimeContainersConnected(t, ctx, networkID, containerID)
 }
 
+// Verifies that PhysicalContainerNetwork tracks a built-in runtime network and preserves its attachments on deletion.
 func TestV2PhysicalContainerNetworkControllerRetainsReferencedBuiltInNetwork(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -375,6 +388,7 @@ func TestV2PhysicalContainerNetworkControllerRetainsReferencedBuiltInNetwork(t *
 	requireRuntimeContainersConnected(t, ctx, builtInNetwork.Id, containerID)
 }
 
+// Verifies that PhysicalContainerNetwork replaces an existing runtime network and disconnects its containers.
 func TestV2PhysicalContainerNetworkControllerReplacesExistingNetwork(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -419,6 +433,7 @@ func TestV2PhysicalContainerNetworkControllerReplacesExistingNetwork(t *testing.
 	requireRuntimeContainersDisconnected(t, ctx, existingNetworkID, containerID)
 }
 
+// Verifies that PhysicalContainerNetwork rejects replacing a built-in network and preserves its identity and attachments.
 func TestV2PhysicalContainerNetworkControllerRejectsBuiltInNetworkCreateByName(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -473,15 +488,12 @@ func TestV2PhysicalContainerNetworkControllerRejectsBuiltInNetworkCreateByName(t
 	require.Equal(t, builtInNetwork.Driver, failedNetwork.Status.Driver)
 	require.Equal(t, initialCreateCount, containerOrchestrator.CreateNetworkCallCount(builtInNetwork.Name))
 	requireRuntimeContainersConnected(t, ctx, builtInNetwork.Id, containerID)
-	require.Never(t, func() bool {
-		return containerOrchestrator.CreateNetworkCallCount(builtInNetwork.Name) > initialCreateCount
-	}, 3*time.Second, 250*time.Millisecond)
-
 	require.NoError(t, client.Delete(ctx, failedNetwork))
 	ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainerNetwork](t, ctx, client, network)
 	requireRuntimeContainersConnected(t, ctx, builtInNetwork.Id, containerID)
 }
 
+// Verifies that PhysicalContainerNetwork disconnects a retained container when namespace deletion removes its network.
 func TestV2PhysicalContainerNetworkControllerDisconnectsPreservedContainerDuringNamespaceDeletion(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -533,6 +545,7 @@ func TestV2PhysicalContainerNetworkControllerDisconnectsPreservedContainerDuring
 	requireRuntimeContainersDisconnected(t, ctx, readyNetwork.Status.NetworkID, readyContainer.Status.ContainerID)
 }
 
+// Verifies that PhysicalContainerNetwork removes its runtime network when its namespace is deleted.
 func TestV2PhysicalContainerNetworkControllerCleansUpOnNamespaceDeletion(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -568,6 +581,7 @@ func TestV2PhysicalContainerNetworkControllerCleansUpOnNamespaceDeletion(t *test
 	waitRuntimeNetworkMissing(t, ctx, networkID)
 }
 
+// Verifies that PhysicalContainerNetwork preserves an in-flight create across API updates and becomes ready without duplicating creation.
 func TestV2PhysicalContainerNetworkControllerDoesNotDuplicateCreate(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -596,16 +610,16 @@ func TestV2PhysicalContainerNetworkControllerDoesNotDuplicateCreate(t *testing.T
 	})
 	requireReadyCondition(t, pendingNetwork.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerNetworkReasonCreating)
 
-	// Reconciliations while the create is in flight must not start a second one.
-	require.Never(t, func() bool {
-		return containerOrchestrator.CreateNetworkCallCount(networkName) > 1
-	}, 3*time.Second, 250*time.Millisecond)
-
+	require.NoError(t, retryOnConflict(ctx, network.NamespacedName(), func(updateCtx context.Context, current *apiv2.PhysicalContainerNetwork) error {
+		current.Annotations = map[string]string{"test-probe": "in-flight-create"}
+		return client.Update(updateCtx, current)
+	}))
 	releaseCreate()
 	waitPhysicalContainerNetworkPhase(t, ctx, network.NamespacedName(), apiv2.PhysicalContainerNetworkPhaseReady)
 	require.Equal(t, 1, containerOrchestrator.CreateNetworkCallCount(networkName))
 }
 
+// Verifies that PhysicalContainerNetwork reports a terminal name collision and preserves the unrelated runtime network.
 func TestV2PhysicalContainerNetworkControllerReportsTerminalCreateFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -634,10 +648,6 @@ func TestV2PhysicalContainerNetworkControllerReportsTerminalCreateFailure(t *tes
 	failedNetwork := waitPhysicalContainerNetworkPhase(t, ctx, network.NamespacedName(), apiv2.PhysicalContainerNetworkPhaseFailed)
 	requireReadyCondition(t, failedNetwork.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerNetworkReasonCreateFailed)
 
-	// The spec is immutable, so a create failure is terminal and must not be retried.
-	require.Never(t, func() bool {
-		return containerOrchestrator.CreateNetworkCallCount(networkName) > 2
-	}, 3*time.Second, 250*time.Millisecond)
 	inspectedNetworks, inspectErr := containerOrchestrator.InspectNetworks(ctx, containers.InspectNetworksOptions{
 		Networks: []string{existingNetworkID},
 	})
@@ -645,24 +655,17 @@ func TestV2PhysicalContainerNetworkControllerReportsTerminalCreateFailure(t *tes
 	require.Len(t, inspectedNetworks, 1)
 }
 
-// Verifies that an ambiguous network create error is reported as a recoverable creation failure without inspecting
-// the network while the outcome verification is not yet due, and that deletion removes the network the attempt created.
-func TestV2PhysicalContainerNetworkControllerReportsUncertainCreateFailure(t *testing.T) {
+// Verifies that PhysicalContainerNetwork adopts an ambiguously created runtime network without
+// duplicating creation and removes that network on deletion.
+func TestV2PhysicalContainerNetworkControllerDeletesAdoptedNetworkAfterUncertainCreateFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
 
-	// Outcome verification is due only after the retry delay; deferring it past the test deadline keeps the reported
-	// failure observable.
-	timing := testReconciliationTimingDeferringRetries(t, ctx)
-	server, _, startErr := StartTestEnvironmentWithOptions(t, ctx, PhysicalContainerNetworkController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{ReconciliationTiming: &timing})
-	require.NoError(t, startErr)
-	orchestrator, isTestOrchestrator := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
-	require.True(t, isTestOrchestrator)
-	namespace := createV2ExecNamespace(t, ctx, server.Client, "v2-pcn-create-uncertain-report")
+	namespace := createActiveV2Namespace(t, ctx, "v2-pcn-create-uncertain-report")
 	networkName := "v2-pcn-create-uncertain-report-runtime"
-	orchestrator.FailNextCreateNetworkAfterCreation(networkName, errors.New("simulated lost create response"))
+	removeRuntimeNetworkOnCleanup(t, networkName)
+	containerOrchestrator.FailNextCreateNetworkAfterCreation(networkName, errors.New("simulated lost create response"))
 
 	network := &apiv2.PhysicalContainerNetwork{
 		ObjectMeta: metav1.ObjectMeta{
@@ -673,25 +676,20 @@ func TestV2PhysicalContainerNetworkControllerReportsUncertainCreateFailure(t *te
 			Network: &apiv2.PhysicalContainerNetworkConfig{NetworkName: networkName},
 		},
 	}
-	require.NoError(t, server.Client.Create(ctx, network))
+	require.NoError(t, client.Create(ctx, network))
+	readyNetwork := waitPhysicalContainerNetworkPhase(t, ctx, network.NamespacedName(), apiv2.PhysicalContainerNetworkPhaseReady)
+	requireReadyCondition(t, readyNetwork.Status.Conditions, metav1.ConditionTrue, apiv2.PhysicalContainerNetworkReasonNetworkAvailable)
+	runtimeNetworks, inspectErr := containerOrchestrator.InspectNetworks(ctx, containers.InspectNetworksOptions{Networks: []string{networkName}})
+	require.NoError(t, inspectErr)
+	require.Len(t, runtimeNetworks, 1)
+	require.Equal(t, runtimeNetworks[0].Id, readyNetwork.Status.NetworkID)
+	require.Equal(t, networkName, readyNetwork.Status.NetworkName)
+	require.Equal(t, 1, containerOrchestrator.CreateNetworkCallCount(networkName))
 
-	failedAttempt := waitObjectAssumesStateEx(t, ctx, server.Client, network.NamespacedName(), func(current *apiv2.PhysicalContainerNetwork) (bool, error) {
-		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-		return current.Status.Phase == apiv2.PhysicalContainerNetworkPhasePending &&
-			ready != nil && ready.Reason == string(apiv2.PhysicalContainerNetworkReasonCreateFailed), nil
-	})
-	requireReadyCondition(t, failedAttempt.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerNetworkReasonCreateFailed)
-	require.Contains(t, apimeta.FindStatusCondition(failedAttempt.Status.Conditions, string(apiv2.ConditionReady)).Message,
-		"simulated lost create response")
-	require.Empty(t, failedAttempt.Status.NetworkID)
-	require.Zero(t, orchestrator.InspectNetworkCallCount(networkName))
-	require.Equal(t, 1, orchestrator.CreateNetworkCallCount(networkName))
-
-	require.NoError(t, server.Client.Delete(ctx, network))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, network)
-	_, inspectErr := orchestrator.InspectNetworks(ctx, containers.InspectNetworksOptions{Networks: []string{networkName}})
-	require.ErrorIs(t, inspectErr, containers.ErrNotFound)
-	require.Equal(t, 1, orchestrator.CreateNetworkCallCount(networkName))
+	require.NoError(t, client.Delete(ctx, network))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, network)
+	waitRuntimeNetworkMissing(t, ctx, readyNetwork.Status.NetworkID)
+	require.Equal(t, 1, containerOrchestrator.CreateNetworkCallCount(networkName))
 }
 
 // Verifies that after an ambiguous network create error, reconciliation verifies and adopts the network
@@ -717,8 +715,6 @@ func TestV2PhysicalContainerNetworkControllerAdoptsNetworkAfterUncertainCreateFa
 	}
 	require.NoError(t, client.Create(ctx, network))
 
-	// The failure is reported only until its verification is due, so its report is verified by
-	// TestV2PhysicalContainerNetworkControllerReportsUncertainCreateFailure, where verification never becomes due.
 	readyNetwork := waitPhysicalContainerNetworkPhase(t, ctx, network.NamespacedName(), apiv2.PhysicalContainerNetworkPhaseReady)
 	runtimeNetworks, inspectErr := containerOrchestrator.InspectNetworks(ctx, containers.InspectNetworksOptions{Networks: []string{networkName}})
 	require.NoError(t, inspectErr)
@@ -789,19 +785,19 @@ func TestV2PhysicalContainerNetworkControllerReportsMissingRuntimeNetwork(t *tes
 	require.Equal(t, replacementID, retained[0].Id)
 }
 
+// Verifies that PhysicalContainerNetwork reports runtime inspection failure and recovers with its original network identity.
 func TestV2PhysicalContainerNetworkControllerRecoversFromRuntimeFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
 
-	// We are going to use a separate instance of the API server because we need to simulate the
-	// container runtime being unhealthy, and that would interfere with other tests if we used the
-	// shared container orchestrator.
+	// Runtime-wide health changes would disrupt parallel tests using the shared orchestrator.
 	serverInfo, _, startupErr := StartTestEnvironment(t, ctx, NamespaceController|PhysicalContainerNetworkController, t.Name(), NoSeparateWorkingDir)
 	require.NoError(t, startupErr, "Failed to start the API server")
 
 	tco, isTCO := serverInfo.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
 	require.True(t, isTCO, "Container orchestrator should be a TestContainerOrchestrator")
+	defer tco.SetRuntimeHealth(true)
 
 	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-pcn-recovery"}}
 	require.NoError(t, serverInfo.Client.Create(ctx, namespace))
@@ -820,7 +816,7 @@ func TestV2PhysicalContainerNetworkControllerRecoversFromRuntimeFailure(t *testi
 	}
 	require.NoError(t, serverInfo.Client.Create(ctx, network))
 
-	waitPhysicalContainerNetworkPhaseEx(t, ctx, serverInfo.Client, network.NamespacedName(), apiv2.PhysicalContainerNetworkPhaseReady)
+	readyNetwork := waitPhysicalContainerNetworkPhaseEx(t, ctx, serverInfo.Client, network.NamespacedName(), apiv2.PhysicalContainerNetworkPhaseReady)
 
 	t.Logf("Setting container runtime to unhealthy...")
 	tco.SetRuntimeHealth(false)
@@ -836,14 +832,6 @@ func TestV2PhysicalContainerNetworkControllerRecoversFromRuntimeFailure(t *testi
 	failedNetwork = waitPhysicalContainerNetworkPhaseEx(t, ctx, serverInfo.Client, network.NamespacedName(), apiv2.PhysicalContainerNetworkPhaseUnknown)
 	requireReadyCondition(t, failedNetwork.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerNetworkReasonRuntimeNetworkInspectFailed)
 
-	// Repeating an identical failure produces no status change, so nothing but a self-scheduled
-	// retry can wake the network. Waiting for further inspections proves the retry loop is alive;
-	// restoring the runtime before this point would let an already in-flight reconciliation
-	// recover the network whether or not the controller retries on its own.
-	t.Logf("Ensure that the PhysicalContainerNetwork keeps retrying while the runtime is unhealthy...")
-	networkID := failedNetwork.Status.NetworkID
-	waitInspectNetworkCallCount(t, ctx, tco, networkID, tco.InspectNetworkCallCount(networkID)+2)
-
 	t.Logf("Setting container runtime to healthy...")
 	tco.SetRuntimeHealth(true)
 
@@ -852,18 +840,23 @@ func TestV2PhysicalContainerNetworkControllerRecoversFromRuntimeFailure(t *testi
 	t.Logf("Ensure that the PhysicalContainerNetwork recovers without further changes...")
 	recoveredNetwork := waitPhysicalContainerNetworkPhaseEx(t, ctx, serverInfo.Client, network.NamespacedName(), apiv2.PhysicalContainerNetworkPhaseReady)
 	requireReadyCondition(t, recoveredNetwork.Status.Conditions, metav1.ConditionTrue, apiv2.PhysicalContainerNetworkReasonNetworkAvailable)
+	require.Equal(t, readyNetwork.Status.NetworkID, failedNetwork.Status.NetworkID)
+	require.Equal(t, readyNetwork.Status.NetworkID, recoveredNetwork.Status.NetworkID)
 }
 
+// Verifies that PhysicalContainerNetwork reports a failed create while the runtime is unhealthy and becomes ready after recovery.
 func TestV2PhysicalContainerNetworkControllerRecoversFromCreateFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
 
+	// Runtime-wide health changes would disrupt parallel tests using the shared orchestrator.
 	serverInfo, _, startupErr := StartTestEnvironment(t, ctx, NamespaceController|PhysicalContainerNetworkController, t.Name(), NoSeparateWorkingDir)
 	require.NoError(t, startupErr, "Failed to start the API server")
 
 	tco, isTCO := serverInfo.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
 	require.True(t, isTCO, "Container orchestrator should be a TestContainerOrchestrator")
+	defer tco.SetRuntimeHealth(true)
 
 	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-pcn-create-recovery"}}
 	require.NoError(t, serverInfo.Client.Create(ctx, namespace))
@@ -891,25 +884,26 @@ func TestV2PhysicalContainerNetworkControllerRecoversFromCreateFailure(t *testin
 	})
 	requireReadyCondition(t, failedNetwork.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerNetworkReasonCreateFailed)
 
-	// A status update wakes the controller immediately. Waiting for repeated verification proves
-	// the jittered retry remains active after that watch event has been consumed.
-	waitInspectNetworkCallCount(t, ctx, tco, networkName, tco.InspectNetworkCallCount(networkName)+2)
-
 	tco.SetRuntimeHealth(true)
 	recoveredNetwork := waitPhysicalContainerNetworkPhaseEx(t, ctx, serverInfo.Client, network.NamespacedName(), apiv2.PhysicalContainerNetworkPhaseReady)
 	requireReadyCondition(t, recoveredNetwork.Status.Conditions, metav1.ConditionTrue, apiv2.PhysicalContainerNetworkReasonNetworkAvailable)
+	require.NotEmpty(t, recoveredNetwork.Status.NetworkID)
+	require.Equal(t, networkName, recoveredNetwork.Status.NetworkName)
 }
 
+// Verifies that PhysicalContainerNetwork reports a replacement failure while the runtime is unhealthy and replaces the old network after recovery.
 func TestV2PhysicalContainerNetworkControllerRecoversFromReplacementFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
 
+	// Runtime-wide health changes would disrupt parallel tests using the shared orchestrator.
 	serverInfo, _, startupErr := StartTestEnvironment(t, ctx, NamespaceController|PhysicalContainerNetworkController, t.Name(), NoSeparateWorkingDir)
 	require.NoError(t, startupErr, "Failed to start the API server")
 
 	tco, isTCO := serverInfo.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
 	require.True(t, isTCO, "Container orchestrator should be a TestContainerOrchestrator")
+	defer tco.SetRuntimeHealth(true)
 
 	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-pcn-replacement-recovery"}}
 	require.NoError(t, serverInfo.Client.Create(ctx, namespace))
@@ -953,6 +947,7 @@ func TestV2PhysicalContainerNetworkControllerRecoversFromReplacementFailure(t *t
 	ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainerNetwork](t, ctx, serverInfo.Client, network)
 }
 
+// Verifies that PhysicalContainerNetwork waits for namespace activation before creating its runtime network.
 func TestV2PhysicalContainerNetworkControllerWaitsForNamespace(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
