@@ -22,18 +22,21 @@ import (
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
-// Verifies that PhysicalContainer treats runtime disappearance during an in-flight stop as successful
-// completion for running and restarting containers, allowing LogicalContainer to finish stopping.
+// Verifies that PhysicalContainer treats runtime disappearance after observing Stop as successful
+// completion for running, restarting, unknown, and removing containers, allowing LogicalContainer to finish stopping.
 func TestV2ContainerStopCompletesWhenRuntimeDisappears(t *testing.T) {
 	t.Parallel()
 	for _, testCase := range []struct {
-		name   string
-		status containers.ContainerStatus
-		phase  apiv2.PhysicalContainerPhase
-		reason apiv2.ConditionReason
+		name      string
+		status    containers.ContainerStatus
+		phase     apiv2.PhysicalContainerPhase
+		reason    apiv2.ConditionReason
+		blockStop bool
 	}{
-		{"running", containers.ContainerStatusRunning, apiv2.PhysicalContainerPhaseRunning, apiv2.PhysicalContainerReasonRuntimeContainerRunning},
-		{"starting", containers.ContainerStatusRestarting, apiv2.PhysicalContainerPhasePending, apiv2.PhysicalContainerReasonRuntimeContainerRestarting},
+		{"running", containers.ContainerStatusRunning, apiv2.PhysicalContainerPhaseRunning, apiv2.PhysicalContainerReasonRuntimeContainerRunning, true},
+		{"starting", containers.ContainerStatusRestarting, apiv2.PhysicalContainerPhasePending, apiv2.PhysicalContainerReasonRuntimeContainerRestarting, true},
+		{"unknown", containers.ContainerStatus("unrecognized"), apiv2.PhysicalContainerPhaseUnknown, apiv2.PhysicalContainerReasonRuntimeContainerStatusUnknown, false},
+		{"removing", containers.ContainerStatusRemoving, apiv2.PhysicalContainerPhasePending, apiv2.PhysicalContainerReasonRuntimeContainerRemoving, false},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
@@ -46,17 +49,33 @@ func TestV2ContainerStopCompletesWhenRuntimeDisappears(t *testing.T) {
 				ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
 				return current.Status.Phase == testCase.phase && ready != nil && ready.Reason == string(testCase.reason), nil
 			})
-			releaseStop := containerOrchestrator.BlockStopContainers(target.Status.ContainerID)
-			t.Cleanup(releaseStop)
+			var releaseStop func()
+			if testCase.blockStop {
+				releaseStop = containerOrchestrator.BlockStopContainers(target.Status.ContainerID)
+				t.Cleanup(releaseStop)
+			}
 			require.NoError(t, client.Patch(ctx, target, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
-			require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(context.Context) (bool, error) {
-				return containerOrchestrator.StopContainerCallCount(target.Status.ContainerID) > 0, nil
-			}))
+			if testCase.blockStop {
+				require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(context.Context) (bool, error) {
+					return containerOrchestrator.StopContainerCallCount(target.Status.ContainerID) > 0, nil
+				}))
+			} else {
+				waitObjectAssumesState(t, ctx, physicalName, func(current *apiv2.PhysicalContainer) (bool, error) {
+					ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+					return current.Spec.Stop && ready != nil && ready.ObservedGeneration == current.Generation, nil
+				})
+				waitObjectAssumesState(t, ctx, target.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
+					ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+					return current.Spec.Stop && ready != nil && ready.ObservedGeneration == current.Generation, nil
+				})
+			}
 			_, removeErr := containerOrchestrator.RemoveContainers(ctx, containers.RemoveContainersOptions{
 				Containers: []string{target.Status.ContainerID}, Force: true,
 			})
 			require.NoError(t, removeErr)
-			releaseStop()
+			if releaseStop != nil {
+				releaseStop()
+			}
 			stopped := waitObjectAssumesState(t, ctx, physicalName, func(current *apiv2.PhysicalContainer) (bool, error) {
 				return current.Status.Phase == apiv2.PhysicalContainerPhaseExited, nil
 			})
