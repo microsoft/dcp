@@ -8,6 +8,7 @@ package integration_test
 import (
 	"context"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -20,6 +21,7 @@ import (
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/containers"
+	internal_testutil "github.com/microsoft/dcp/internal/testutil"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/testutil"
@@ -271,6 +273,89 @@ func TestV2LogicalEndpointsWithdrawOnTerminalState(t *testing.T) {
 			require.Empty(t, endpoints.Items)
 			require.NoError(t, client.Get(ctx, ctrl_client.ObjectKeyFromObject(workload.logical), workload.logical))
 			require.True(t, workload.logical.GetDeletionTimestamp().IsZero())
+			require.NoError(t, client.Delete(ctx, namespace))
+			ctrl_testutil.WaitObjectDeleted(t, ctx, client, namespace)
+		})
+	}
+}
+
+// Verifies that logical workloads withdraw their endpoints while a requested stop is still in progress,
+// keep their service and its allocated address, and report Exited/Stopped once the stop completes.
+func TestV2LogicalEndpointsWithdrawWhileStopping(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"process", "container"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+			defer cancel()
+			namespace := createActiveV2Namespace(t, ctx, "stopping-endpoints-"+kind)
+			stopping := make(chan struct{})
+			releaseStop := make(chan struct{})
+			allowStop := sync.OnceFunc(func() { close(releaseStop) })
+			defer allowStop()
+			if kind == "process" {
+				criteria := internal_testutil.ProcessSearchCriteria{Command: []string{namespace.Name + "-process"}}
+				signaled := sync.OnceFunc(func() { close(stopping) })
+				testProcessExecutor.InstallAutoExecution(internal_testutil.AutoExecution{
+					Condition: criteria,
+					RunCommand: func(execution *internal_testutil.ProcessExecution) int32 {
+						select {
+						case <-execution.Signal:
+						case <-ctx.Done():
+							return 0
+						}
+						signaled()
+						select {
+						case <-releaseStop:
+						case <-ctx.Done():
+						}
+						return 0
+					},
+				})
+				defer testProcessExecutor.RemoveAutoExecution(criteria)
+			}
+			workload := createEndpointCleanupWorkload(t, ctx, client, namespace.Name, kind)
+			if logical, isContainer := workload.logical.(*apiv2.LogicalContainer); isContainer {
+				allowStop = containerOrchestrator.BlockStopContainers(logical.Status.ContainerID)
+				defer allowStop()
+			}
+
+			require.NoError(t, client.Patch(ctx, workload.logical, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
+			if logical, isContainer := workload.logical.(*apiv2.LogicalContainer); isContainer {
+				require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(context.Context) (bool, error) {
+					return containerOrchestrator.StopContainerCallCount(logical.Status.ContainerID) > 0, nil
+				}))
+			} else {
+				select {
+				case <-stopping:
+				case <-ctx.Done():
+					t.Fatal("the process was not signaled to stop")
+				}
+			}
+
+			service := waitObjectAssumesState(t, ctx, workload.service.NamespacedName(), func(current *apiv2.LogicalService) (bool, error) {
+				return current.Status.Phase == apiv2.LogicalServicePhaseRunning && !logicalServiceReady(current), nil
+			})
+			require.Equal(t, workload.service.UID, service.UID)
+			require.Equal(t, workload.service.Status.EffectiveAddresses, service.Status.EffectiveAddresses)
+			var endpoints apiv2.ServiceEndpointList
+			require.NoError(t, client.List(ctx, &endpoints, ctrl_client.InNamespace(namespace.Name)))
+			require.Empty(t, endpoints.Items)
+
+			allowStop()
+			if logical, isProcess := workload.logical.(*apiv2.LogicalProcess); isProcess {
+				stopped := waitLogicalProcessPhase(t, ctx, logical.NamespacedName(), apiv2.LogicalProcessPhaseExited)
+				requireReadyCondition(t, stopped.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalProcessReasonStopped)
+			} else {
+				stopped := waitObjectAssumesState(t, ctx, ctrl_client.ObjectKeyFromObject(workload.logical), func(current *apiv2.LogicalContainer) (bool, error) {
+					return current.Status.Phase == apiv2.LogicalContainerPhaseExited, nil
+				})
+				requireReadyCondition(t, stopped.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalContainerReasonStopped)
+				physical := &apiv2.PhysicalContainer{}
+				require.NoError(t, client.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: stopped.Status.PhysicalContainerRef}, physical))
+				require.False(t, physical.Status.FinishedAt.IsZero())
+				require.True(t, physical.Status.FinishedAt.Equal(&stopped.Status.FinishedAt))
+			}
 			require.NoError(t, client.Delete(ctx, namespace))
 			ctrl_testutil.WaitObjectDeleted(t, ctx, client, namespace)
 		})

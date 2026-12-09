@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"google.golang.org/grpc"
 	clientgorest "k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrl_cache "sigs.k8s.io/controller-runtime/pkg/cache"
@@ -24,7 +23,6 @@ import (
 	"github.com/microsoft/dcp/controllers"
 	"github.com/microsoft/dcp/internal/containers"
 	"github.com/microsoft/dcp/internal/dcpproc"
-	dcptunproto "github.com/microsoft/dcp/internal/dcptun/proto"
 	"github.com/microsoft/dcp/internal/health"
 	"github.com/microsoft/dcp/internal/proxy"
 	"github.com/microsoft/dcp/internal/statestore"
@@ -342,22 +340,12 @@ func StartTestEnvironmentWithOptions(
 	}
 
 	outputCleanupQueue := resiliency.NewWorkQueue(ctx, controllers.MaxConcurrentReconciles)
-	controllerAPIReaders := make(map[IncludedController]ctrl_client.Reader)
-	for _, controller := range []IncludedController{
-		LogicalContainerController, LogicalContainerNetworkController, LogicalProcessController, PhysicalContainerImageController,
-		PhysicalContainerController, PhysicalContainerExecController, LogicalContainerExecController, ProjectController,
-		LogicalContainerTunnelProxyController,
-	} {
-		if inclCtrl&controller == 0 {
-			continue
-		}
-		controllerAPIReaders[controller] = mgr.GetAPIReader()
-	}
+	apiReader := mgr.GetAPIReader()
 	if inclCtrl&LogicalContainerController != 0 {
 		logicalContainerR := controllers.NewLogicalContainerReconciler(
 			ctx,
 			mgr.GetClient(),
-			controllerAPIReaders[LogicalContainerController],
+			apiReader,
 			log.WithName("LogicalContainerReconciler"),
 			serverInfo.ContainerOrchestrator,
 			controllers.LogicalContainerReconcilerConfig{
@@ -374,7 +362,7 @@ func StartTestEnvironmentWithOptions(
 
 	if inclCtrl&LogicalContainerNetworkController != 0 {
 		logicalNetworkR := controllers.NewLogicalContainerNetworkReconciler(
-			ctx, mgr.GetClient(), controllerAPIReaders[LogicalContainerNetworkController], log.WithName("LogicalContainerNetworkReconciler"),
+			ctx, mgr.GetClient(), apiReader, log.WithName("LogicalContainerNetworkReconciler"),
 			serverInfo.ContainerOrchestrator, harvester,
 			controllers.LogicalContainerNetworkReconcilerConfig{
 				StateStore: stateStore, ResourceLeaseOwner: leaseOwner, WorkloadID: options.WorkloadID,
@@ -390,7 +378,7 @@ func StartTestEnvironmentWithOptions(
 
 	if inclCtrl&LogicalProcessController != 0 {
 		logicalProcessR := controllers.NewLogicalProcessReconciler(
-			ctx, mgr.GetClient(), controllerAPIReaders[LogicalProcessController], log.WithName("LogicalProcessReconciler"), pex,
+			ctx, mgr.GetClient(), apiReader, log.WithName("LogicalProcessReconciler"), pex,
 			outputCleanupQueue,
 			controllers.LogicalProcessReconcilerConfig{
 				StateStore: stateStore, ResourceLeaseOwner: leaseOwner, WorkloadID: options.WorkloadID,
@@ -407,14 +395,14 @@ func StartTestEnvironmentWithOptions(
 	if inclCtrl&ProjectController != 0 {
 		projectExecutor := process.NewOSExecutor(log.WithName("ProjectProcessExecutor"))
 		_ = context.AfterFunc(ctx, projectExecutor.Dispose)
-		projectProcessR := controllers.NewProjectProcessReconciler(ctx, mgr.GetClient(), controllerAPIReaders[ProjectController], log.WithName("ProjectProcessReconciler"), projectExecutor)
+		projectProcessR := controllers.NewProjectProcessReconciler(ctx, mgr.GetClient(), apiReader, log.WithName("ProjectProcessReconciler"), projectExecutor)
 		if timingErr := projectProcessR.ConfigureReconciliationTiming(timing); timingErr != nil {
 			return nil, nil, fmt.Errorf("failed to configure ProjectProcess reconciliation timing: %w", timingErr)
 		}
 		if setupErr := projectProcessR.SetupWithManager(mgr, instanceTag+"-ProjectProcessReconciler"); setupErr != nil {
 			return nil, nil, fmt.Errorf("failed to initialize ProjectProcess reconciler: %w", setupErr)
 		}
-		projectContainerR := controllers.NewProjectContainerReconciler(ctx, mgr.GetClient(), controllerAPIReaders[ProjectController], log.WithName("ProjectContainerReconciler"), serverInfo.ContainerOrchestrator.Name())
+		projectContainerR := controllers.NewProjectContainerReconciler(ctx, mgr.GetClient(), apiReader, log.WithName("ProjectContainerReconciler"), serverInfo.ContainerOrchestrator.Name())
 		if timingErr := projectContainerR.ConfigureReconciliationTiming(timing); timingErr != nil {
 			return nil, nil, fmt.Errorf("failed to configure ProjectContainer reconciliation timing: %w", timingErr)
 		}
@@ -427,7 +415,7 @@ func StartTestEnvironmentWithOptions(
 		physicalContainerImageR := controllers.NewPhysicalContainerImageReconciler(
 			ctx,
 			mgr.GetClient(),
-			controllerAPIReaders[PhysicalContainerImageController],
+			apiReader,
 			log.WithName("PhysicalContainerImageReconciler"),
 			serverInfo.ContainerOrchestrator,
 			outputCleanupQueue,
@@ -445,7 +433,7 @@ func StartTestEnvironmentWithOptions(
 		physicalContainerR := controllers.NewPhysicalContainerReconciler(
 			ctx,
 			mgr.GetClient(),
-			controllerAPIReaders[PhysicalContainerController],
+			apiReader,
 			log.WithName("PhysicalContainerReconciler"),
 			serverInfo.ContainerOrchestrator,
 			pex,
@@ -513,7 +501,7 @@ func StartTestEnvironmentWithOptions(
 
 	if inclCtrl&PhysicalContainerExecController != 0 {
 		physicalExecR := controllers.NewPhysicalContainerExecReconciler(
-			ctx, mgr.GetClient(), controllerAPIReaders[PhysicalContainerExecController], log.WithName("PhysicalContainerExecReconciler"), serverInfo.ContainerOrchestrator,
+			ctx, mgr.GetClient(), apiReader, log.WithName("PhysicalContainerExecReconciler"), serverInfo.ContainerOrchestrator,
 			outputCleanupQueue,
 		)
 		if timingErr := physicalExecR.ConfigureReconciliationTiming(timing); timingErr != nil {
@@ -525,7 +513,7 @@ func StartTestEnvironmentWithOptions(
 	}
 	if inclCtrl&LogicalContainerExecController != 0 {
 		logicalExecR := controllers.NewLogicalContainerExecReconciler(
-			ctx, mgr.GetClient(), controllerAPIReaders[LogicalContainerExecController], log.WithName("LogicalContainerExecReconciler"),
+			ctx, mgr.GetClient(), apiReader, log.WithName("LogicalContainerExecReconciler"),
 		)
 		if timingErr := logicalExecR.ConfigureReconciliationTiming(timing); timingErr != nil {
 			return nil, nil, fmt.Errorf("failed to configure LogicalContainerExec reconciliation timing: %w", timingErr)
@@ -597,10 +585,8 @@ func StartTestEnvironmentWithOptions(
 	}
 
 	var tcc *ctrl_testutil.TestTunnelControlClient
-	var tunnelControlClient dcptunproto.TunnelControlClient
 	if inclCtrl&(ContainerNetworkTunnelProxyController|LogicalContainerTunnelProxyController) != 0 {
 		tcc = ctrl_testutil.NewTestTunnelControlClient()
-		tunnelControlClient = tcc
 	}
 
 	if inclCtrl&ContainerNetworkTunnelProxyController != 0 {
@@ -614,7 +600,7 @@ func StartTestEnvironmentWithOptions(
 		tprOpts := controllers.ContainerNetworkTunnelProxyReconcilerConfig{
 			ProcessExecutor:              pex,
 			BuildContextDir:              sessionFolder,
-			MakeTunnelControlClient:      func(_ grpc.ClientConnInterface) dcptunproto.TunnelControlClient { return tunnelControlClient },
+			MakeTunnelControlClient:      tcc.ForConnection,
 			MaxTunnelPreparationAttempts: 2,
 			// Keeps the shutdown drain well within the time shutdownTestEnvironment waits for test environment shutdown.
 			WorkQueueDrainTimeout: 5 * time.Second,
@@ -644,13 +630,13 @@ func StartTestEnvironmentWithOptions(
 	if inclCtrl&LogicalContainerTunnelProxyController != 0 {
 		logicalTunnelConfig := controllers.LogicalContainerTunnelProxyReconcilerConfig{
 			ProcessExecutor: pex, BuildContextDir: sessionFolder, MaxTunnelPreparationAttempts: 2,
-			MakeTunnelControlClient: func(_ grpc.ClientConnInterface) dcptunproto.TunnelControlClient { return tunnelControlClient },
+			MakeTunnelControlClient: tcc.ForConnection,
 		}
 		if options.ConfigureLogicalTunnelProxy != nil {
 			options.ConfigureLogicalTunnelProxy(&logicalTunnelConfig)
 		}
 		logicalTunnelR := controllers.NewLogicalContainerTunnelProxyReconciler(
-			ctx, mgr.GetClient(), controllerAPIReaders[LogicalContainerTunnelProxyController], log.WithName("LogicalContainerTunnelProxyReconciler"), logicalTunnelConfig)
+			ctx, mgr.GetClient(), apiReader, log.WithName("LogicalContainerTunnelProxyReconciler"), logicalTunnelConfig)
 		if timingErr := logicalTunnelR.ConfigureReconciliationTiming(timing); timingErr != nil {
 			return nil, nil, fmt.Errorf("failed to configure LogicalContainerTunnelProxy reconciliation timing: %w", timingErr)
 		}

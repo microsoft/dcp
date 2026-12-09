@@ -901,3 +901,34 @@ func TestRemoveImagesReturnsRequestedIdentifiers(t *testing.T) {
 	})
 	require.True(t, errors.Is(inspectErr, containers.ErrNotFound))
 }
+
+// Verifies that FailNextInspectImage fails one inspection of an image reference, including a missing image,
+// and later inspections report the image's actual state.
+func TestFailNextInspectImage(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	orchestrator, orchestratorErr := NewTestContainerOrchestrator(ctx, logr.Discard(), TcoOptionNone)
+	require.NoError(t, orchestratorErr)
+	t.Cleanup(func() {
+		require.NoError(t, orchestrator.Close())
+	})
+
+	const imageTag = "fail-next-inspect:latest"
+	injectedErr := errors.New("inspection unavailable")
+	orchestrator.FailNextInspectImage(imageTag, injectedErr)
+	_, failedErr := orchestrator.InspectImages(ctx, containers.InspectImagesOptions{Images: []string{imageTag}})
+	require.ErrorIs(t, failedErr, injectedErr)
+	_, missingErr := orchestrator.InspectImages(ctx, containers.InspectImagesOptions{Images: []string{imageTag}})
+	require.ErrorIs(t, missingErr, containers.ErrNotFound)
+	require.NotErrorIs(t, missingErr, injectedErr)
+
+	require.NoError(t, orchestrator.BuildImage(ctx, containers.BuildImageOptions{
+		ContainerBuildContext: &containers.ContainerBuildContext{Tags: []string{imageTag}},
+	}))
+	images, inspectErr := orchestrator.InspectImages(ctx, containers.InspectImagesOptions{Images: []string{imageTag}})
+	require.NoError(t, inspectErr)
+	require.Len(t, images, 1)
+}

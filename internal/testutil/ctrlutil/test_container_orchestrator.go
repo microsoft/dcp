@@ -75,6 +75,7 @@ const (
 	operationRemoveContainer
 	operationPullImage
 	operationInspectImage
+	operationNextInspectImage
 	operationBuildImage
 	operationCreateNetwork
 	operationPostCreateNetwork
@@ -1423,6 +1424,15 @@ func (to *TestContainerOrchestrator) FailInspectImage(image string, inspectErr e
 	return to.failOperation(operationInspectImage, image, inspectErr)
 }
 
+// FailNextInspectImage fails the next inspection of the image reference, whether or not the image exists.
+func (to *TestContainerOrchestrator) FailNextInspectImage(image string, inspectErr error) {
+	if inspectErr == nil {
+		inspectErr = errors.New("simulated image inspection failure")
+	}
+
+	to.queueOperationError(operationNextInspectImage, image, inspectErr)
+}
+
 func (to *TestContainerOrchestrator) failOperation(operation testContainerOperation, resourceID string, operationErr error) func() {
 	key := testContainerOperationKey{operation: operation, resourceID: resourceID}
 	to.mutex.Lock()
@@ -1868,6 +1878,11 @@ func (to *TestContainerOrchestrator) InspectImages(ctx context.Context, options 
 	var result []containers.InspectedImage
 
 	for _, imageId := range options.Images {
+		nextKey := testContainerOperationKey{operation: operationNextInspectImage, resourceID: imageId}
+		if inspectErr := to.nextOperationErrorLocked(nextKey); inspectErr != nil {
+			err = errors.Join(err, inspectErr)
+			continue
+		}
 		image, found := to.findImage(imageId)
 		if !found {
 			err = errors.Join(err, containers.ErrNotFound)

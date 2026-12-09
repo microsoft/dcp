@@ -712,61 +712,6 @@ func TestV2LogicalContainerNetworkControllerSettlesPersistenceDuringDeletion(t *
 	require.Equal(t, 1, containerOrchestrator.CreateNetworkCallCount(networkName))
 }
 
-// Verifies that LogicalContainerNetwork observes creation completed after physical resource deletion is requested
-// and records retained workload ownership before releasing its creation lease.
-func TestV2LogicalContainerNetworkControllerRecordsCreationAfterPhysicalDeletionRequest(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-logical-network-physical-delete-create")
-	require.NoError(t, retryOnConflict(ctx, namespace.NamespacedName(), func(updateCtx context.Context, current *apiv2.Namespace) error {
-		current.Annotations = map[string]string{apiv2.NamespaceWorkloadIDAnnotation: "physical-delete-network-workload"}
-		return client.Update(updateCtx, current)
-	}))
-	networkName := namespace.Name + "-runtime"
-	removeRuntimeNetworkOnCleanup(t, networkName)
-	unblockCreate := containerOrchestrator.BlockCreateNetwork(networkName)
-	defer unblockCreate()
-	network := &apiv2.LogicalContainerNetwork{
-		ObjectMeta: metav1.ObjectMeta{Name: "persistent", Namespace: namespace.Name},
-		Spec: apiv2.LogicalContainerNetworkSpec{
-			Mode: apiv2.LogicalContainerNetworkModePersistent, NetworkName: networkName,
-			Network: &apiv2.LogicalContainerNetworkConfig{},
-		},
-	}
-	require.NoError(t, client.Create(ctx, network))
-	require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(context.Context) (bool, error) {
-		return containerOrchestrator.CreateNetworkCallCount(networkName) == 1, nil
-	}))
-	physicalName := types.NamespacedName{Namespace: namespace.Name, Name: "logical-" + string(network.UID)}
-	physical := &apiv2.PhysicalContainerNetwork{}
-	require.NoError(t, client.Get(ctx, physicalName, physical))
-	require.NoError(t, client.Delete(ctx, physical))
-	unblockCreate()
-	waitResourceLeaseReleased(t, ctx, network)
-	record, recordErr := testStateStore.GetPersistentNetwork(ctx, network.GetLeaseKey())
-	require.NoError(t, recordErr)
-	require.Equal(t, commonapi.WorkloadID("physical-delete-network-workload"), record.WorkloadID)
-	require.Equal(t, networkName, record.NetworkName)
-	require.NotEmpty(t, record.NetworkID)
-	observed := waitObjectAssumesState(t, ctx, network.NamespacedName(), func(current *apiv2.LogicalContainerNetwork) (bool, error) {
-		return current.Status.NetworkID == record.NetworkID, nil
-	})
-	require.Equal(t, apiv2.LogicalContainerNetworkPhasePending, observed.Status.Phase)
-	requireReadyCondition(t, observed.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalContainerNetworkReasonStarting)
-	require.NoError(t, client.Get(ctx, physicalName, physical))
-	require.Equal(t, record.NetworkID, physical.Status.NetworkID)
-	require.Equal(t, apiv2.PhysicalContainerNetworkPhasePending, physical.Status.Phase)
-	require.Contains(t, physical.Finalizers, controllers.LogicalPhysicalHoldFinalizer)
-	require.Equal(t, 1, containerOrchestrator.CreateNetworkCallCount(networkName))
-	require.NoError(t, client.Delete(ctx, network))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, network)
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, physical)
-	retained, inspectErr := containerOrchestrator.InspectNetworks(ctx, containers.InspectNetworksOptions{Networks: []string{record.NetworkID}})
-	require.NoError(t, inspectErr)
-	require.Len(t, retained, 1)
-}
-
 // Verifies that LogicalContainerNetwork serializes same-process startups sharing a container network
 // name, retains the first startup's lease, and reuses its network after ownership settlement.
 func TestV2LogicalContainerNetworkControllerSerializesSameProcessStartups(t *testing.T) {

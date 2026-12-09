@@ -655,7 +655,7 @@ func TestV2LogicalContainerControllerCalculatesLifecycleKey(t *testing.T) {
 }
 
 // Verifies that the LogicalContainer controller never creates a missing existing-mode container
-// and projects runtime launch configuration and mixed endpoint bindings from physical observations.
+// and projects runtime launch configuration, timestamps, port mappings, and mixed endpoint bindings from physical observations.
 // Deletion withdraws endpoints while retaining the adopted container and independent services.
 func TestV2LogicalContainerControllerObservesExistingContainer(t *testing.T) {
 	t.Parallel()
@@ -729,6 +729,11 @@ func TestV2LogicalContainerControllerObservesExistingContainer(t *testing.T) {
 	require.Equal(t, runtimeCommand, physical.Status.EffectiveCommand)
 	require.Equal(t, []string{runtimeEntrypoint}, physical.Status.EffectiveEntrypoint)
 	require.Equal(t, runtimeEnvironment, physical.Status.EffectiveEnv)
+	require.False(t, physical.Status.StartedAt.IsZero())
+	require.NotEmpty(t, physical.Status.PortMappings)
+	require.True(t, physical.Status.CreatedAt.Equal(&running.Status.CreatedAt))
+	require.True(t, physical.Status.StartedAt.Equal(&running.Status.StartedAt))
+	require.Equal(t, physical.Status.PortMappings, running.Status.PortMappings)
 	require.Equal(t, createCalls, containerOrchestrator.CreateContainerCallCount(container.Spec.ContainerName))
 	var endpoints apiv2.ServiceEndpointList
 	require.NoError(t, client.List(ctx, &endpoints, ctrl_client.InNamespace(namespace.Name)))

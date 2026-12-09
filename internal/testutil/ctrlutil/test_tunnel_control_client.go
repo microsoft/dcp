@@ -25,9 +25,16 @@ import (
 
 const InvalidTunnelID uint32 = 0
 
+// preparedTunnelKey identifies a prepared tunnel by the dcptun control endpoint that owns it and its name.
+type preparedTunnelKey struct {
+	endpoint string
+	name     string
+}
+
 type preparedTestTunnel struct {
 	spec                         *dcptunproto.TunnelSpec
 	templateFingerprint          dcptunproto.TunnelRequestFingerprint
+	requestedClientProxyAddress  string
 	requestedClientProxyPort     int32
 	allowClientProxyPortFallback bool
 }
@@ -38,11 +45,11 @@ type TestTunnelControlClient struct {
 	// Enabled tunnel templates keyed by endpoint fingerprint (TunnelName == "", AllowClientProxyPortFallback == false).
 	tunnels map[dcptunproto.TunnelRequestFingerprint]*dcptunproto.TunnelSpec
 
-	// Active prepared tunnels keyed by mandatory TunnelName.
-	prepared map[string]*preparedTestTunnel
+	// Active prepared tunnels keyed by control endpoint and mandatory TunnelName.
+	prepared map[preparedTunnelKey]*preparedTestTunnel
 
-	// Maps each prepared tunnel ID back to its TunnelName.
-	preparedNames map[uint32]string
+	// Maps each prepared tunnel ID back to its key.
+	preparedNames map[uint32]preparedTunnelKey
 
 	// Whether each prepared tunnel accepts new streams, keyed by tunnel ID.
 	accepting map[uint32]bool
@@ -52,6 +59,8 @@ type TestTunnelControlClient struct {
 
 	prepareErrors map[string]error
 
+	updateErrors map[string]error
+
 	// The next tunnel ID to use (monotonically increasing).
 	nextTunnelId uint32
 }
@@ -60,11 +69,12 @@ func NewTestTunnelControlClient() *TestTunnelControlClient {
 	return &TestTunnelControlClient{
 		lock:                  &sync.Mutex{},
 		tunnels:               make(map[dcptunproto.TunnelRequestFingerprint]*dcptunproto.TunnelSpec),
-		prepared:              make(map[string]*preparedTestTunnel),
-		preparedNames:         make(map[uint32]string),
+		prepared:              make(map[preparedTunnelKey]*preparedTestTunnel),
+		preparedNames:         make(map[uint32]preparedTunnelKey),
 		accepting:             make(map[uint32]bool),
 		prepareResponseErrors: make(map[dcptunproto.TunnelRequestFingerprint]error),
 		prepareErrors:         make(map[string]error),
+		updateErrors:          make(map[string]error),
 		nextTunnelId:          InvalidTunnelID + 1,
 	}
 }
@@ -98,12 +108,12 @@ func (t *TestTunnelControlClient) DisableTunnel(rf dcptunproto.TunnelRequestFing
 }
 
 func (t *TestTunnelControlClient) purgeTemplatePreparedLocked(templateFingerprint dcptunproto.TunnelRequestFingerprint) {
-	for tunnelName, entry := range t.prepared {
+	for key, entry := range t.prepared {
 		if entry.templateFingerprint != templateFingerprint {
 			continue
 		}
 		tid := entry.spec.GetTunnelRef().GetTunnelId()
-		delete(t.prepared, tunnelName)
+		delete(t.prepared, key)
 		delete(t.preparedNames, tid)
 		delete(t.accepting, tid)
 	}
@@ -138,8 +148,12 @@ func (t *TestTunnelControlClient) HasPreparedTunnel(tunnelName string) bool {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
-	_, found := t.prepared[tunnelName]
-	return found
+	for key := range t.prepared {
+		if key.name == tunnelName {
+			return true
+		}
+	}
+	return false
 }
 
 // FailNextPrepareResponse returns err after the matching request has been applied.
@@ -166,6 +180,45 @@ func (t *TestTunnelControlClient) FailPrepareTunnel(tunnelName string, err error
 	})
 }
 
+// FailUpdateTunnel fails UpdateTunnel calls for tunnelName without applying them until reset.
+// A nil error selects a default simulated failure.
+func (t *TestTunnelControlClient) FailUpdateTunnel(tunnelName string, err error) func() {
+	if err == nil {
+		err = status.Error(codes.Unavailable, "simulated tunnel update failure")
+	}
+	t.lock.Lock()
+	t.updateErrors[tunnelName] = err
+	t.lock.Unlock()
+
+	return sync.OnceFunc(func() {
+		t.lock.Lock()
+		defer t.lock.Unlock()
+		delete(t.updateErrors, tunnelName)
+	})
+}
+
+// ForConnection returns a client for the dcptun control endpoint that connection targets.
+// Like a dcptun process, each endpoint has its own tunnel names.
+func (t *TestTunnelControlClient) ForConnection(connection grpc.ClientConnInterface) dcptunproto.TunnelControlClient {
+	endpoint := ""
+	if targeted, hasTarget := connection.(interface{ Target() string }); hasTarget {
+		endpoint = targeted.Target()
+	}
+	return &endpointTunnelControlClient{TestTunnelControlClient: t, endpoint: endpoint}
+}
+
+// ResetEndpoint discards the tunnels prepared through endpoint, as when the dcptun process serving it exits.
+func (t *TestTunnelControlClient) ResetEndpoint(endpoint string) {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+
+	for key, entry := range t.prepared {
+		if key.endpoint == endpoint {
+			t.removePreparedLocked(key, entry.spec.GetTunnelRef().GetTunnelId())
+		}
+	}
+}
+
 //
 // TunnelControlClient interface methods
 //
@@ -174,8 +227,8 @@ func (t *TestTunnelControlClient) isClientPortBoundByOtherTunnelLocked(port int3
 	if !networking.IsValidPort(int(port)) {
 		return false
 	}
-	for tunnelName, entry := range t.prepared {
-		if tunnelName != requestingTunnelName && entry.spec.GetClientProxyPort() == port {
+	for key, entry := range t.prepared {
+		if key.name != requestingTunnelName && entry.spec.GetClientProxyPort() == port {
 			return true
 		}
 	}
@@ -198,10 +251,15 @@ func (t *TestTunnelControlClient) consumePrepareResponseErrorLocked(
 }
 
 func (t *TestTunnelControlClient) PrepareTunnel(ctx context.Context, req *dcptunproto.TunnelReq, _ ...grpc.CallOption) (*dcptunproto.TunnelSpec, error) {
+	return t.prepareTunnel("", req)
+}
+
+func (t *TestTunnelControlClient) prepareTunnel(endpoint string, req *dcptunproto.TunnelReq) (*dcptunproto.TunnelSpec, error) {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
 	tunnelName := req.GetTunnelName()
+	key := preparedTunnelKey{endpoint: endpoint, name: tunnelName}
 	if prepareErr := t.prepareErrors[tunnelName]; prepareErr != nil {
 		return nil, prepareErr
 	}
@@ -210,19 +268,21 @@ func (t *TestTunnelControlClient) PrepareTunnel(ctx context.Context, req *dcptun
 	}
 
 	requestFingerprint := req.Fingerprint()
-	if existing, exists := t.prepared[tunnelName]; exists {
-		sameRequest := existing.spec.GetServerAddress() == req.GetServerAddress() &&
-			existing.spec.GetServerPort() == req.GetServerPort() &&
-			existing.requestedClientProxyPort == req.GetClientProxyPort() &&
-			existing.allowClientProxyPortFallback == req.GetAllowClientProxyPortFallback() &&
-			!slices.Contains(req.GetExcludedClientProxyPorts(), existing.spec.GetClientProxyPort())
-		if sameRequest {
-			result := stdproto.CloneOf(existing.spec)
-			if responseErr := t.consumePrepareResponseErrorLocked(requestFingerprint, existing.templateFingerprint); responseErr != nil {
-				return nil, responseErr
-			}
-			return result, nil
+	if existing, exists := t.prepared[key]; exists {
+		// Like dcptun, an active tunnel name is reused only by an identical request.
+		if existing.spec.GetServerAddress() != req.GetServerAddress() ||
+			existing.spec.GetServerPort() != req.GetServerPort() ||
+			existing.requestedClientProxyAddress != req.GetClientProxyAddress() ||
+			existing.requestedClientProxyPort != req.GetClientProxyPort() ||
+			existing.allowClientProxyPortFallback != req.GetAllowClientProxyPortFallback() ||
+			(req.ExcludedClientProxyPortsApply() && slices.Contains(req.GetExcludedClientProxyPorts(), existing.spec.GetClientProxyPort())) {
+			return nil, status.Errorf(codes.AlreadyExists, "tunnel %q already exists with different configuration", tunnelName)
 		}
+		result := stdproto.CloneOf(existing.spec)
+		if responseErr := t.consumePrepareResponseErrorLocked(requestFingerprint, existing.templateFingerprint); responseErr != nil {
+			return nil, responseErr
+		}
+		return result, nil
 	}
 
 	// Enabled tunnels are keyed by endpoint (without TunnelName) and the port they are prepared on.
@@ -248,15 +308,6 @@ func (t *TestTunnelControlClient) PrepareTunnel(ctx context.Context, req *dcptun
 	}
 	if !found {
 		return nil, status.Errorf(codes.Internal, "unexpected PrepareTunnel request for unknown fingerprint: %v", requestFingerprint)
-	}
-
-	// If the same named tunnel is rebinding its published port after a simulated proxy restart,
-	// retire the previous generation's entry on this shared test client.
-	if previous, hadPrevious := t.prepared[tunnelName]; hadPrevious {
-		previousID := previous.spec.GetTunnelRef().GetTunnelId()
-		delete(t.preparedNames, previousID)
-		delete(t.accepting, previousID)
-		delete(t.prepared, tunnelName)
 	}
 
 	preparedSpec := stdproto.CloneOf(tunnelSpec)
@@ -291,13 +342,14 @@ func (t *TestTunnelControlClient) PrepareTunnel(ctx context.Context, req *dcptun
 	preparedSpec.ClientProxyPort = &port
 
 	preparedID := preparedSpec.GetTunnelRef().GetTunnelId()
-	t.prepared[tunnelName] = &preparedTestTunnel{
+	t.prepared[key] = &preparedTestTunnel{
 		spec:                         preparedSpec,
 		templateFingerprint:          f,
+		requestedClientProxyAddress:  req.GetClientProxyAddress(),
 		requestedClientProxyPort:     req.GetClientProxyPort(),
 		allowClientProxyPortFallback: req.GetAllowClientProxyPortFallback(),
 	}
-	t.preparedNames[preparedID] = tunnelName
+	t.preparedNames[preparedID] = key
 
 	// Mirror onto the enabled template so GetTunnelSpec callers using TestFingerprint observe preparation.
 	tunnelSpec.TunnelRef = stdproto.CloneOf(preparedSpec.TunnelRef)
@@ -313,6 +365,10 @@ func (t *TestTunnelControlClient) PrepareTunnel(ctx context.Context, req *dcptun
 }
 
 func (t *TestTunnelControlClient) DeleteTunnel(ctx context.Context, tr *dcptunproto.TunnelRef, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	return t.deleteTunnel("", tr)
+}
+
+func (t *TestTunnelControlClient) deleteTunnel(endpoint string, tr *dcptunproto.TunnelRef) (*emptypb.Empty, error) {
 	t.lock.Lock()
 	defer t.lock.Unlock()
 
@@ -321,54 +377,61 @@ func (t *TestTunnelControlClient) DeleteTunnel(ctx context.Context, tr *dcptunpr
 	}
 
 	targetTunnelID := tr.GetTunnelId()
-	var tunnelName string
+	var key preparedTunnelKey
 	var found bool
 	if targetTunnelID == InvalidTunnelID {
-		entry, foundByName := t.prepared[tr.GetTunnelName()]
+		key = preparedTunnelKey{endpoint: endpoint, name: tr.GetTunnelName()}
+		entry, foundByName := t.prepared[key]
 		if !foundByName {
 			return &emptypb.Empty{}, nil
 		}
 		targetTunnelID = entry.spec.GetTunnelRef().GetTunnelId()
-		tunnelName = tr.GetTunnelName()
 		found = true
 	} else {
-		tunnelName, found = t.preparedNames[targetTunnelID]
+		key, found = t.preparedNames[targetTunnelID]
 	}
 	if !found {
 		return nil, status.Errorf(codes.NotFound, "DeleteTunnel request for unknown tunnel ID: %d", targetTunnelID)
 	}
 
-	removedEntry := t.prepared[tunnelName]
-	delete(t.prepared, tunnelName)
-	delete(t.preparedNames, targetTunnelID)
-	delete(t.accepting, targetTunnelID)
-
-	if removedEntry != nil {
-		templateFingerprint := removedEntry.templateFingerprint
-		if templateSpec, templateExists := t.tunnels[templateFingerprint]; templateExists &&
-			templateSpec.GetTunnelRef().GetTunnelId() == targetTunnelID {
-			var replacementSpec *dcptunproto.TunnelSpec
-			for _, candidate := range t.prepared {
-				if candidate.templateFingerprint == templateFingerprint {
-					replacementSpec = candidate.spec
-					break
-				}
-			}
-			if replacementSpec != nil {
-				templateSpec.TunnelRef = stdproto.CloneOf(replacementSpec.TunnelRef)
-				templateSpec.ClientProxyAddresses = slices.Map[string](replacementSpec.ClientProxyAddresses, func(addr string) string { return addr })
-				templateSpec.ClientProxyPort = stdproto.Int32(replacementSpec.GetClientProxyPort())
-			} else {
-				// Reset the tunnel spec to unprepared state, but keep it enabled.
-				templateSpec.TunnelRef.TunnelId = nil
-				templateSpec.ClientProxyAddresses = nil
-				templateSpec.ClientProxyPort = nil
-			}
-			t.tunnels[templateFingerprint] = templateSpec
-		}
-	}
+	t.removePreparedLocked(key, targetTunnelID)
 
 	return &emptypb.Empty{}, nil
+}
+
+// removePreparedLocked removes a prepared tunnel and points its template at another tunnel prepared from it, if any.
+func (t *TestTunnelControlClient) removePreparedLocked(key preparedTunnelKey, tunnelID uint32) {
+	removedEntry := t.prepared[key]
+	delete(t.prepared, key)
+	delete(t.preparedNames, tunnelID)
+	delete(t.accepting, tunnelID)
+	if removedEntry == nil {
+		return
+	}
+
+	templateFingerprint := removedEntry.templateFingerprint
+	templateSpec, templateExists := t.tunnels[templateFingerprint]
+	if !templateExists || templateSpec.GetTunnelRef().GetTunnelId() != tunnelID {
+		return
+	}
+	var replacementSpec *dcptunproto.TunnelSpec
+	for _, candidate := range t.prepared {
+		if candidate.templateFingerprint == templateFingerprint {
+			replacementSpec = candidate.spec
+			break
+		}
+	}
+	if replacementSpec != nil {
+		templateSpec.TunnelRef = stdproto.CloneOf(replacementSpec.TunnelRef)
+		templateSpec.ClientProxyAddresses = slices.Map[string](replacementSpec.ClientProxyAddresses, func(addr string) string { return addr })
+		templateSpec.ClientProxyPort = stdproto.Int32(replacementSpec.GetClientProxyPort())
+	} else {
+		// Reset the tunnel spec to unprepared state, but keep it enabled.
+		templateSpec.TunnelRef.TunnelId = nil
+		templateSpec.ClientProxyAddresses = nil
+		templateSpec.ClientProxyPort = nil
+	}
+	t.tunnels[templateFingerprint] = templateSpec
 }
 
 func (t *TestTunnelControlClient) UpdateTunnel(_ context.Context, update *dcptunproto.TunnelUpdate, _ ...grpc.CallOption) (*emptypb.Empty, error) {
@@ -380,11 +443,14 @@ func (t *TestTunnelControlClient) UpdateTunnel(_ context.Context, update *dcptun
 		return nil, status.Error(codes.InvalidArgument, "UpdateTunnel request has invalid tunnel reference")
 	}
 
-	tunnelName, found := t.preparedNames[tunnelID]
+	key, found := t.preparedNames[tunnelID]
 	if !found {
 		return nil, status.Errorf(codes.NotFound, "UpdateTunnel request for unknown tunnel ID: %d", tunnelID)
 	}
-	entry := t.prepared[tunnelName]
+	if updateErr := t.updateErrors[key.name]; updateErr != nil {
+		return nil, updateErr
+	}
+	entry := t.prepared[key]
 	if entry == nil {
 		return nil, status.Errorf(codes.NotFound, "UpdateTunnel request for unknown tunnel ID: %d", tunnelID)
 	}
@@ -429,4 +495,21 @@ func TestFingerprint(ts *dcptunproto.TunnelSpec) dcptunproto.TunnelRequestFinger
 	}
 }
 
-var _ dcptunproto.TunnelControlClient = (*TestTunnelControlClient)(nil)
+// endpointTunnelControlClient scopes tunnel names to one dcptun control endpoint of a TestTunnelControlClient.
+type endpointTunnelControlClient struct {
+	*TestTunnelControlClient
+	endpoint string
+}
+
+func (c *endpointTunnelControlClient) PrepareTunnel(_ context.Context, req *dcptunproto.TunnelReq, _ ...grpc.CallOption) (*dcptunproto.TunnelSpec, error) {
+	return c.prepareTunnel(c.endpoint, req)
+}
+
+func (c *endpointTunnelControlClient) DeleteTunnel(_ context.Context, tr *dcptunproto.TunnelRef, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+	return c.deleteTunnel(c.endpoint, tr)
+}
+
+var (
+	_ dcptunproto.TunnelControlClient = (*TestTunnelControlClient)(nil)
+	_ dcptunproto.TunnelControlClient = (*endpointTunnelControlClient)(nil)
+)

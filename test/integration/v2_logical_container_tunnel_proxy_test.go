@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -212,7 +213,8 @@ func (simulation *logicalTunnelServerSimulation) run(execution *internal_testuti
 	case <-simulation.ctx.Done():
 	}
 	controlServer.Stop()
-	if serveErr := <-done; serveErr != nil {
+	// Stop can precede Serve when the server is signaled during startup.
+	if serveErr := <-done; serveErr != nil && !errors.Is(serveErr, grpc.ErrServerStopped) {
 		simulation.t.Error(serveErr)
 	}
 	return 0
@@ -318,7 +320,8 @@ func waitLogicalTunnelServerStopped(t *testing.T, ctx context.Context, applicati
 	}), "the host tunnel server must be stopped")
 }
 
-// Verifies that LogicalContainerTunnelProxy owns its physical resources, protects credentials, and publishes service endpoints.
+// Verifies that LogicalContainerTunnelProxy owns its physical resources, removes its built image archive, protects credentials,
+// and publishes service endpoints.
 // Tunnel removal and re-addition preserve the proxy pair, and deletion removes the server, children, and output.
 func TestV2LogicalContainerTunnelProxyLifecycle(t *testing.T) {
 	t.Parallel()
@@ -336,7 +339,12 @@ func TestV2LogicalContainerTunnelProxyLifecycle(t *testing.T) {
 		require.Contains(t, child.GetFinalizers(), controllers.LogicalPhysicalHoldFinalizer)
 	}
 	require.Equal(t, []string{proxy.Spec.BaseImage}, image.Spec.Image.Build.BaseImages)
-	require.Equal(t, testSessionFolder, filepath.Dir(image.Spec.Image.Build.ContextArchive.Source))
+	buildArchive := image.Spec.Image.Build.ContextArchive.Source
+	require.Equal(t, testSessionFolder, filepath.Dir(buildArchive))
+	require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(context.Context) (bool, error) {
+		_, statErr := os.Stat(buildArchive)
+		return errors.Is(statErr, os.ErrNotExist), nil
+	}), "the build archive should be removed once the image is built")
 	require.Equal(t, proxy.Spec.Aliases, container.Spec.Container.Networks[0].Aliases)
 	serverPID, pidErr := process.Int64_ToPidT(*running.Status.PID)
 	require.NoError(t, pidErr)
@@ -461,9 +469,19 @@ func TestV2LogicalContainerTunnelProxyFailsTunnelAfterPreparationAttempts(t *tes
 }
 
 // Verifies that LogicalContainerTunnelProxy withdraws an unavailable service's endpoint and suspends forwarding.
-// Recreating the service resumes the same listener and republishes its endpoint.
+// Recreating the service resumes the same listener and republishes its endpoint, and a failed retargeting
+// update keeps the tunnel NotReady without an endpoint until the update succeeds.
 func TestV2LogicalContainerTunnelProxySuspendsAndResumesUnavailableTunnel(t *testing.T) {
 	t.Parallel()
+	for _, updateFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("update-fails-%t", updateFails), func(t *testing.T) {
+			t.Parallel()
+			suspendAndResumeUnavailableLogicalTunnel(t, updateFails)
+		})
+	}
+}
+
+func suspendAndResumeUnavailableLogicalTunnel(t *testing.T, updateFails bool) {
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
 	application, proxy := startLogicalTunnelApplication(t, ctx)
@@ -489,7 +507,22 @@ func TestV2LogicalContainerTunnelProxySuspendsAndResumesUnavailableTunnel(t *tes
 	require.NoError(t, portErr)
 	replacement := &apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: host.Name, Namespace: host.Namespace},
 		Spec: apiv2.LogicalServiceSpec{Port: port}}
-	require.NoError(t, client.Create(ctx, replacement))
+	if updateFails {
+		resetUpdate := testTunnelControlClient.FailUpdateTunnel(proxy.Spec.Tunnels[0].Name, nil)
+		defer resetUpdate()
+		require.NoError(t, client.Create(ctx, replacement))
+		failedUpdate := waitObjectAssumesStateEx(t, ctx, client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
+			return len(current.Status.TunnelStatuses) == 1 &&
+				current.Status.TunnelStatuses[0].State == apiv2.LogicalContainerTunnelStateNotReady &&
+				strings.Contains(current.Status.TunnelStatuses[0].ErrorMessage, "Failed to update the tunnel server endpoint"), nil
+		})
+		require.Equal(t, published.TunnelID, failedUpdate.Status.TunnelStatuses[0].TunnelID)
+		withdrawn := &apiv2.ServiceEndpoint{}
+		require.True(t, apierrors.IsNotFound(client.Get(ctx, endpointName, withdrawn)))
+		resetUpdate()
+	} else {
+		require.NoError(t, client.Create(ctx, replacement))
+	}
 	resumed := waitObjectAssumesStateEx(t, ctx, client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
 		return len(current.Status.TunnelStatuses) == 1 && current.Status.TunnelStatuses[0].State == apiv2.LogicalContainerTunnelStateReady, nil
 	})

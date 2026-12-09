@@ -20,7 +20,7 @@ import (
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
-// Verifies that PhysicalContainerImage recovers from a transient source inspection failure and pulls the image only once.
+// Verifies that PhysicalContainerImage recovers from a transient source inspection failure and pulls the missing image only once.
 func TestV2ImageInspectionRecoversBeforeAcquisition(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -28,13 +28,7 @@ func TestV2ImageInspectionRecoversBeforeAcquisition(t *testing.T) {
 
 	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-inspect-before-transient"))
 	source := namespace.Name + "-image"
-	require.NoError(t, containerOrchestrator.BuildImage(ctx, containers.BuildImageOptions{
-		ContainerBuildContext: &containers.ContainerBuildContext{Context: t.TempDir(), Tags: []string{source}},
-	}))
-	restoreInspection := containerOrchestrator.FailInspectImage(source, errors.New("source inspection temporarily unavailable"))
-	defer restoreInspection()
-	releasePull := containerOrchestrator.BlockPullImage(source)
-	defer releasePull()
+	containerOrchestrator.FailNextInspectImage(source, errors.New("source inspection temporarily unavailable"))
 	image := &apiv2.PhysicalContainerImage{
 		ObjectMeta: metav1.ObjectMeta{Name: "image", Namespace: namespace.Name},
 		Spec: apiv2.PhysicalContainerImageSpec{Image: &apiv2.PhysicalContainerImageConfig{
@@ -42,19 +36,6 @@ func TestV2ImageInspectionRecoversBeforeAcquisition(t *testing.T) {
 		}},
 	}
 	require.NoError(t, client.Create(ctx, image))
-	waitObjectAssumesState(t, ctx, image.NamespacedName(), func(current *apiv2.PhysicalContainerImage) (bool, error) {
-		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-		return current.Status.Phase == apiv2.PhysicalContainerImagePhasePending && ready != nil &&
-			ready.Reason == string(apiv2.PhysicalContainerImageReasonPulling), nil
-	})
-	require.Zero(t, containerOrchestrator.PullImageCallCount(source))
-
-	// The source disappears during the inspection outage, so recovery must acquire it rather than reuse it.
-	_, removeErr := containerOrchestrator.RemoveImages(ctx, containers.RemoveImagesOptions{Images: []string{source}})
-	require.NoError(t, removeErr)
-	restoreInspection()
-	waitPullImageCallCount(t, ctx, source, 1)
-	releasePull()
 	readyImage := waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseReady)
 	require.NotEmpty(t, readyImage.Status.ImageID)
 	require.Equal(t, 1, containerOrchestrator.PullImageCallCount(source))

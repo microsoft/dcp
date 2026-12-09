@@ -21,6 +21,7 @@ import (
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/controllers"
 	"github.com/microsoft/dcp/internal/containers"
+	"github.com/microsoft/dcp/internal/testutil/containertest"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/slices"
@@ -651,15 +652,15 @@ func TestV2PhysicalContainerNetworkControllerReportsTerminalCreateFailure(t *tes
 	require.Len(t, inspectedNetworks, 1)
 }
 
-// Verifies that PhysicalContainerNetwork adopts an ambiguously created runtime network without
-// duplicating creation and removes that network on deletion.
-func TestV2PhysicalContainerNetworkControllerDeletesAdoptedNetworkAfterUncertainCreateFailure(t *testing.T) {
+// Verifies that after an ambiguous create error, PhysicalContainerNetwork adopts the runtime network created
+// by that attempt without issuing another create, and removes that network on deletion.
+func TestV2PhysicalContainerNetworkControllerAdoptsNetworkAfterUncertainCreateFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
 
-	namespace := createActiveV2Namespace(t, ctx, "v2-pcn-create-uncertain-report")
-	networkName := "v2-pcn-create-uncertain-report-runtime"
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-pcn-create-uncertain"))
+	networkName := namespace.Name + "-runtime"
 	removeRuntimeNetworkOnCleanup(t, networkName)
 	containerOrchestrator.FailNextCreateNetworkAfterCreation(networkName, errors.New("simulated lost create response"))
 
@@ -685,38 +686,6 @@ func TestV2PhysicalContainerNetworkControllerDeletesAdoptedNetworkAfterUncertain
 	require.NoError(t, client.Delete(ctx, network))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, network)
 	waitRuntimeNetworkMissing(t, ctx, readyNetwork.Status.NetworkID)
-	require.Equal(t, 1, containerOrchestrator.CreateNetworkCallCount(networkName))
-}
-
-// Verifies that after an ambiguous network create error, reconciliation verifies and adopts the network
-// created by that attempt without issuing another create.
-func TestV2PhysicalContainerNetworkControllerAdoptsNetworkAfterUncertainCreateFailure(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-
-	namespace := createActiveV2Namespace(t, ctx, "v2-pcn-create-uncertain")
-	networkName := "v2-pcn-create-uncertain-runtime"
-	removeRuntimeNetworkOnCleanup(t, networkName)
-	containerOrchestrator.FailNextCreateNetworkAfterCreation(networkName, errors.New("simulated lost create response"))
-
-	network := &apiv2.PhysicalContainerNetwork{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "uncertain-create-network",
-			Namespace: namespace.Name,
-		},
-		Spec: apiv2.PhysicalContainerNetworkSpec{
-			Network: &apiv2.PhysicalContainerNetworkConfig{NetworkName: networkName},
-		},
-	}
-	require.NoError(t, client.Create(ctx, network))
-
-	readyNetwork := waitPhysicalContainerNetworkPhase(t, ctx, network.NamespacedName(), apiv2.PhysicalContainerNetworkPhaseReady)
-	runtimeNetworks, inspectErr := containerOrchestrator.InspectNetworks(ctx, containers.InspectNetworksOptions{Networks: []string{networkName}})
-	require.NoError(t, inspectErr)
-	require.Len(t, runtimeNetworks, 1)
-	require.Equal(t, runtimeNetworks[0].Id, readyNetwork.Status.NetworkID)
-	require.Equal(t, networkName, readyNetwork.Status.NetworkName)
 	require.Equal(t, 1, containerOrchestrator.CreateNetworkCallCount(networkName))
 }
 
