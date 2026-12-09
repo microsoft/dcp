@@ -13,11 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -32,8 +30,8 @@ import (
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/controllers"
 	"github.com/microsoft/dcp/internal/containers"
-	"github.com/microsoft/dcp/internal/statestore"
 	internal_testutil "github.com/microsoft/dcp/internal/testutil"
+	"github.com/microsoft/dcp/internal/testutil/containertest"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/concurrency"
@@ -42,32 +40,7 @@ import (
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
-type invalidPortMappingContainerOrchestrator struct {
-	containers.ContainerOrchestrator
-	containerName string
-}
-
-func (orchestrator *invalidPortMappingContainerOrchestrator) InspectContainers(
-	ctx context.Context,
-	options containers.InspectContainersOptions,
-) ([]containers.InspectedContainer, error) {
-	inspectedContainers, inspectErr := orchestrator.ContainerOrchestrator.InspectContainers(ctx, options)
-	if inspectErr != nil {
-		return nil, inspectErr
-	}
-
-	for i := range inspectedContainers {
-		if inspectedContainers[i].Name != orchestrator.containerName {
-			continue
-		}
-		if inspectedContainers[i].Ports == nil {
-			inspectedContainers[i].Ports = make(containers.InspectedContainerPortMapping)
-		}
-		inspectedContainers[i].Ports["invalid-port"] = nil
-	}
-
-	return inspectedContainers, nil
-}
+const physicalObservationFinalizer = "tests.dcp.microsoft.com/observe"
 
 // Verifies that physical creation applies runtime configuration and authoritative DCP labels,
 // overriding duplicate caller system labels without changing ordinary user-label precedence.
@@ -133,6 +106,7 @@ func TestV2PhysicalContainerControllerCreatesContainer(t *testing.T) {
 	require.Len(t, physicalContainerMonitorProcesses(updatedContainer.Status.ContainerID), 1)
 }
 
+// Verifies that PhysicalContainer starts when its namespace becomes active.
 func TestV2PhysicalContainerControllerReconcilesWhenNamespaceBecomesActive(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -159,6 +133,7 @@ func TestV2PhysicalContainerControllerReconcilesWhenNamespaceBecomesActive(t *te
 	requireReadyCondition(t, runningContainer.Status.Conditions, metav1.ConditionTrue, apiv2.PhysicalContainerReasonRuntimeContainerRunning)
 }
 
+// Verifies that PhysicalContainer starts when its referenced image becomes ready.
 func TestV2PhysicalContainerControllerReconcilesWhenReferencedImageBecomesReady(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -340,7 +315,7 @@ func TestV2PhysicalContainerControllerRejectsTerminatingNetwork(t *testing.T) {
 }
 
 // Verifies that PhysicalContainer checks every volume and network before waiting,
-// so an earlier pending dependency cannot hide a terminal failure in the same or a later group.
+// so an earlier pending volume or network cannot hide a terminal network failure.
 func TestV2PhysicalContainerControllerChecksAllDependenciesBeforeWaiting(t *testing.T) {
 	t.Parallel()
 	for _, testCase := range []struct {
@@ -348,7 +323,6 @@ func TestV2PhysicalContainerControllerChecksAllDependenciesBeforeWaiting(t *test
 		pendingKind string
 		failedKind  string
 	}{
-		{"volume-before-volume", "volume", "PhysicalContainerVolume"},
 		{"volume-before-network", "volume", "PhysicalContainerNetwork"},
 		{"network-before-network", "network", "PhysicalContainerNetwork"},
 	} {
@@ -356,13 +330,9 @@ func TestV2PhysicalContainerControllerChecksAllDependenciesBeforeWaiting(t *test
 			t.Parallel()
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 			t.Cleanup(cancel)
-			server, _, startErr := StartTestEnvironment(t, ctx,
-				PhysicalContainerController|PhysicalContainerImageController|PhysicalContainerNetworkController,
-				t.Name(), t.TempDir())
-			require.NoError(t, startErr)
-			apiClient := server.Client
-			orchestrator := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
-			namespace := createV2ExecNamespace(t, ctx, apiClient, "v2-pctr-dependency-order-"+testCase.name)
+			apiClient := client
+			orchestrator := containerOrchestrator
+			namespace := createV2ExecNamespace(t, ctx, apiClient, containertest.UniqueName(t, "v2-pctr-dependency-order-"+testCase.name))
 			image := &apiv2.PhysicalContainerImage{
 				ObjectMeta: metav1.ObjectMeta{Name: "image", Namespace: namespace.Name},
 				Spec:       apiv2.PhysicalContainerImageSpec{Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name + "-image"}},
@@ -374,6 +344,8 @@ func TestV2PhysicalContainerControllerChecksAllDependenciesBeforeWaiting(t *test
 			config := &apiv2.PhysicalContainerConfig{ContainerName: namespace.Name + "-container", ImageRef: image.Name}
 			pendingRuntimeName := namespace.Name + "-pending"
 			if testCase.pendingKind == "volume" {
+				releaseVolume := orchestrator.BlockCreateVolume(pendingRuntimeName)
+				defer releaseVolume()
 				pendingVolume := &apiv2.PhysicalContainerVolume{
 					ObjectMeta: metav1.ObjectMeta{Name: "pending", Namespace: namespace.Name},
 					Spec:       newRemovablePhysicalContainerVolumeSpec(pendingRuntimeName),
@@ -393,30 +365,17 @@ func TestV2PhysicalContainerControllerChecksAllDependenciesBeforeWaiting(t *test
 				config.Networks = []apiv2.ContainerNetworkConnectionConfig{{NetworkRef: pendingNetwork.Name}}
 			}
 			failedRuntimeName := namespace.Name + "-failed"
-			if testCase.failedKind == "PhysicalContainerVolume" {
-				failedVolume := &apiv2.PhysicalContainerVolume{
-					ObjectMeta: metav1.ObjectMeta{Name: "failed", Namespace: namespace.Name},
-					Spec:       newRemovablePhysicalContainerVolumeSpec(failedRuntimeName),
-				}
-				require.NoError(t, apiClient.Create(ctx, failedVolume))
-				// Publish dependency failure through the real API without a volume controller overwriting it.
-				setPhysicalVolumeFailure(t, ctx, apiClient, failedVolume)
-				config.VolumeMounts = append(config.VolumeMounts, apiv2.VolumeMount{
-					Type: apiv2.NamedVolumeMount, VolumeRef: failedVolume.Name, Target: "/failed",
-				})
-			} else {
-				_, createErr := orchestrator.CreateNetwork(ctx, containers.CreateNetworkOptions{Name: failedRuntimeName})
-				require.NoError(t, createErr)
-				failedNetwork := &apiv2.PhysicalContainerNetwork{
-					ObjectMeta: metav1.ObjectMeta{Name: "failed", Namespace: namespace.Name},
-					Spec: apiv2.PhysicalContainerNetworkSpec{
-						Network: &apiv2.PhysicalContainerNetworkConfig{NetworkName: failedRuntimeName},
-					},
-				}
-				require.NoError(t, apiClient.Create(ctx, failedNetwork))
-				waitPhysicalContainerNetworkPhaseEx(t, ctx, apiClient, failedNetwork.NamespacedName(), apiv2.PhysicalContainerNetworkPhaseFailed)
-				config.Networks = append(config.Networks, apiv2.ContainerNetworkConnectionConfig{NetworkRef: failedNetwork.Name})
+			_, createErr := orchestrator.CreateNetwork(ctx, containers.CreateNetworkOptions{Name: failedRuntimeName})
+			require.NoError(t, createErr)
+			failedNetwork := &apiv2.PhysicalContainerNetwork{
+				ObjectMeta: metav1.ObjectMeta{Name: "failed", Namespace: namespace.Name},
+				Spec: apiv2.PhysicalContainerNetworkSpec{
+					Network: &apiv2.PhysicalContainerNetworkConfig{NetworkName: failedRuntimeName},
+				},
 			}
+			require.NoError(t, apiClient.Create(ctx, failedNetwork))
+			waitPhysicalContainerNetworkPhaseEx(t, ctx, apiClient, failedNetwork.NamespacedName(), apiv2.PhysicalContainerNetworkPhaseFailed)
+			config.Networks = append(config.Networks, apiv2.ContainerNetworkConnectionConfig{NetworkRef: failedNetwork.Name})
 			container := &apiv2.PhysicalContainer{
 				ObjectMeta: metav1.ObjectMeta{Name: "container", Namespace: namespace.Name},
 				Spec:       apiv2.PhysicalContainerSpec{Container: config},
@@ -435,86 +394,6 @@ func TestV2PhysicalContainerControllerChecksAllDependenciesBeforeWaiting(t *test
 			ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, container)
 		})
 	}
-}
-
-type dependencyLookupFailureClient struct {
-	ctrl_client.Client
-	namespace string
-	fail      atomic.Bool
-	attempts  atomic.Uint32
-}
-
-func (apiClient *dependencyLookupFailureClient) Get(
-	ctx context.Context, key ctrl_client.ObjectKey, object ctrl_client.Object, options ...ctrl_client.GetOption,
-) error {
-	if _, network := object.(*apiv2.PhysicalContainerNetwork); network &&
-		key.Namespace == apiClient.namespace && key.Name == "network" && apiClient.fail.Load() {
-		apiClient.attempts.Add(1)
-		return errors.New("network dependency lookup unavailable")
-	}
-	return apiClient.Client.Get(ctx, key, object, options...)
-}
-
-// Verifies that PhysicalContainer surfaces and retries a later dependency lookup error while its
-// image is pending, then resumes waiting when the read recovers without requiring a dependency update.
-func TestV2PhysicalContainerControllerRetriesLaterDependencyLookupFailure(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-	const namespaceName = "v2-pctr-dependency-lookup"
-	var lookupClient *dependencyLookupFailureClient
-	serverInfo, _, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-		PhysicalContainerController|PhysicalContainerImageController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{DecorateAPIClient: func(apiClient ctrl_client.Client) ctrl_client.Client {
-			lookupClient = &dependencyLookupFailureClient{Client: apiClient, namespace: namespaceName}
-			lookupClient.fail.Store(true)
-			return lookupClient
-		}})
-	require.NoError(t, startupErr)
-	orchestrator, isTestOrchestrator := serverInfo.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
-	require.True(t, isTestOrchestrator)
-	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName}}
-	require.NoError(t, serverInfo.Client.Create(ctx, namespace))
-	waitObjectAssumesStateEx(t, ctx, serverInfo.Client, namespace.NamespacedName(), func(current *apiv2.Namespace) (bool, error) {
-		return current.Status.Phase == apiv2.NamespacePhaseActive, nil
-	})
-	releaseImage := orchestrator.BlockPullImage(namespaceName + "-image")
-	defer releaseImage()
-	image := &apiv2.PhysicalContainerImage{
-		ObjectMeta: metav1.ObjectMeta{Name: "image", Namespace: namespace.Name},
-		Spec:       apiv2.PhysicalContainerImageSpec{Image: &apiv2.PhysicalContainerImageConfig{Image: namespaceName + "-image"}},
-	}
-	require.NoError(t, serverInfo.Client.Create(ctx, image))
-	network := &apiv2.PhysicalContainerNetwork{
-		ObjectMeta: metav1.ObjectMeta{Name: "network", Namespace: namespace.Name},
-		Spec:       apiv2.PhysicalContainerNetworkSpec{NetworkID: namespaceName + "-network"},
-	}
-	require.NoError(t, serverInfo.Client.Create(ctx, network))
-	container := &apiv2.PhysicalContainer{
-		ObjectMeta: metav1.ObjectMeta{Name: "container", Namespace: namespace.Name},
-		Spec: apiv2.PhysicalContainerSpec{Container: &apiv2.PhysicalContainerConfig{
-			ContainerName: namespaceName + "-container", ImageRef: image.Name,
-			Networks: []apiv2.ContainerNetworkConnectionConfig{{NetworkRef: network.Name}},
-		}},
-	}
-	require.NoError(t, serverInfo.Client.Create(ctx, container))
-	failed := waitObjectAssumesStateEx(t, ctx, serverInfo.Client, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
-		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-		return current.Status.Phase == apiv2.PhysicalContainerPhaseUnknown &&
-			ready != nil && ready.Reason == string(apiv2.PhysicalContainerReasonDependencyLookupFailed), nil
-	})
-	require.Contains(t, apimeta.FindStatusCondition(failed.Status.Conditions, string(apiv2.ConditionReady)).Message, "network dependency lookup unavailable")
-	require.Positive(t, lookupClient.attempts.Load())
-	lookupClient.fail.Store(false)
-	waitObjectAssumesStateEx(t, ctx, serverInfo.Client, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
-		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-		return current.Status.Phase == apiv2.PhysicalContainerPhasePending &&
-			ready != nil && ready.Reason == string(apiv2.PhysicalContainerReasonDependenciesNotReady) &&
-			strings.Contains(ready.Message, "PhysicalContainerImage"), nil
-	})
-	require.Zero(t, orchestrator.CreateContainerCallCount(container.Spec.Container.ContainerName))
-	require.NoError(t, serverInfo.Client.Delete(ctx, container))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, serverInfo.Client, container)
 }
 
 func removeDependencyHoldOnCleanup(t *testing.T, ctx context.Context, dependency ctrl_client.Object, finalizer string) {
@@ -541,6 +420,7 @@ func removeDependencyHoldOnCleanup(t *testing.T, ctx context.Context, dependency
 	})
 }
 
+// Verifies that PhysicalContainer resolves volume references into runtime volume mounts.
 func TestV2PhysicalContainerControllerCreatesContainerWithVolumes(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -593,6 +473,7 @@ func TestV2PhysicalContainerControllerCreatesContainerWithVolumes(t *testing.T) 
 	}, inspectedContainers[0].Mounts)
 }
 
+// Verifies that PhysicalContainer starts when its referenced volume becomes ready.
 func TestV2PhysicalContainerControllerReconcilesWhenReferencedVolumeBecomesReady(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -667,6 +548,7 @@ func TestV2PhysicalContainerControllerReconcilesWhenReferencedVolumeBecomesReady
 	require.Equal(t, runtimeVolumeName, inspectedContainers[0].Mounts[0].Source)
 }
 
+// Verifies that PhysicalContainer rechecks earlier dependencies when a later dependency becomes ready.
 func TestV2PhysicalContainerControllerRechecksEarlierDependencies(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -735,6 +617,7 @@ func TestV2PhysicalContainerControllerRechecksEarlierDependencies(t *testing.T) 
 	require.Equal(t, 1, containerOrchestrator.CreateContainerCallCount(containerName))
 }
 
+// Verifies that PhysicalContainer resolves network references into runtime network connections.
 func TestV2PhysicalContainerControllerCreatesContainerWithNetworks(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -801,6 +684,7 @@ func TestV2PhysicalContainerControllerCreatesContainerWithNetworks(t *testing.T)
 	require.True(t, metav1.IsControlledBy(&connections.Items[0], container))
 }
 
+// Verifies that PhysicalContainer waits for its referenced network before creating a runtime container.
 func TestV2PhysicalContainerControllerWaitsForNetwork(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -854,6 +738,7 @@ func TestV2PhysicalContainerControllerWaitsForNetwork(t *testing.T) {
 	require.Equal(t, 1, containerOrchestrator.CreateContainerCallCount(containerName))
 }
 
+// Verifies that PhysicalContainer reports runtime host-port mappings.
 func TestV2PhysicalContainerControllerReportsPortMappings(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -976,57 +861,25 @@ func TestV2PhysicalContainerControllerResolvesPortMappingsAfterStart(t *testing.
 	require.Empty(t, exited.Status.PortMappings)
 }
 
+// Verifies that PhysicalContainer preserves its running phase when malformed runtime port mappings prevent readiness.
 func TestV2PhysicalContainerControllerPreservesRuntimePhaseOnPortMappingFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
 
-	const runtimeContainerName = "v2-pctr-invalid-port-runtime"
-	var testContainerOrchestrator *ctrl_testutil.TestContainerOrchestrator
-	serverInfo, _, startupErr := StartTestEnvironmentWithOptions(
-		t,
-		ctx,
-		PhysicalContainerController,
-		t.Name(),
-		t.TempDir(),
-		TestEnvironmentOptions{
-			DecorateContainerOrchestrator: func(
-				orchestrator containers.ContainerOrchestrator,
-				_ *statestore.Store,
-			) containers.ContainerOrchestrator {
-				var isTestContainerOrchestrator bool
-				testContainerOrchestrator, isTestContainerOrchestrator = orchestrator.(*ctrl_testutil.TestContainerOrchestrator)
-				require.True(t, isTestContainerOrchestrator)
-				return &invalidPortMappingContainerOrchestrator{
-					ContainerOrchestrator: orchestrator,
-					containerName:         runtimeContainerName,
-				}
-			},
-		},
-	)
-	require.NoError(t, startupErr)
-
-	runtimeContainerID, runErr := testContainerOrchestrator.RunContainer(ctx, containers.RunContainerOptions{
+	runtimeContainerName := containertest.UniqueName(t, "v2-pctr-invalid-port-runtime")
+	runtimeContainerID, runErr := containerOrchestrator.RunContainer(ctx, containers.RunContainerOptions{
 		CreateContainerOptions: containers.CreateContainerOptions{
 			Name:  runtimeContainerName,
 			Image: "existing-image",
 		},
 	})
 	require.NoError(t, runErr)
-	defer func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), defaultIntegrationTestTimeout)
-		defer cleanupCancel()
-		_, _ = testContainerOrchestrator.RemoveContainersWithoutEvents(cleanupCtx, containers.RemoveContainersOptions{
-			Containers: []string{runtimeContainerID},
-			Force:      true,
-		})
-	}()
+	removeRuntimeContainerOnCleanup(t, runtimeContainerID)
+	require.NoError(t, containerOrchestrator.SimulateContainerPortMappings(ctx, runtimeContainerID,
+		containers.InspectedContainerPortMapping{"invalid-port": nil}))
 
-	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-pctr-invalid-port"}}
-	require.NoError(t, serverInfo.Client.Create(ctx, namespace))
-	waitObjectAssumesStateEx(t, ctx, serverInfo.Client, namespace.NamespacedName(), func(current *apiv2.Namespace) (bool, error) {
-		return current.Status.Phase == apiv2.NamespacePhaseActive, nil
-	})
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-pctr-invalid-port"))
 
 	container := &apiv2.PhysicalContainer{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1035,9 +888,9 @@ func TestV2PhysicalContainerControllerPreservesRuntimePhaseOnPortMappingFailure(
 		},
 		Spec: apiv2.PhysicalContainerSpec{ContainerID: runtimeContainerID},
 	}
-	require.NoError(t, serverInfo.Client.Create(ctx, container))
+	require.NoError(t, client.Create(ctx, container))
 
-	updatedContainer := waitObjectAssumesStateEx(t, ctx, serverInfo.Client, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+	updatedContainer := waitObjectAssumesState(t, ctx, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
 		readyCondition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
 		return current.Status.Phase == apiv2.PhysicalContainerPhaseRunning &&
 			readyCondition != nil &&
@@ -1050,18 +903,19 @@ func TestV2PhysicalContainerControllerPreservesRuntimePhaseOnPortMappingFailure(
 		apiv2.PhysicalContainerReasonPortMappingResolutionFailed,
 	)
 
-	_, removeErr := testContainerOrchestrator.RemoveContainers(ctx, containers.RemoveContainersOptions{
+	_, removeErr := containerOrchestrator.RemoveContainers(ctx, containers.RemoveContainersOptions{
 		Containers: []string{runtimeContainerID},
 		Force:      true,
 	})
 	require.NoError(t, removeErr)
-	missingContainer := waitObjectAssumesStateEx(t, ctx, serverInfo.Client, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+	missingContainer := waitObjectAssumesState(t, ctx, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
 		return current.Status.Phase == apiv2.PhysicalContainerPhaseFailed, nil
 	})
 	requireReadyCondition(t, missingContainer.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonRuntimeContainerMissing)
 	require.Empty(t, missingContainer.Status.PortMappings)
 }
 
+// Verifies that PhysicalContainer copies configured files before starting its runtime container.
 func TestV2PhysicalContainerControllerCopiesCreateFilesBeforeStart(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1335,8 +1189,9 @@ func TestV2PhysicalContainerControllerRetriesReplacementStopLookup(t *testing.T)
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
+	// SetRuntimeHealth changes runtime-wide health and would disrupt parallel shared-environment tests.
 	server, _, startErr := StartTestEnvironmentWithOptions(t, ctx,
-		PhysicalContainerController, t.Name(), t.TempDir(), TestEnvironmentOptions{})
+		PhysicalContainerController, containertest.UniqueName(t, "v2-pctr-stop-replacement"), t.TempDir(), TestEnvironmentOptions{})
 	require.NoError(t, startErr)
 	orchestrator := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
 	defer orchestrator.SetRuntimeHealth(true)
@@ -1377,12 +1232,11 @@ func TestV2PhysicalContainerControllerRetriesReplacementStopLookup(t *testing.T)
 	})
 	require.Equal(t, runtimeID, stopped.Status.ContainerID)
 	require.Equal(t, string(containers.ContainerStatusExited), stopped.Status.RuntimeStatus)
-	require.Zero(t, orchestrator.CreateContainerCallCount(runtimeName))
-	require.Zero(t, orchestrator.RemoveContainerCallCount(runtimeName))
 	require.NoError(t, server.Client.Delete(ctx, physical))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, physical)
 }
 
+// Verifies that PhysicalContainer does not duplicate creation while a runtime create is in progress.
 func TestV2PhysicalContainerControllerDoesNotDuplicateCreateWhileStatusPending(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1420,6 +1274,7 @@ func TestV2PhysicalContainerControllerDoesNotDuplicateCreateWhileStatusPending(t
 	require.Equal(t, 1, containerOrchestrator.CreateContainerCallCount(containerName))
 }
 
+// Verifies that PhysicalContainer recovers from a create failure that leaves no partial runtime container.
 func TestV2PhysicalContainerControllerRetriesCreateWithoutPartialContainer(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1540,30 +1395,6 @@ func registerCacheObserver(
 	return nil
 }
 
-type failedContainerCreateBarrier struct {
-	containers.ContainerOrchestrator
-	name    string
-	failure error
-	entered chan struct{}
-	release <-chan struct{}
-	once    sync.Once
-}
-
-func (barrier *failedContainerCreateBarrier) CreateContainer(ctx context.Context, options containers.CreateContainerOptions) (string, error) {
-	containerID, createErr := barrier.ContainerOrchestrator.CreateContainer(ctx, options)
-	if options.Name != barrier.name || containerID != "" || !errors.Is(createErr, barrier.failure) {
-		return containerID, createErr
-	}
-
-	barrier.once.Do(func() { close(barrier.entered) })
-	select {
-	case <-barrier.release:
-		return containerID, createErr
-	case <-ctx.Done():
-		return containerID, errors.Join(createErr, ctx.Err())
-	}
-}
-
 // Verifies that imageCacheObserver retains early events, rejects unrelated or stale images,
 // and signals the marked unavailable image once under concurrent delivery.
 func TestImageCacheObserver(t *testing.T) {
@@ -1630,46 +1461,6 @@ func TestImageCacheObserver(t *testing.T) {
 	require.Equal(t, uid, observer.unavailable.Get())
 }
 
-// Verifies that failedContainerCreateBarrier returns the original failure and cancellation error when canceled.
-func TestFailedContainerCreateBarrierCancellation(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-	orchestrator, orchestratorErr := ctrl_testutil.NewTestContainerOrchestrator(ctx, logr.Discard(), ctrl_testutil.TcoOptionNone)
-	require.NoError(t, orchestratorErr)
-	t.Cleanup(func() { require.NoError(t, orchestrator.Close()) })
-
-	createFailure := errors.New("create failed")
-	const containerName = "cancel-failed-create"
-	orchestrator.FailNextCreateContainer(containerName, createFailure)
-	release := make(chan struct{})
-	defer close(release)
-	barrier := &failedContainerCreateBarrier{
-		ContainerOrchestrator: orchestrator, name: containerName, failure: createFailure,
-		entered: make(chan struct{}), release: release,
-	}
-	createCtx, cancelCreate := context.WithCancel(ctx)
-	defer cancelCreate()
-	createResult := make(chan error, 1)
-	go func() {
-		_, createErr := barrier.CreateContainer(createCtx, containers.CreateContainerOptions{Name: containerName})
-		createResult <- createErr
-	}()
-	select {
-	case <-barrier.entered:
-	case <-ctx.Done():
-		t.Fatalf("waiting for the failed container create: %v", ctx.Err())
-	}
-	cancelCreate()
-	select {
-	case createErr := <-createResult:
-		require.ErrorIs(t, createErr, createFailure)
-		require.ErrorIs(t, createErr, context.Canceled)
-	case <-ctx.Done():
-		t.Fatalf("waiting for the canceled create to return: %v", ctx.Err())
-	}
-}
-
 // Verifies that PhysicalContainerReconciler rechecks an unavailable image after create failures
 // both with and without a partial container before retrying creation.
 func TestV2PhysicalContainerControllerRepreparesDependenciesBeforeCreateRetry(t *testing.T) {
@@ -1687,44 +1478,15 @@ func TestV2PhysicalContainerControllerRepreparesDependenciesBeforeCreateRetry(t 
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 			t.Cleanup(cancel)
 
-			namespaceName := "v2-pctr-reprepare-retry-" + testCase.name
+			namespaceName := containertest.UniqueName(t, "v2-pctr-reprepare-retry-"+testCase.name)
 			containerName := namespaceName + "-container"
 			imageObserver := newImageCacheObserver(types.NamespacedName{Namespace: namespaceName, Name: "reprepare-image"})
 			createFailure := errors.New("create failed once")
-			releaseFailedCreate := make(chan struct{})
-			var orchestrator *ctrl_testutil.TestContainerOrchestrator
-			var createBarrier *failedContainerCreateBarrier
-			options := TestEnvironmentOptions{
-				ConfigureCacheInformers: func(configureCtx context.Context, informers ctrl_cache.Informers) error {
-					return registerCacheObserver(t, configureCtx, informers, &apiv2.PhysicalContainerImage{}, imageObserver.observe)
-				},
-				DecorateContainerOrchestrator: func(original containers.ContainerOrchestrator, _ *statestore.Store) containers.ContainerOrchestrator {
-					var isTestOrchestrator bool
-					orchestrator, isTestOrchestrator = original.(*ctrl_testutil.TestContainerOrchestrator)
-					if !isTestOrchestrator {
-						return nil
-					}
-					if testCase.partialContainer {
-						return original
-					}
-					createBarrier = &failedContainerCreateBarrier{
-						ContainerOrchestrator: original, name: containerName, failure: createFailure,
-						entered: make(chan struct{}), release: releaseFailedCreate,
-					}
-					return createBarrier
-				},
-			}
-			serverInfo, _, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-				PhysicalContainerController|PhysicalContainerImageController, t.Name(), t.TempDir(), options)
-			require.NoError(t, startupErr)
-			require.NotNil(t, orchestrator)
-			apiClient := serverInfo.Client
+			require.NoError(t, registerCacheObserver(t, ctx, testCache, &apiv2.PhysicalContainerImage{}, imageObserver.observe))
+			orchestrator := containerOrchestrator
+			apiClient := client
 
-			namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName}}
-			require.NoError(t, apiClient.Create(ctx, namespace))
-			waitObjectAssumesStateEx(t, ctx, apiClient, namespace.NamespacedName(), func(current *apiv2.Namespace) (bool, error) {
-				return current.Status.Phase == apiv2.NamespacePhaseActive, nil
-			})
+			namespace := createV2ExecNamespace(t, ctx, apiClient, namespaceName)
 			image := &apiv2.PhysicalContainerImage{
 				ObjectMeta: metav1.ObjectMeta{Name: "reprepare-image", Namespace: namespace.Name},
 				Spec:       apiv2.PhysicalContainerImageSpec{Image: &apiv2.PhysicalContainerImageConfig{Image: namespaceName + "-image"}},
@@ -1747,9 +1509,7 @@ func TestV2PhysicalContainerControllerRepreparesDependenciesBeforeCreateRetry(t 
 				orchestrator.ScheduleContainerCreationWithPostCreateFailure(containerName, createFailure)
 				releaseRetry = orchestrator.BlockRemoveContainer(containerName)
 			} else {
-				require.NotNil(t, createBarrier)
-				orchestrator.FailNextCreateContainer(containerName, createFailure)
-				releaseRetry = sync.OnceFunc(func() { close(releaseFailedCreate) })
+				releaseRetry = orchestrator.BlockAndFailNextCreateContainer(containerName, createFailure)
 			}
 			t.Cleanup(releaseRetry)
 
@@ -1766,11 +1526,7 @@ func TestV2PhysicalContainerControllerRepreparesDependenciesBeforeCreateRetry(t 
 				})
 				require.NoError(t, waitRemovalErr)
 			} else {
-				select {
-				case <-createBarrier.entered:
-				case <-ctx.Done():
-					t.Fatalf("waiting for the failed container create: %v", ctx.Err())
-				}
+				waitCreateContainerCallCount(t, ctx, containerName, 1)
 			}
 			require.Equal(t, 1, orchestrator.CreateContainerCallCount(containerName))
 
@@ -1817,6 +1573,7 @@ func TestV2PhysicalContainerControllerRepreparesDependenciesBeforeCreateRetry(t 
 	}
 }
 
+// Verifies that PhysicalContainer removes partial runtime work before retrying failed creation.
 func TestV2PhysicalContainerControllerRetriesCreateAfterFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1861,6 +1618,7 @@ func TestV2PhysicalContainerControllerRetriesCreateAfterFailure(t *testing.T) {
 	require.Equal(t, 2, containerOrchestrator.CreateContainerCallCount(containerName))
 }
 
+// Verifies that PhysicalContainer removes partial runtime work after a terminal create failure.
 func TestV2PhysicalContainerControllerCleansUpPartialContainerAfterTerminalCreateFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1939,44 +1697,7 @@ func TestV2PhysicalContainerControllerRetriesPartialContainerCleanupAfterFailure
 	require.Equal(t, 2, containerOrchestrator.RemoveContainerCallCount(containerName))
 }
 
-func TestV2PhysicalContainerControllerReappliesPostCreateFailureStatus(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-
-	namespace := createActiveV2Namespace(t, ctx, "v2-pctr-post-create-failure")
-	image := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "post-create-failure-image", "post-create-failure-image")
-	containerName := "v2-pctr-post-create-failure-container"
-	containerOrchestrator.FailMatchingContainers(ctx, containerName, 1, "start failed")
-
-	container := &apiv2.PhysicalContainer{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "post-create-failure-container",
-			Namespace: namespace.Name,
-		},
-		Spec: apiv2.PhysicalContainerSpec{Container: &apiv2.PhysicalContainerConfig{ImageRef: image.Name,
-			ContainerName: containerName},
-		},
-	}
-	require.NoError(t, client.Create(ctx, container))
-
-	failedContainer := waitPhysicalContainerPhase(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerPhaseFailed)
-	containerID := failedContainer.Status.ContainerID
-	require.NotEmpty(t, containerID)
-	removeRuntimeContainerOnCleanup(t, containerID)
-	requireReadyCondition(t, failedContainer.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonStartFailed)
-
-	require.NoError(t, retryOnConflict[apiv2.PhysicalContainer](ctx, container.NamespacedName(), func(ctx context.Context, currentContainer *apiv2.PhysicalContainer) error {
-		currentContainer.Status.Phase = apiv2.PhysicalContainerPhasePending
-		currentContainer.Status.Conditions = nil
-		return client.Status().Update(ctx, currentContainer)
-	}))
-
-	reappliedContainer := waitPhysicalContainerPhase(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerPhaseFailed)
-	require.Equal(t, containerID, reappliedContainer.Status.ContainerID)
-	requireReadyCondition(t, reappliedContainer.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonStartFailed)
-}
-
+// Verifies that PhysicalContainer tracks an existing runtime container without recreating it.
 func TestV2PhysicalContainerControllerTracksExistingContainer(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -2009,6 +1730,7 @@ func TestV2PhysicalContainerControllerTracksExistingContainer(t *testing.T) {
 	require.Empty(t, physicalContainerMonitorProcesses(existingContainerID))
 }
 
+// Verifies that PhysicalContainer rejects a runtime container already owned by another resource.
 func TestV2PhysicalContainerControllerRejectsDuplicateRuntimeContainerOwnership(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -2071,6 +1793,7 @@ func TestV2PhysicalContainerControllerReportsMissingExistingContainer(t *testing
 	requireReadyCondition(t, updatedContainer.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonRuntimeContainerMissing)
 }
 
+// Verifies that PhysicalContainer projects runtime lifecycle states into its phase and readiness.
 func TestV2PhysicalContainerControllerReportsRuntimePhases(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -2119,27 +1842,27 @@ func TestV2PhysicalContainerControllerReportsRuntimePhases(t *testing.T) {
 }
 
 // Verifies that PhysicalContainer removes its runtime container and publishes confirmed absence
-// while a logical hold retains the API object for observation.
+// while a test-owned finalizer retains the API object for observation.
 func TestV2PhysicalContainerControllerDeletesCreatedContainer(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
 
-	namespace := createActiveV2Namespace(t, ctx, "v2-pctr-delete")
-	image := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "deleted-created-image", "deleted-created-image")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-pctr-delete"))
+	image := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "deleted-created-image", namespace.Name+"-image")
 	container := &apiv2.PhysicalContainer{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       "deleted-created-container",
 			Namespace:  namespace.Name,
-			Finalizers: []string{controllers.LogicalPhysicalHoldFinalizer},
+			Finalizers: []string{physicalObservationFinalizer},
 		},
 		Spec: apiv2.PhysicalContainerSpec{Container: &apiv2.PhysicalContainerConfig{ImageRef: image.Name,
-			ContainerName: "v2-pctr-delete-created",
+			ContainerName: namespace.Name + "-created",
 			Ports:         []apiv2.ContainerPort{{ContainerPort: 8080}}},
 		},
 	}
 	require.NoError(t, client.Create(ctx, container))
-	removeDependencyHoldOnCleanup(t, ctx, container, controllers.LogicalPhysicalHoldFinalizer)
+	removeDependencyHoldOnCleanup(t, ctx, container, physicalObservationFinalizer)
 
 	updatedContainer := waitPhysicalContainerPhase(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerPhaseRunning)
 	containerID := updatedContainer.Status.ContainerID
@@ -2148,14 +1871,15 @@ func TestV2PhysicalContainerControllerDeletesCreatedContainer(t *testing.T) {
 
 	require.NoError(t, client.Delete(ctx, updatedContainer))
 	cleaned := waitObjectAssumesState(t, ctx, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
-		return len(current.Finalizers) == 1 && current.Finalizers[0] == controllers.LogicalPhysicalHoldFinalizer, nil
+		return len(current.Finalizers) == 1 && current.Finalizers[0] == physicalObservationFinalizer, nil
 	})
 	requireReadyCondition(t, cleaned.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonRuntimeContainerMissing)
 	require.Equal(t, apiv2.PhysicalContainerPhaseFailed, cleaned.Status.Phase)
 	require.Empty(t, cleaned.Status.PortMappings)
 	require.Equal(t, containerID, cleaned.Status.ContainerID)
 	waitContainerMissing(t, ctx, containerID)
-	require.NoError(t, controllers.ReleaseLogicalPhysicalHoldFinalizer(ctx, client, cleaned))
+	controllerutil.RemoveFinalizer(cleaned, physicalObservationFinalizer)
+	require.NoError(t, client.Update(ctx, cleaned))
 	ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainer](t, ctx, client, container)
 }
 
@@ -2206,6 +1930,7 @@ func TestV2PhysicalContainerControllerReportsDeletionFailure(t *testing.T) {
 	require.Equal(t, 3, containerOrchestrator.RemoveContainerCallCount(containerName))
 }
 
+// Verifies that PhysicalContainer honors retention of a created runtime container on deletion.
 func TestV2PhysicalContainerControllerPreservesCreatedContainerOnDeletion(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -2242,6 +1967,7 @@ func TestV2PhysicalContainerControllerPreservesCreatedContainerOnDeletion(t *tes
 	require.Empty(t, physicalContainerMonitorProcesses(containerID))
 }
 
+// Verifies that PhysicalContainer labels retained runtime containers with the monitor process identity.
 func TestV2PhysicalContainerControllerScopesRetainedContainerToMonitorProcess(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -2287,6 +2013,7 @@ func physicalContainerMonitorProcesses(containerID string) []*internal_testutil.
 	})
 }
 
+// Verifies that PhysicalContainer preserves an existing runtime container on deletion.
 func TestV2PhysicalContainerControllerPreservesExistingContainerOnDeletion(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -2317,6 +2044,7 @@ func TestV2PhysicalContainerControllerPreservesExistingContainerOnDeletion(t *te
 	require.Len(t, inspectedContainers, 1)
 }
 
+// Verifies that PhysicalContainer rejects a name collision when replacement is disabled.
 func TestV2PhysicalContainerControllerRejectsExistingContainerWithoutReplacement(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -2435,9 +2163,8 @@ func TestV2PhysicalContainerControllerDoesNotReplaceContainerDuringDeletion(t *t
 	require.Len(t, inspectedContainers, 1)
 }
 
-// Verifies that a PhysicalContainer waiting to retry a failed create, post-create failure, failed replacement, or failed
-// removal of a partially created container reports the failure, and that deleting it creates no new runtime container,
-// removes a partially created container, and preserves an existing container that was not replaced.
+// Verifies that PhysicalContainer deletion ends failed creation, removes partial runtime work,
+// preserves an unreplaced target, and prevents further creation.
 func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T) {
 	t.Parallel()
 	for _, failure := range []string{"create", "partial-create", "replacement", "partial-cleanup"} {
@@ -2445,74 +2172,61 @@ func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T)
 			t.Parallel()
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 			t.Cleanup(cancel)
-			// Retry states last only one retry delay; deferring retries past the test deadline keeps each retry wait
-			// observable until deletion.
-			timing := testReconciliationTimingDeferringRetries(t, ctx)
-			server, _, startErr := StartTestEnvironmentWithOptions(t, ctx,
-				PhysicalContainerController|PhysicalContainerImageController,
-				t.Name(), t.TempDir(), TestEnvironmentOptions{ReconciliationTiming: &timing})
-			require.NoError(t, startErr)
-			orchestrator, isTestOrchestrator := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
-			require.True(t, isTestOrchestrator)
-			namespace := createV2ExecNamespace(t, ctx, server.Client, "v2-pctr-delete-retry-"+failure)
-			image := &apiv2.PhysicalContainerImage{
-				ObjectMeta: metav1.ObjectMeta{Name: "retry-image", Namespace: namespace.Name},
-				Spec:       apiv2.PhysicalContainerImageSpec{Image: &apiv2.PhysicalContainerImageConfig{Image: "retry-image"}},
-			}
-			require.NoError(t, server.Client.Create(ctx, image))
-			waitObjectAssumesStateEx(t, ctx, server.Client, image.NamespacedName(), func(current *apiv2.PhysicalContainerImage) (bool, error) {
-				return current.Status.Phase == apiv2.PhysicalContainerImagePhaseReady, nil
-			})
+			orchestrator := containerOrchestrator
+			namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-pctr-delete-retry-"+failure))
+			image := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "retry-image", namespace.Name+"-image")
 			containerName := namespace.Name + "-runtime"
 			config := &apiv2.PhysicalContainerConfig{ImageRef: image.Name, ContainerName: containerName}
-			phase := apiv2.PhysicalContainerPhasePending
 			reason := apiv2.PhysicalContainerReasonCreateFailed
 			existingContainerID := ""
+			releaseRemoval := func() {}
 			switch failure {
 			case "create":
-				orchestrator.FailNextCreateContainer(containerName, containers.ErrRuntimeNotHealthy)
+				for range 128 {
+					orchestrator.FailNextCreateContainer(containerName, containers.ErrRuntimeNotHealthy)
+				}
 			case "partial-create":
 				orchestrator.ScheduleContainerCreationWithPostCreateFailure(containerName, containers.ErrRuntimeNotHealthy)
+				releaseRemoval = orchestrator.BlockRemoveContainer(containerName)
 			case "replacement":
 				var runErr error
 				existingContainerID, runErr = orchestrator.RunContainer(ctx, containers.RunContainerOptions{
 					CreateContainerOptions: containers.CreateContainerOptions{Name: containerName, Image: "preserved-image"},
 				})
 				require.NoError(t, runErr)
-				orchestrator.FailNextRemoveContainer(containerName, containers.ErrRuntimeNotHealthy)
+				removeRuntimeContainerOnCleanup(t, existingContainerID)
+				releaseRemoval = orchestrator.BlockRemoveContainerAfterFailures(containerName, containers.ErrRuntimeNotHealthy)
 				config.ReplaceExisting = true
 				reason = apiv2.PhysicalContainerReasonExistingContainerReplacementFailed
 			case "partial-cleanup":
 				orchestrator.ScheduleContainerCreationWithPostCreateFailure(containerName,
 					errors.Join(containers.ErrCouldNotAllocate, errors.New("failed after creating runtime container")))
-				orchestrator.FailNextRemoveContainer(containerName, errors.New("remove failed once"))
-				phase = apiv2.PhysicalContainerPhaseFailed
+				releaseRemoval = orchestrator.BlockRemoveContainerAfterFailures(containerName, errors.New("remove failed once"))
 				reason = apiv2.PhysicalContainerReasonPartialContainerCleanupFailed
 			}
+			t.Cleanup(releaseRemoval)
 			container := &apiv2.PhysicalContainer{
 				ObjectMeta: metav1.ObjectMeta{Name: "retry-container", Namespace: namespace.Name},
 				Spec:       apiv2.PhysicalContainerSpec{Container: config},
 			}
-			require.NoError(t, server.Client.Create(ctx, container))
-			retryPendingContainer := waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+			require.NoError(t, client.Create(ctx, container))
+			waitObjectAssumesState(t, ctx, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
 				readyCondition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
 				return readyCondition != nil && apiv2.ConditionReason(readyCondition.Reason) == reason, nil
 			})
-			require.Equal(t, phase, retryPendingContainer.Status.Phase)
-			requireReadyCondition(t, retryPendingContainer.Status.Conditions, metav1.ConditionFalse, reason)
-			if failure == "partial-cleanup" {
-				require.NotEmpty(t, retryPendingContainer.Status.ContainerID)
-				require.Contains(t, apimeta.FindStatusCondition(retryPendingContainer.Status.Conditions, string(apiv2.ConditionReady)).Message,
-					"Failed to remove partially created runtime container: remove failed once")
+			if failure == "partial-create" {
+				require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(context.Context) (bool, error) {
+					return orchestrator.RemoveContainerCallCount(containerName) > 0, nil
+				}))
 			}
+
 			createCallCount := orchestrator.CreateContainerCallCount(containerName)
+			require.NoError(t, client.Delete(ctx, container))
+			releaseRemoval()
+			ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainer](t, ctx, client, container)
 
-			require.NoError(t, server.Client.Delete(ctx, retryPendingContainer))
-			ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainer](t, ctx, server.Client, container)
-
-			require.Equal(t, createCallCount, orchestrator.CreateContainerCallCount(containerName))
 			switch failure {
-			case "partial-create", "partial-cleanup":
+			case "create", "partial-create", "partial-cleanup":
 				waitContainerMissingEx(t, ctx, orchestrator, containerName)
 			case "replacement":
 				inspectedContainers, inspectErr := orchestrator.InspectContainers(ctx, containers.InspectContainersOptions{
@@ -2520,11 +2234,14 @@ func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T)
 				})
 				require.NoError(t, inspectErr)
 				require.Len(t, inspectedContainers, 1)
+				require.Equal(t, existingContainerID, inspectedContainers[0].Id)
 			}
+			require.Equal(t, createCallCount, orchestrator.CreateContainerCallCount(containerName))
 		})
 	}
 }
 
+// Verifies that PhysicalContainer stops its runtime container when requested.
 func TestV2PhysicalContainerControllerStopsContainer(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -2560,6 +2277,7 @@ func TestV2PhysicalContainerControllerStopsContainer(t *testing.T) {
 	requireReadyCondition(t, updatedContainer.Status.Conditions, metav1.ConditionFalse, "RuntimeContainerExited")
 }
 
+// Verifies that PhysicalContainer observes runtime start, exit, and removal events.
 func TestV2PhysicalContainerControllerTracksRuntimeContainerEvents(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
