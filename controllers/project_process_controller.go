@@ -92,7 +92,7 @@ func (r *ProjectProcessReconciler) SetupWithManager(mgr ctrl.Manager, name strin
 		Owns(&apiv2.PhysicalProcess{}).
 		Owns(&apiv2.ServiceEndpoint{}, builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
 		Watches(&apiv2.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToReconcileRequests(&apiv2.ProjectProcessList{}))).
-		WatchesRawSource(r.GetReconciliationEventSource()).Named(name).Complete(r)
+		Named(name).Complete(r)
 }
 
 func (r *ProjectProcessReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -544,26 +544,11 @@ func handleProjectProcessStopping(
 	case logicalProcessStateMissing, logicalProcessStateRuntimeFailed:
 		data.failMissing(message)
 	default:
-		if stopErr := reconciler.requestPhysicalStop(ctx, physical, log); stopErr != nil {
+		if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
 			data.message = fmt.Sprintf("Failed to forward Project stop request: %v", stopErr)
 		}
 	}
 	return change | additionalReconciliationNeeded
-}
-
-// requestPhysicalStop writes stop to the owned physical process unless it was already requested.
-func (r *ProjectProcessReconciler) requestPhysicalStop(ctx context.Context, physical *apiv2.PhysicalProcess, log logr.Logger) error {
-	if physical.Spec.Stop {
-		return nil
-	}
-	patch := ctrl_client.MergeFromWithOptions(physical.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
-	update := physical.DeepCopy()
-	update.Spec.Stop = true
-	stopErr := r.Patch(ctx, update, patch)
-	if stopErr != nil {
-		log.Error(stopErr, "Failed to forward Project stop request")
-	}
-	return stopErr
 }
 
 func handleProjectProcessTerminal(
@@ -578,7 +563,7 @@ func handleProjectProcessTerminal(
 			data.observePhysical(physical)
 			// A terminal Project never leaves its process running; stop failures are retried and only logged so
 			// the outcome message is preserved.
-			if stopErr := reconciler.requestPhysicalStop(ctx, physical, log); stopErr != nil {
+			if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
 				change |= additionalReconciliationNeeded
 			}
 		} else if lookupErr != nil {

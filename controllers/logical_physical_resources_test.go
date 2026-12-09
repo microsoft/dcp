@@ -10,6 +10,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -243,4 +244,31 @@ func TestReleaseLogicalPhysicalHoldFinalizer(t *testing.T) {
 	saved := &apiv2.PhysicalContainerImage{}
 	require.NoError(t, client.Get(ctx, image.NamespacedName(), saved))
 	require.Equal(t, []string{physicalContainerImageFinalizer, "other.example.com/owner"}, saved.Finalizers)
+}
+
+// Verifies that requestPhysicalStop sets spec.stop on both PhysicalContainer and PhysicalProcess
+// and is a no-op when stop is already set.
+func TestRequestPhysicalStop(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, 0)
+	defer cancel()
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv2.AddToScheme(scheme))
+	container := &apiv2.PhysicalContainer{ObjectMeta: metav1.ObjectMeta{Name: "container", Namespace: "test"}}
+	processResource := &apiv2.PhysicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: "test"}}
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(container, processResource).Build()
+	require.NoError(t, client.Get(ctx, container.NamespacedName(), container))
+	require.NoError(t, client.Get(ctx, processResource.NamespacedName(), processResource))
+
+	require.NoError(t, requestPhysicalStop(ctx, client, container, logr.Discard()))
+	require.NoError(t, requestPhysicalStop(ctx, client, processResource, logr.Discard()))
+	require.NoError(t, client.Get(ctx, container.NamespacedName(), container))
+	require.NoError(t, client.Get(ctx, processResource.NamespacedName(), processResource))
+	require.True(t, container.Spec.Stop)
+	require.True(t, processResource.Spec.Stop)
+
+	// Calling again when Spec.Stop is already true skips patching, even with a stale ResourceVersion.
+	stale := container.DeepCopy()
+	stale.ResourceVersion = "stale"
+	require.NoError(t, requestPhysicalStop(ctx, client, stale, logr.Discard()))
 }

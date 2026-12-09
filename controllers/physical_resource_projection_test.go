@@ -97,7 +97,7 @@ func TestLogicalPhysicalLogSourceProjection(t *testing.T) {
 			} {
 				logicalContainer := &apiv2.LogicalContainer{}
 				applyLogicalContainerPhysicalStatus(logicalContainer, physicalContainer)
-				applyLogicalContainerStartupImageStatus(logicalContainer, image)
+				applyStartupImageLogs(&logicalContainer.Status.StartupLogs, image)
 				containerData := &logicalContainerData{state: state, physicalContainerUID: physicalContainer.UID}
 				_, _, containerValid := containerData.applyTo(logicalContainer)
 				require.True(t, containerValid)

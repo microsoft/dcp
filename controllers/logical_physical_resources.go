@@ -9,8 +9,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 
+	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -209,4 +211,121 @@ func ReleaseLogicalPhysicalHoldFinalizer(ctx context.Context, client ctrl_client
 		return finalizer == LogicalPhysicalHoldFinalizer
 	}))
 	return client.Patch(ctx, obj, patch)
+}
+
+func findOwnedPhysicalContainer(
+	ctx context.Context, listReader, uncachedReader ctrl_client.Reader,
+	owner commonapi.DcpModelObject, ownerUIDField string,
+	pending unobservedLogicalChildren, expectedUID *types.UID, expectedName *string,
+	failMissing func(string),
+) (*apiv2.PhysicalContainer, error) {
+	var children apiv2.PhysicalContainerList
+	listErr := listReader.List(ctx, &children, ctrl_client.InNamespace(owner.GetNamespace()),
+		ctrl_client.MatchingFields{ownerUIDField: string(owner.GetUID())})
+	if listErr != nil {
+		return nil, fmt.Errorf("list owned physical containers: %w", listErr)
+	}
+	return selectOwnedPhysicalResource[apiv2.PhysicalContainer, *apiv2.PhysicalContainer](ctx, uncachedReader, owner, &children.Items,
+		"PhysicalContainer", "physical container", pending, expectedUID, expectedName, failMissing)
+}
+
+func findOwnedPhysicalContainerImage(
+	ctx context.Context, listReader, uncachedReader ctrl_client.Reader,
+	owner commonapi.DcpModelObject, hasInlineImage bool, ownerUIDField string,
+	pending unobservedLogicalChildren, expectedUID *types.UID, expectedName *string,
+	failMissing func(string),
+) (*apiv2.PhysicalContainerImage, error) {
+	if !hasInlineImage {
+		return nil, nil
+	}
+	var children apiv2.PhysicalContainerImageList
+	listErr := listReader.List(ctx, &children, ctrl_client.InNamespace(owner.GetNamespace()),
+		ctrl_client.MatchingFields{ownerUIDField: string(owner.GetUID())})
+	if listErr != nil {
+		return nil, fmt.Errorf("list owned physical images: %w", listErr)
+	}
+	return selectOwnedPhysicalResource[apiv2.PhysicalContainerImage, *apiv2.PhysicalContainerImage](ctx, uncachedReader, owner, &children.Items,
+		"PhysicalContainerImage", "physical image", pending, expectedUID, expectedName, failMissing)
+}
+
+func selectOwnedPhysicalResource[T commonapi.ObjectStruct, PT commonapi.PObjectStruct[T]](
+	ctx context.Context, uncachedReader ctrl_client.Reader,
+	owner commonapi.DcpModelObject, items *[]T, kindName, description string,
+	pending unobservedLogicalChildren, expectedUID *types.UID, expectedName *string,
+	failMissing func(string),
+) (PT, error) {
+	if resolveErr := resolveUnobservedLogicalChildren[T, PT](ctx, uncachedReader, owner, pending, items); resolveErr != nil {
+		return nil, resolveErr
+	}
+	var owned PT
+	for index := range *items {
+		child := PT(&(*items)[index])
+		if !metav1.IsControlledBy(child, owner) {
+			continue
+		}
+		if owned != nil {
+			multipleErr := fmt.Errorf("multiple owned physical resources: more than one %s belongs to %q",
+				kindName, owner.NamespacedName())
+			failMissing(multipleErr.Error())
+			return nil, multipleErr
+		}
+		owned = child
+	}
+	if owned != nil {
+		if (*expectedUID != "" && owned.GetUID() != *expectedUID) || !hasFinalizer(owned, LogicalPhysicalHoldFinalizer) {
+			identityErr := fmt.Errorf("%s %q UID or logical hold changed", description, owned.NamespacedName())
+			failMissing(identityErr.Error())
+			return nil, identityErr
+		}
+		*expectedUID = owned.GetUID()
+		if expectedName != nil {
+			*expectedName = owned.GetName()
+		}
+	}
+	return owned, nil
+}
+
+func applyStartupImageLogs(startupLogs **apiv2.LogSource, image *apiv2.PhysicalContainerImage) objectChange {
+	if image == nil {
+		return noChange
+	}
+	source := image.GetLogSource()
+	if !reflect.DeepEqual(*startupLogs, source) {
+		*startupLogs = source
+		return statusChanged
+	}
+	return noChange
+}
+
+func deleteLogicalPhysicalResource(ctx context.Context, client ctrl_client.Client, resource ctrl_client.Object) error {
+	if resource.GetDeletionTimestamp().IsZero() {
+		uid := resource.GetUID()
+		deleteErr := client.Delete(ctx, resource, ctrl_client.Preconditions{UID: &uid})
+		if deleteErr != nil && !apierrors.IsNotFound(deleteErr) {
+			return fmt.Errorf("delete physical resource: %w", deleteErr)
+		}
+	}
+	return nil
+}
+
+type stoppablePhysicalResource[T commonapi.ObjectStruct] interface {
+	commonapi.PCopyableObjectStruct[T]
+	StopFlag() *bool
+}
+
+// requestPhysicalStop sets spec.stop on an owned physical resource using optimistic concurrency unless already set.
+func requestPhysicalStop[T commonapi.ObjectStruct, PT stoppablePhysicalResource[T]](
+	ctx context.Context, client ctrl_client.Client, physical PT, log logr.Logger,
+) error {
+	if *physical.StopFlag() {
+		return nil
+	}
+	patch := ctrl_client.MergeFromWithOptions(PT(physical.DeepCopy()), ctrl_client.MergeFromWithOptimisticLock{})
+	update := PT(physical.DeepCopy())
+	*update.StopFlag() = true
+	stopErr := client.Patch(ctx, update, patch)
+	if stopErr != nil {
+		log.Error(stopErr, "Failed to request physical resource stop", "PhysicalResource", physical.NamespacedName())
+	}
+	return stopErr
 }

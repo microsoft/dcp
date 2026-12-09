@@ -63,26 +63,18 @@ func (data *projectContainerData) updateLifecycleFromContainer(resource *apiv2.P
 		return
 	case apiv2.PhysicalContainerPhaseExited:
 		// An adapter-mode container exits with its primary adapter, which ends the Project run.
-		if condition == nil || condition.Reason != string(apiv2.PhysicalContainerReasonRuntimeContainerMissing) {
-			data.prepared = true
-			if resource.Spec.Stop && (physical.Spec.Stop ||
-				(resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeAdapter && projectDebugShutdownInitiated(&resource.Status.ProjectCommonStatus))) {
-				data.state, data.reason, data.message = projectStateStopped, apiv2.ProjectReasonStopped, message
-				return
-			}
-			data.state, data.reason, data.message = projectStateExited, apiv2.ProjectReasonCompleted, message
+		data.prepared = true
+		if resource.Spec.Stop && (physical.Spec.Stop ||
+			(resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeAdapter && projectDebugShutdownInitiated(&resource.Status.ProjectCommonStatus))) {
+			data.state, data.reason, data.message = projectStateStopped, apiv2.ProjectReasonStopped, message
 			return
 		}
-		data.failMissing(message)
+		data.state, data.reason, data.message = projectStateExited, apiv2.ProjectReasonCompleted, message
 		return
 	case apiv2.PhysicalContainerPhaseFailed:
 		data.failMissing(message)
 		return
 	case apiv2.PhysicalContainerPhaseUnknown:
-		if condition != nil && condition.Reason == string(apiv2.PhysicalContainerReasonRuntimeContainerMissing) {
-			data.failMissing(message)
-			return
-		}
 	case apiv2.PhysicalContainerPhasePending, "":
 		// The debug runtime starts an adapter-mode container when the first debug session is requested. Waiting for
 		// CreatedAt ensures PhysicalContainer has completed its initial inspection and populated ContainerName, Image,

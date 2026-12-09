@@ -357,6 +357,11 @@ func (pc *PhysicalContainer) GetResourceId() string {
 	return fmt.Sprintf("physicalcontainer-%s", pc.UID)
 }
 
+// StopFlag returns a pointer to the resource's stop request field.
+func (pc *PhysicalContainer) StopFlag() *bool {
+	return &pc.Spec.Stop
+}
+
 // GetLogSource describes the runtime capture selected by the observed container lifecycle.
 func (pc *PhysicalContainer) GetLogSource() *LogSource {
 	if pc.Spec.Container != nil && pc.Spec.Container.DisableLogCapture {

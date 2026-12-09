@@ -1326,12 +1326,12 @@ func (r *PhysicalContainerReconciler) copyPhysicalContainerCreateFiles(
 			ModTime:      fileModTime,
 		}
 
-		copyErr := r.orchestrator.CreateFiles(ctx, createFilesOptions)
-		if copyErr != nil {
-			log.Error(copyErr, "Failed to copy files to physical container", "ContainerID", data.containerID, "Destination", createFileRequest.Destination)
+		createFilesErr := r.orchestrator.CreateFiles(ctx, createFilesOptions)
+		if createFilesErr != nil {
+			log.Error(createFilesErr, "Failed to copy files to physical container", "ContainerID", data.containerID, "Destination", createFileRequest.Destination)
 
 			data.state = physicalContainerStateFileCopyFailed
-			data.failureMessage = fmt.Sprintf("Failed to copy files to physical container: %v", copyErr)
+			data.failureMessage = fmt.Sprintf("Failed to copy files to physical container: %v", createFilesErr)
 			return
 		}
 		log.V(1).Info("Files copied to the physical container", "ContainerID", data.containerID, "Destination", createFileRequest.Destination)
@@ -1342,7 +1342,7 @@ func (r *PhysicalContainerReconciler) copyPhysicalContainerCreateFiles(
 			destination = "/"
 		}
 		var archive io.ReadCloser
-		var openErr error
+		var archiveErr error
 		if copyContext.Directory != "" {
 			umask := osutil.DefaultUmaskBitmask
 			if copyContext.Umask != nil {
@@ -1352,25 +1352,26 @@ func (r *PhysicalContainerReconciler) copyPhysicalContainerCreateFiles(
 				copyContext.DefaultOwner, copyContext.DefaultGroup, copyContext.ExecutableFiles, umask)
 			destination = "/"
 		} else if copyContext.Source != "" {
-			archive, openErr = usvc_io.OpenSHA256VerifiedFile(ctx, copyContext.Source, copyContext.SHA256)
+			opened, openErr := usvc_io.OpenSHA256VerifiedFile(ctx, copyContext.Source, copyContext.SHA256)
+			archive, archiveErr = opened, openErr
 		} else {
-			var contents []byte
-			contents, openErr = base64.StdEncoding.DecodeString(copyContext.RawContents)
-			if openErr == nil {
+			contents, decodeErr := base64.StdEncoding.DecodeString(copyContext.RawContents)
+			archiveErr = decodeErr
+			if decodeErr == nil {
 				archive = io.NopCloser(bytes.NewReader(contents))
 			}
 		}
-		if openErr != nil {
+		if archiveErr != nil {
 			data.state = physicalContainerStateFileCopyFailed
-			data.failureMessage = fmt.Sprintf("Failed to open container copy archive: %v", openErr)
-			log.Error(openErr, "Failed to open container copy archive")
+			data.failureMessage = fmt.Sprintf("Failed to open container copy archive: %v", archiveErr)
+			log.Error(archiveErr, "Failed to open container copy archive")
 			return
 		}
-		copyErr := r.orchestrator.CopyFiles(ctx, containers.CopyFilesOptions{
+		copyArchiveErr := r.orchestrator.CopyFiles(ctx, containers.CopyFilesOptions{
 			Container: data.containerID, Destination: destination, Archive: archive,
 		})
 		closeErr := archive.Close()
-		if operationErr := errors.Join(copyErr, closeErr); operationErr != nil {
+		if operationErr := errors.Join(copyArchiveErr, closeErr); operationErr != nil {
 			data.state = physicalContainerStateFileCopyFailed
 			data.failureMessage = fmt.Sprintf("Failed to copy container archive: %v", operationErr)
 			log.Error(operationErr, "Failed to copy container archive")

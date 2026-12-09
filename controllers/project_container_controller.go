@@ -40,7 +40,6 @@ const (
 )
 
 var projectContainerFinalizer = apiv2.GroupName + "/projectcontainer-reconciler"
-var errMultipleProjectPhysicalResources = errors.New("multiple owned project physical resources")
 var errProjectContainerMissing = errors.New("prepared Project container is missing")
 
 type projectContainerDataHandlerFunc = stateInitializerFunc[
@@ -114,7 +113,7 @@ func (r *ProjectContainerReconciler) SetupWithManager(mgr ctrl.Manager, name str
 		Owns(&apiv2.ServiceEndpoint{}, builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
 		Watches(&apiv2.LogicalContainerNetwork{}, handler.EnqueueRequestsFromMapFunc(r.mapNetworkReference)).
 		Watches(&apiv2.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToReconcileRequests(&apiv2.ProjectContainerList{}))).
-		WatchesRawSource(r.GetReconciliationEventSource()).Named(name).Complete(r)
+		Named(name).Complete(r)
 }
 
 func (r *ProjectContainerReconciler) mapNetworkReference(ctx context.Context, obj ctrl_client.Object) []ctrl.Request {
@@ -236,7 +235,7 @@ func (r *ProjectContainerReconciler) prepareProjectValues(
 		for index, selected := range ports {
 			if adapterPort != 0 && selected.protocol == commonapi.PortProtocolTCP && resource.Spec.Container.Ports[index].ContainerPort == adapterPort {
 				data.reason, data.message = apiv2.ProjectReasonPreparationFailed, "The adapter port conflicts with a declared TCP application port."
-				conflictErr := errors.New(data.message)
+				conflictErr := errors.New("adapter port conflicts with a declared TCP application port")
 				log.Error(conflictErr, "Failed to prepare ProjectContainer adapter port")
 				return fmt.Errorf("%w: %w", errLogicalValuePreparationFailed, conflictErr)
 			}
@@ -258,7 +257,8 @@ func handleProjectContainerPending(
 	_ projectState, data *projectContainerData, log logr.Logger,
 ) objectChange {
 	data.reason, data.message = "", ""
-	physicalResource, getErr := reconciler.findProjectContainer(ctx, resource, data)
+	physicalResource, getErr := findOwnedPhysicalContainer(ctx, reconciler.Client, reconciler.NoCacheClient,
+		resource, projectContainerOwnerUIDField, data.unobservedChildren, &data.physicalUID, &data.physicalName, data.failMissing)
 	if getErr != nil {
 		log.Error(getErr, "Failed to resolve Project physical creation outcome")
 		return additionalReconciliationNeeded
@@ -289,7 +289,7 @@ func handleProjectContainerPending(
 			}
 			return additionalReconciliationNeeded
 		}
-		change |= applyProjectContainerImageLogs(resource, image)
+		change |= applyStartupImageLogs(&resource.Status.StartupLogs, image)
 		if resource.Spec.Container.Image != nil && image == nil {
 			data.message = "Waiting to observe the owned PhysicalContainerImage."
 			return change | additionalReconciliationNeeded
@@ -341,7 +341,8 @@ func (r *ProjectContainerReconciler) ensureProjectPhysicalContainerImage(ctx con
 	if resource.Spec.Container.Image == nil {
 		return nil, nil
 	}
-	image, getErr := r.findProjectImage(ctx, resource, data)
+	image, getErr := findOwnedPhysicalContainerImage(ctx, r.Client, r.NoCacheClient,
+		resource, true, projectContainerOwnerUIDField, data.unobservedChildren, &data.imageUID, &data.imageName, data.failMissing)
 	if getErr != nil {
 		return nil, fmt.Errorf("find project image: %w", getErr)
 	}
@@ -389,12 +390,13 @@ func handleProjectContainerCreating(
 		return change | additionalReconciliationNeeded
 	}
 	// Startup logs are refreshed before the lifecycle transition so a physical resource that leaves Creating still records them.
-	image, imageErr := reconciler.findProjectImage(ctx, resource, data)
+	image, imageErr := findOwnedPhysicalContainerImage(ctx, reconciler.Client, reconciler.NoCacheClient,
+		resource, resource.Spec.Container.Image != nil, projectContainerOwnerUIDField, data.unobservedChildren, &data.imageUID, &data.imageName, data.failMissing)
 	if imageErr != nil {
 		log.Error(imageErr, "Failed to observe Project startup image")
 		return change | additionalReconciliationNeeded
 	}
-	change |= applyProjectContainerImageLogs(resource, image)
+	change |= applyStartupImageLogs(&resource.Status.StartupLogs, image)
 	data.updateLifecycleFromContainer(resource, physical)
 	if data.state != state {
 		return change | additionalReconciliationNeeded
@@ -518,7 +520,8 @@ func (r *ProjectContainerReconciler) observePreparedProject(
 	if data.state != projectStateReady && data.state != projectStateActive && data.state != projectStateRunning {
 		return nil, change, false, nil
 	}
-	image, imageErr := r.findProjectImage(ctx, resource, data)
+	image, imageErr := findOwnedPhysicalContainerImage(ctx, r.Client, r.NoCacheClient,
+		resource, resource.Spec.Container.Image != nil, projectContainerOwnerUIDField, data.unobservedChildren, &data.imageUID, &data.imageName, data.failMissing)
 	if imageErr != nil {
 		log.Error(imageErr, "Failed to observe prepared Project startup image")
 		return nil, change, false, imageErr
@@ -527,7 +530,7 @@ func (r *ProjectContainerReconciler) observePreparedProject(
 		data.failMissing("The owned PhysicalContainerImage is no longer available.")
 		return nil, change, false, nil
 	}
-	return physical, change | applyProjectContainerImageLogs(resource, image), true, nil
+	return physical, change | applyStartupImageLogs(&resource.Status.StartupLogs, image), true, nil
 }
 
 // syncProjectEndpoints publishes or withdraws service endpoints; physical supplies container port mappings when available.
@@ -559,17 +562,19 @@ func handleProjectContainerTerminal(
 			data.finishedAt, data.exitCode = lookupData.finishedAt, lookupData.exitCode
 			// A terminal Project never leaves its container running; stop failures are retried and only logged so
 			// the outcome message is preserved.
-			if stopErr := reconciler.requestPhysicalStop(ctx, physical, log); stopErr != nil {
+			if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
 				change |= additionalReconciliationNeeded
 			}
 		}
 	}
 	imageLookupData := data.Clone()
-	image, imageErr := reconciler.findProjectImage(ctx, resource, imageLookupData)
+	image, imageErr := findOwnedPhysicalContainerImage(ctx, reconciler.Client, reconciler.NoCacheClient,
+		resource, resource.Spec.Container.Image != nil, projectContainerOwnerUIDField,
+		imageLookupData.unobservedChildren, &imageLookupData.imageUID, &imageLookupData.imageName, imageLookupData.failMissing)
 	if imageErr != nil {
 		log.Error(imageErr, "Failed to observe terminal Project startup image")
 	} else {
-		change |= applyProjectContainerImageLogs(resource, image)
+		change |= applyStartupImageLogs(&resource.Status.StartupLogs, image)
 	}
 	return change
 }
@@ -598,7 +603,8 @@ func handleProjectContainerUnknown(
 func (r *ProjectContainerReconciler) observeProjectContainer(
 	ctx context.Context, resource *apiv2.ProjectContainer, data *projectContainerData,
 ) (*apiv2.PhysicalContainer, objectChange, error) {
-	physical, getErr := r.findProjectContainer(ctx, resource, data)
+	physical, getErr := findOwnedPhysicalContainer(ctx, r.Client, r.NoCacheClient,
+		resource, projectContainerOwnerUIDField, data.unobservedChildren, &data.physicalUID, &data.physicalName, data.failMissing)
 	if getErr != nil {
 		return nil, noChange, getErr
 	}
@@ -651,94 +657,6 @@ func (r *ProjectContainerReconciler) applyProjectContainerPhysicalStatus(
 		change |= statusChanged
 	}
 	return change
-}
-
-func (r *ProjectContainerReconciler) findProjectContainer(ctx context.Context, resource *apiv2.ProjectContainer, data *projectContainerData) (*apiv2.PhysicalContainer, error) {
-	var children apiv2.PhysicalContainerList
-	listErr := r.List(ctx, &children, ctrl_client.InNamespace(resource.Namespace),
-		ctrl_client.MatchingFields{projectContainerOwnerUIDField: string(resource.UID)})
-	if listErr != nil {
-		return nil, fmt.Errorf("list owned physical containers: %w", listErr)
-	}
-	if resolveErr := resolveUnobservedLogicalChildren(ctx, r.NoCacheClient, resource, data.unobservedChildren, &children.Items); resolveErr != nil {
-		return nil, resolveErr
-	}
-	var owned *apiv2.PhysicalContainer
-	for index := range children.Items {
-		child := &children.Items[index]
-		if !metav1.IsControlledBy(child, resource) {
-			continue
-		}
-		if owned != nil {
-			multipleErr := fmt.Errorf("%w: more than one PhysicalContainer belongs to %q",
-				errMultipleProjectPhysicalResources, resource.NamespacedName())
-			data.failMissing(multipleErr.Error())
-			return nil, multipleErr
-		}
-		owned = child
-	}
-	if owned != nil {
-		if (data.physicalUID != "" && owned.UID != data.physicalUID) || !hasFinalizer(owned, LogicalPhysicalHoldFinalizer) {
-			identityErr := fmt.Errorf("physical container %q UID or logical hold changed", owned.NamespacedName())
-			data.failMissing(identityErr.Error())
-			return nil, identityErr
-		}
-		data.physicalUID, data.physicalName = owned.UID, owned.Name
-	}
-	return owned, nil
-}
-
-func (r *ProjectContainerReconciler) findProjectImage(ctx context.Context, resource *apiv2.ProjectContainer, data *projectContainerData) (*apiv2.PhysicalContainerImage, error) {
-	if resource.Spec.Container.Image == nil {
-		return nil, nil
-	}
-	var children apiv2.PhysicalContainerImageList
-	listErr := r.List(ctx, &children, ctrl_client.InNamespace(resource.Namespace),
-		ctrl_client.MatchingFields{projectContainerOwnerUIDField: string(resource.UID)})
-	if listErr != nil {
-		return nil, fmt.Errorf("list owned physical images: %w", listErr)
-	}
-	if resolveErr := resolveUnobservedLogicalChildren(ctx, r.NoCacheClient, resource, data.unobservedChildren, &children.Items); resolveErr != nil {
-		return nil, resolveErr
-	}
-	var owned *apiv2.PhysicalContainerImage
-	for index := range children.Items {
-		child := &children.Items[index]
-		if !metav1.IsControlledBy(child, resource) {
-			continue
-		}
-		if owned != nil {
-			multipleErr := fmt.Errorf("%w: more than one PhysicalContainerImage belongs to %q",
-				errMultipleProjectPhysicalResources, resource.NamespacedName())
-			data.failMissing(multipleErr.Error())
-			return nil, multipleErr
-		}
-		owned = child
-	}
-	if owned != nil {
-		if (data.imageUID != "" && owned.UID != data.imageUID) || !hasFinalizer(owned, LogicalPhysicalHoldFinalizer) {
-			identityErr := fmt.Errorf("physical image %q UID or logical hold changed", owned.NamespacedName())
-			data.failMissing(identityErr.Error())
-			return nil, identityErr
-		}
-		data.imageUID, data.imageName = owned.UID, owned.Name
-	}
-	return owned, nil
-}
-
-func applyProjectContainerImageLogs(resource *apiv2.ProjectContainer, image *apiv2.PhysicalContainerImage) objectChange {
-	if image == nil {
-		return noChange
-	}
-
-	source := image.GetLogSource()
-
-	if !reflect.DeepEqual(resource.Status.StartupLogs, source) {
-		resource.Status.StartupLogs = source
-		return statusChanged
-	}
-
-	return noChange
 }
 
 func (r *ProjectContainerReconciler) handleDeletionRequest(
@@ -836,7 +754,7 @@ func (r *ProjectContainerReconciler) cleanupProjectPhysicalResources(
 					}
 				}
 			}
-			if deleteErr := r.deleteProjectPhysicalResource(ctx, physical); deleteErr != nil {
+			if deleteErr := deleteLogicalPhysicalResource(ctx, r.Client, physical); deleteErr != nil {
 				log.Error(deleteErr, "Failed to request Project physical container deletion", "PhysicalContainer", physical.NamespacedName())
 				waiting = true
 			}
@@ -869,7 +787,7 @@ func (r *ProjectContainerReconciler) cleanupProjectPhysicalResources(
 		waiting := false
 		for i := range images.Items {
 			image := &images.Items[i]
-			if deleteErr := r.deleteProjectPhysicalResource(ctx, image); deleteErr != nil {
+			if deleteErr := deleteLogicalPhysicalResource(ctx, r.Client, image); deleteErr != nil {
 				log.Error(deleteErr, "Failed to request Project physical image deletion", "PhysicalContainerImage", image.NamespacedName())
 				waiting = true
 			}
@@ -891,17 +809,6 @@ func (r *ProjectContainerReconciler) cleanupProjectPhysicalResources(
 	return true, change, nil
 }
 
-func (r *ProjectContainerReconciler) deleteProjectPhysicalResource(ctx context.Context, resource ctrl_client.Object) error {
-	if resource.GetDeletionTimestamp().IsZero() {
-		uid := resource.GetUID()
-		deleteErr := r.Delete(ctx, resource, ctrl_client.Preconditions{UID: &uid})
-		if deleteErr != nil && !apierrors.IsNotFound(deleteErr) {
-			return fmt.Errorf("delete physical resource: %w", deleteErr)
-		}
-	}
-	return nil
-}
-
 // handleProjectContainerStopping waits for active debug sessions to end and then forwards stop to any owned physical container.
 func handleProjectContainerStopping(
 	ctx context.Context, reconciler *ProjectContainerReconciler, resource *apiv2.ProjectContainer,
@@ -914,7 +821,8 @@ func handleProjectContainerStopping(
 		return change | additionalReconciliationNeeded
 	}
 	if data.physicalUID == "" {
-		physical, getErr := reconciler.findProjectContainer(ctx, resource, data)
+		physical, getErr := findOwnedPhysicalContainer(ctx, reconciler.Client, reconciler.NoCacheClient,
+			resource, projectContainerOwnerUIDField, data.unobservedChildren, &data.physicalUID, &data.physicalName, data.failMissing)
 		if getErr != nil {
 			log.Error(getErr, "Failed to observe stopping Project container")
 			return change | additionalReconciliationNeeded
@@ -939,25 +847,10 @@ func handleProjectContainerStopping(
 		data.failMissing(message)
 		return change | additionalReconciliationNeeded
 	}
-	if stopErr := reconciler.requestPhysicalStop(ctx, physical, log); stopErr != nil {
+	if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
 		data.message = fmt.Sprintf("Failed to forward Project stop request: %v", stopErr)
 	}
 	return change | additionalReconciliationNeeded
-}
-
-// requestPhysicalStop writes stop to the owned physical container unless it was already requested.
-func (r *ProjectContainerReconciler) requestPhysicalStop(ctx context.Context, physical *apiv2.PhysicalContainer, log logr.Logger) error {
-	if physical.Spec.Stop {
-		return nil
-	}
-	patch := ctrl_client.MergeFromWithOptions(physical.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
-	update := physical.DeepCopy()
-	update.Spec.Stop = true
-	stopErr := r.Patch(ctx, update, patch)
-	if stopErr != nil {
-		log.Error(stopErr, "Failed to forward Project stop request")
-	}
-	return stopErr
 }
 
 // projectAdapterContainerEnv combines application and adapter variables for a container whose primary process is
@@ -987,9 +880,7 @@ func projectContainerImageRef(resource *apiv2.ProjectContainer) string {
 
 func projectContainerSpec(resource *apiv2.ProjectContainer, data *projectContainerData) apiv2.PhysicalContainerSpec {
 	desired := resource.Spec.Container.LogicalContainerConfig.DeepCopy()
-	if data.inputsPrepared {
-		desired.Command, desired.Env = slices.Clone(data.effectiveArgs), slices.Clone(data.effectiveEnv)
-	}
+	desired.Command, desired.Env = slices.Clone(data.effectiveArgs), slices.Clone(data.effectiveEnv)
 	var physicalPorts []apiv2.ContainerPort
 	for portIndex, port := range resource.Spec.Container.Ports {
 		physicalPorts = append(physicalPorts, port.ToContainerPort(data.ports[portIndex].protocol))

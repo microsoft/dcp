@@ -220,6 +220,11 @@ func (pp *PhysicalProcess) GetResourceId() string {
 	return fmt.Sprintf("physicalprocess-%s", pp.UID)
 }
 
+// StopFlag returns a pointer to the resource's stop request field.
+func (pp *PhysicalProcess) StopFlag() *bool {
+	return &pp.Spec.Stop
+}
+
 // GetLogSource describes output captured or referenced by this PhysicalProcess.
 func (pp *PhysicalProcess) GetLogSource() *LogSource {
 	return &LogSource{
