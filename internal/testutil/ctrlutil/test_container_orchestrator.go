@@ -2339,29 +2339,6 @@ func (to *TestContainerOrchestrator) StartAttachedContainer(ctx context.Context,
 	return exitCodeChan, nil
 }
 
-// AttachedContainerStreams returns the standard input and output attached by the container's attached start.
-func (to *TestContainerOrchestrator) AttachedContainerStreams(name string) (io.Reader, io.Writer, error) {
-	to.mutex.Lock()
-	defer to.mutex.Unlock()
-	for _, container := range to.containers {
-		if container.matches(name) && len(container.attachedStarts) != 0 {
-			execution := container.attachedStarts[len(container.attachedStarts)-1]
-			return execution.options.StdInStream, execution.stdout, nil
-		}
-	}
-	return nil, nil, containers.ErrNotFound
-}
-
-// StartAttachedContainerCallCount reports attached start attempts for the container.
-func (to *TestContainerOrchestrator) StartAttachedContainerCallCount(name string) int {
-	return to.operationCallCount(operationStartAttachedContainer, name)
-}
-
-// FailNextStartAttachedContainer injects an attached start failure for the container.
-func (to *TestContainerOrchestrator) FailNextStartAttachedContainer(name string, startErr error) {
-	to.queueOperationError(operationStartAttachedContainer, name, startErr)
-}
-
 func (to *TestContainerOrchestrator) RunContainer(ctx context.Context, options containers.RunContainerOptions) (string, error) {
 	to.mutex.Lock()
 	var events []containers.EventMessage
