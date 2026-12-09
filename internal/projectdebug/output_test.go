@@ -29,6 +29,7 @@ import (
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/containers"
 	"github.com/microsoft/dcp/internal/dap"
+	"github.com/microsoft/dcp/internal/dcppaths"
 	internaltest "github.com/microsoft/dcp/internal/testutil"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/process"
@@ -166,6 +167,8 @@ func TestProjectDebugConnectionEOFFinishesBlockedSession(t *testing.T) {
 // and that overflow fails a blocked session and permits execution cleanup without client reads.
 // The childless echo fixture may exit during tree enumeration; its captured identity must still be gone.
 func TestProjectDebugCompletionDoesNotWaitForForwarding(t *testing.T) {
+	// Windows host adapters stop through dcp stop-process-tree, so the test build of dcp must be resolvable.
+	dcppaths.EnableTestPathProbing()
 	for _, placement := range []string{"host", "container"} {
 		for _, overflow := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/overflow=%t", placement, overflow), func(t *testing.T) {

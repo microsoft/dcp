@@ -793,6 +793,8 @@ func TestResolveAndNotifyNetworkEventDeliversUnresolvedEventOnFailure(t *testing
 	require.Empty(t, orchestrator.networkEventResolutionSlots)
 }
 
+// Verifies that EnsureBackgroundStatusUpdates refreshes the cached status once, so CheckStatus
+// reports a healthy runtime without running the status command again.
 func TestBackgroundStatusUpdatesRefresh(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, 5*time.Second)
 	defer cancel()
@@ -805,6 +807,17 @@ func TestBackgroundStatusUpdatesRefresh(t *testing.T) {
 			Command: []string{"podman", "container", "ls", "--last", "1", "--quiet"},
 		},
 		RunCommand: func(*internal_testutil.ProcessExecution) int32 {
+			return 0
+		},
+	})
+	// Windows status checks also validate the Podman client version.
+	executor.InstallAutoExecution(internal_testutil.AutoExecution{
+		Condition: internal_testutil.ProcessSearchCriteria{
+			Command: []string{"podman", "version", "--format", "json"},
+		},
+		RunCommand: func(execution *internal_testutil.ProcessExecution) int32 {
+			_, writeErr := execution.Cmd.Stdout.Write([]byte(`{"Client":{"Version":"` + minimumWindowsPodmanVersion + `"}}`))
+			require.NoError(t, writeErr)
 			return 0
 		},
 	})
