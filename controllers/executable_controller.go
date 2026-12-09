@@ -27,8 +27,8 @@ import (
 	controller "sigs.k8s.io/controller-runtime/pkg/controller"
 
 	apiv1 "github.com/microsoft/dcp/api/v1"
+	"github.com/microsoft/dcp/internal/dcp"
 	"github.com/microsoft/dcp/internal/health"
-	"github.com/microsoft/dcp/internal/launchenv"
 	"github.com/microsoft/dcp/internal/logs"
 	"github.com/microsoft/dcp/internal/networking"
 	"github.com/microsoft/dcp/internal/statestore"
@@ -1306,7 +1306,7 @@ func (r *ExecutableReconciler) computeEffectiveEnvironment(
 		envMap.Set(key, effectiveValue)
 	}
 
-	for _, prefix := range launchenv.SuppressedVarPrefixes {
+	for _, prefix := range dcp.SuppressedEnvVarPrefixes {
 		envMap.DeletePrefix(prefix)
 	}
 

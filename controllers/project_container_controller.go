@@ -28,7 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
-	"github.com/microsoft/dcp/internal/launchenv"
+	"github.com/microsoft/dcp/internal/dcp"
 	"github.com/microsoft/dcp/internal/version"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/logger"
@@ -858,7 +858,7 @@ func handleProjectContainerStopping(
 func projectAdapterContainerEnv(application, adapter []commonapi.EnvVar) []commonapi.EnvVar {
 	combined := slices.Clone(application)
 	for _, entry := range adapter {
-		if launchenv.IsSuppressedVar(entry.Name) {
+		if dcp.IsSuppressedEnvVar(entry.Name, false) {
 			continue
 		}
 		combined = slices.DeleteFunc(combined, func(existing commonapi.EnvVar) bool { return existing.Name == entry.Name })

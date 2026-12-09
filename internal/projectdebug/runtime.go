@@ -27,8 +27,8 @@ import (
 	"github.com/microsoft/dcp/internal/containers"
 	container_runtimes "github.com/microsoft/dcp/internal/containers/runtimes"
 	"github.com/microsoft/dcp/internal/dap"
+	"github.com/microsoft/dcp/internal/dcp"
 	"github.com/microsoft/dcp/internal/dcpproc"
-	"github.com/microsoft/dcp/internal/launchenv"
 	"github.com/microsoft/dcp/internal/networking"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
@@ -480,7 +480,7 @@ func (runtime *projectDebugRuntime) launchContainer(
 	}
 	var environment []containers.EnvVar
 	for _, entry := range project.Spec.DebugAdapter.Env {
-		if !launchenv.IsSuppressedVar(entry.Name) {
+		if !dcp.IsSuppressedEnvVar(entry.Name, false) {
 			environment = append(environment, containers.EnvVar{Name: entry.Name, Value: entry.Value})
 		}
 	}
@@ -1154,12 +1154,12 @@ func debugAdapterEnvironment(config *apiv2.DebugAdapterConfig) []string {
 	var environment []string
 	for _, entry := range os.Environ() {
 		name, _, _ := strings.Cut(entry, "=")
-		if !launchenv.IsSuppressedVar(name) {
+		if !dcp.IsSuppressedEnvVar(name, osutil.IsWindows()) {
 			environment = append(environment, entry)
 		}
 	}
 	for _, entry := range config.Env {
-		if !launchenv.IsSuppressedVar(entry.Name) {
+		if !dcp.IsSuppressedEnvVar(entry.Name, osutil.IsWindows()) {
 			environment = append(environment, entry.Name+"="+entry.Value)
 		}
 	}
