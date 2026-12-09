@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 
@@ -153,18 +154,28 @@ func (r *ProjectProcessReconciler) manageProject(
 		r.projects.Store(resource.NamespacedName(), resource.UID, data.Clone())
 	}
 
+	activeTargets := observeProjectProcesses(r.processExecutor, &resource.Status.ProjectCommonStatus, data, log)
 	change := noChange
-	if resource.Spec.Stop {
+	if resource.Spec.Stop && (data.state == projectStatePending || data.state == projectStateAwaitingStart) {
 		data.enterStopping()
 	}
 	stateHandler := getStateInitializer(projectProcessDataHandlers, data.state, log)
 	change |= stateHandler(ctx, r, resource, data.state, data, log)
+	if resource.Spec.Stop && !data.terminal() && data.state != projectStateStopping {
+		data.enterStopping()
+		change |= additionalReconciliationNeeded
+	}
 	_ = r.projects.Update(resource.NamespacedName(), resource.UID, data)
 	projectionChange, delay, valid := data.applyTo(resource)
 	if !valid {
 		log.Error(fmt.Errorf("invalid ProjectProcess state %v", data.state), "ProjectProcess reached invalid reconciliation state")
 	}
-	return change | projectionChange, delay
+	combined := change | projectionChange
+	if activeTargets && combined&additionalReconciliationNeeded == 0 {
+		combined |= additionalReconciliationNeeded
+		delay = MonitoringDelay
+	}
+	return combined, delay
 }
 
 func projectProcessPortRequests(resource *apiv2.ProjectProcess) []logicalPortRequest {
@@ -434,7 +445,6 @@ func handleProjectProcessPhysical(
 	ctx context.Context, reconciler *ProjectProcessReconciler, resource *apiv2.ProjectProcess,
 	state projectState, data *projectProcessData, log logr.Logger,
 ) objectChange {
-	observeProjectProcesses(reconciler.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
 	if !data.inputsPrepared {
 		if state == projectStateUnknown {
 			return reconciler.syncProjectEndpoints(ctx, resource, data, log)
@@ -466,9 +476,9 @@ func handleProjectProcessReady(
 	ctx context.Context, reconciler *ProjectProcessReconciler, resource *apiv2.ProjectProcess,
 	_ projectState, data *projectProcessData, log logr.Logger,
 ) objectChange {
-	observeProjectProcesses(reconciler.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
 	if mainSession := projectProcessMainSession(&resource.Status.ProjectCommonStatus); mainSession != nil &&
-		(mainSession.Phase == apiv2.ProjectDebugPhaseExited || mainSession.Phase == apiv2.ProjectDebugPhaseFailed) {
+		(mainSession.Phase == apiv2.ProjectDebugPhaseExited || mainSession.Phase == apiv2.ProjectDebugPhaseFailed) &&
+		!(resource.Spec.Stop && mainSession.Progress != nil && mainSession.Progress.ResourceTerminating) {
 		data.state, data.reason, data.message = projectStateExited, apiv2.ProjectReasonCompleted, "The main debug session has ended."
 		data.finishedAt = mainSession.FinishedAt
 		return reconciler.syncProjectEndpoints(ctx, resource, data, log)
@@ -495,7 +505,7 @@ func projectProcessMainSession(status *apiv2.ProjectCommonStatus) *apiv2.Project
 	return nil
 }
 
-// handleProjectProcessStopping observes the stopped physical process; manageProject forwards the stop request.
+// handleProjectProcessStopping waits for active debug sessions to end and then forwards stop to any owned physical process.
 func handleProjectProcessStopping(
 	ctx context.Context, reconciler *ProjectProcessReconciler, resource *apiv2.ProjectProcess,
 	_ projectState, data *projectProcessData, log logr.Logger,
@@ -506,7 +516,17 @@ func handleProjectProcessStopping(
 		data.reason, data.message = apiv2.ProjectReasonStopping, "Waiting for debug sessions and adapter cleanup to finish."
 		return change | additionalReconciliationNeeded
 	}
-	observeProjectProcesses(reconciler.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
+	if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeAdapter {
+		message := "Stop was requested before a debug session started."
+		if resource.Status.Debug != nil && len(resource.Status.Debug.Sessions) > 0 {
+			message = "Debug sessions ended after stop was requested."
+		}
+		if mainSession := projectProcessMainSession(&resource.Status.ProjectCommonStatus); mainSession != nil && !mainSession.FinishedAt.IsZero() {
+			data.finishedAt = mainSession.FinishedAt
+		}
+		data.state, data.message = projectStateStopped, message
+		return change | additionalReconciliationNeeded
+	}
 	physical, lookupErr := reconciler.findProjectProcess(ctx, resource, data)
 	if lookupErr != nil {
 		log.Error(lookupErr, "Failed to observe stopping Project process")
@@ -550,7 +570,6 @@ func handleProjectProcessTerminal(
 	ctx context.Context, reconciler *ProjectProcessReconciler, resource *apiv2.ProjectProcess,
 	_ projectState, data *projectProcessData, log logr.Logger,
 ) objectChange {
-	observeProjectProcesses(reconciler.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
 	change := reconciler.syncProjectEndpoints(ctx, resource, data, log)
 	if data.physicalUID != "" {
 		// The lookup copy keeps lookup failures from replacing the terminal outcome.
@@ -609,7 +628,7 @@ func (r *ProjectProcessReconciler) handleDeletionRequest(
 	if projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) {
 		return additionalReconciliationNeeded, delay
 	}
-	observeProjectProcesses(r.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
+	_ = observeProjectProcesses(r.processExecutor, &resource.Status.ProjectCommonStatus, data, log)
 	cleaned, cleanupErr := r.cleanupProjectProcesses(ctx, resource, data, log)
 	if !cleaned || cleanupErr != nil || !endpointsDeleted || endpointDeleteErr != nil {
 		return additionalReconciliationNeeded, delay
@@ -635,6 +654,7 @@ type projectProcessData struct {
 	physicalName   string
 	physicalStatus *apiv2.PhysicalProcessStatus
 	runtimeLogs    *apiv2.LogSource
+	processes      map[process.ProcessHandle]apiv2.ProjectDebugProcessObservation
 }
 
 func (data *projectProcessData) Clone() *projectProcessData {
@@ -642,6 +662,7 @@ func (data *projectProcessData) Clone() *projectProcessData {
 	cloned.projectData = data.cloneProjectData()
 	cloned.physicalStatus = data.physicalStatus.DeepCopy()
 	cloned.runtimeLogs = data.runtimeLogs.DeepCopy()
+	cloned.processes = maps.Clone(data.processes)
 	return &cloned
 }
 
@@ -658,11 +679,12 @@ func (data *projectProcessData) portData(resource *apiv2.ProjectProcess) []logic
 }
 
 func (data *projectProcessData) applyTo(resource *apiv2.ProjectProcess) (objectChange, AdditionalReconciliationDelay, bool) {
+	change := projectProcessObservations(&resource.Status.ProjectCommonStatus, data.processes)
 	physicalRef := ""
 	if data.physicalUID != "" {
 		physicalRef = data.physicalName
 	}
-	change := setValue(&resource.Status.PhysicalProcessRef, physicalRef)
+	change |= setValue(&resource.Status.PhysicalProcessRef, physicalRef)
 	if data.physicalStatus != nil {
 		if !reflect.DeepEqual(resource.Status.PID, data.physicalStatus.PID) {
 			resource.Status.PID = data.physicalStatus.DeepCopy().PID

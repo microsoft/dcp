@@ -272,8 +272,10 @@ func (data *physicalContainerData) applyTo(
 	if data.state == physicalContainerStateCleanupFailed || data.state == physicalContainerStateCleanupRetry || data.cleanupMessage != "" {
 		message = data.cleanupMessage
 	}
-	if data.portMappingFailureMessage != "" {
-		projection, valid := physicalContainerProjections.project(data.state)
+	projection, valid := physicalContainerProjections.project(data.state)
+	if valid && (projection.phase == apiv2.PhysicalContainerPhaseExited || projection.phase == apiv2.PhysicalContainerPhaseFailed) {
+		change |= setPhysicalContainerPortMappings(container, nil)
+	} else if data.portMappingFailureMessage != "" {
 		if !valid {
 			stateChange, delay, _ := physicalContainerProjections.apply(
 				data.state,

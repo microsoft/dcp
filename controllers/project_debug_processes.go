@@ -27,14 +27,14 @@ func registeredProjectProcess(entry apiv2.ProjectDebugProcessStatus) (process.Pr
 	return handle, handle.Validate()
 }
 
-// observeProjectProcesses checks liveness of registered local debug targets.
-func observeProjectProcesses(executor process.Executor, status *apiv2.ProjectCommonStatus, data *projectData, log logr.Logger) {
-	data.processPoll = false
+// observeProjectProcesses checks liveness of registered local debug targets and reports whether any remain active.
+func observeProjectProcesses(executor process.Executor, status *apiv2.ProjectCommonStatus, data *projectProcessData, log logr.Logger) bool {
+	active := false
 	if data.processes == nil {
 		data.processes = make(map[process.ProcessHandle]apiv2.ProjectDebugProcessObservation)
 	}
 	if status.Debug == nil {
-		return
+		return false
 	}
 	for _, session := range status.Debug.Sessions {
 		for _, registered := range session.Processes {
@@ -51,7 +51,7 @@ func observeProjectProcesses(executor process.Executor, status *apiv2.ProjectCom
 			switch {
 			case runningErr == nil:
 				current.Phase, current.Message = apiv2.ProjectDebugProcessRunning, ""
-				data.processPoll = true
+				active = true
 			case process.IsProcessGoneErr(runningErr):
 				current.Phase, current.Message = apiv2.ProjectDebugProcessExited, ""
 				if current.FinishedAt.IsZero() {
@@ -62,14 +62,17 @@ func observeProjectProcesses(executor process.Executor, status *apiv2.ProjectCom
 					log.Error(runningErr, "Failed to observe Project target process", "PID", handle.Pid)
 				}
 				current.Phase, current.Message = apiv2.ProjectDebugProcessUnknown, runningErr.Error()
-				data.processPoll = true
+				active = true
 			}
 			data.processes[handle] = current
 		}
 	}
+	return active
 }
 
-func projectProcessObservations(status *apiv2.ProjectCommonStatus, data *projectData) objectChange {
+func projectProcessObservations(
+	status *apiv2.ProjectCommonStatus, processes map[process.ProcessHandle]apiv2.ProjectDebugProcessObservation,
+) objectChange {
 	if status.Debug == nil {
 		return noChange
 	}
@@ -86,7 +89,7 @@ func projectProcessObservations(status *apiv2.ProjectCommonStatus, data *project
 				if observation.Message == "" {
 					observation.Message = handleErr.Error()
 				}
-			} else if observed, found := data.processes[handle]; found {
+			} else if observed, found := processes[handle]; found {
 				observation = observed
 			} else {
 				continue

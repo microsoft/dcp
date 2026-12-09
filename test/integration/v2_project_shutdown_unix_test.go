@@ -78,6 +78,8 @@ func TestV2ProjectProcessCleansAdapterWithoutStoppingReportedTarget(t *testing.T
 	t.Cleanup(resume)
 	require.NoError(t, client.Patch(ctx, project, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
 	stopped := waitProjectPhase(t, ctx, client, project, apiv2.ProjectPhaseStopped)
+	require.Equal(t, "Debug sessions ended after stop was requested.", stopped.Status.Conditions[0].Message)
+	require.False(t, stopped.Status.FinishedAt.IsZero())
 	require.True(t, process.IsProcessGoneErr(ownerExecutor.CheckProcessRunning(adapter)))
 	require.NoError(t, ownerExecutor.CheckProcessRunning(target))
 	require.Equal(t, apiv2.ProjectDebugProcessRunning, stopped.Status.Debug.Sessions[0].Processes[0].Observation.Phase)

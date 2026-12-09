@@ -21,7 +21,6 @@ import (
 	templating "github.com/microsoft/dcp/internal/templating"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/osutil"
-	"github.com/microsoft/dcp/pkg/process"
 )
 
 type projectState int
@@ -87,14 +86,11 @@ type projectData struct {
 	exitCode           *int32
 	inputsPrepared     bool
 	// Records successful preparation independently of temporary observation failures.
-	prepared    bool
-	processes   map[process.ProcessHandle]apiv2.ProjectDebugProcessObservation
-	processPoll bool
+	prepared bool
 }
 
 func (data *projectData) cloneProjectData() projectData {
 	cloned := *data
-	cloned.processes = maps.Clone(data.processes)
 	cloned.ports = slices.Clone(data.ports)
 	cloned.unobservedChildren = maps.Clone(data.unobservedChildren)
 	cloned.effectiveArgs = slices.Clone(data.effectiveArgs)
@@ -136,7 +132,6 @@ func (data *projectData) applyCommonTo(
 ) (objectChange, AdditionalReconciliationDelay, bool) {
 	status := resource.GetProjectStatus()
 	change := projectLogicalPorts(data.portDataFor(resource, requests), &status.Ports)
-	change |= projectProcessObservations(status, data)
 	if !slices.Equal(status.EffectiveArgs, data.effectiveArgs) {
 		status.EffectiveArgs = slices.Clone(data.effectiveArgs)
 		change |= statusChanged
@@ -150,10 +145,6 @@ func (data *projectData) applyCommonTo(
 	change |= setValue(&status.SourceDirectory, resource.GetSourceDirectory())
 	projectionChange, delay, valid := projectProjections.applyWithReason(
 		data.state, data.reason, data.message, &status.Phase, &status.Conditions, resource.GetGeneration())
-	if data.processPoll && projectionChange&additionalReconciliationNeeded == 0 {
-		projectionChange |= additionalReconciliationNeeded
-		delay = MonitoringDelay
-	}
 	return change | projectionChange, delay, valid
 }
 
@@ -281,6 +272,18 @@ func projectDebugSessionsActive(status *apiv2.ProjectCommonStatus) bool {
 	return false
 }
 
+func projectDebugShutdownInitiated(status *apiv2.ProjectCommonStatus) bool {
+	if status.Debug == nil {
+		return false
+	}
+	for _, session := range status.Debug.Sessions {
+		if session.Progress != nil && session.Progress.ResourceTerminating {
+			return true
+		}
+	}
+	return false
+}
+
 // syncProjectEndpoints publishes endpoints while a direct application is running or an adapter-launched session is ready.
 func syncProjectEndpoints[Resource apiv2.ProjectObject](
 	ctx context.Context, apiClient ctrl_client.Client, reader ctrl_client.Reader, resource Resource, data *projectData,
@@ -290,7 +293,7 @@ func syncProjectEndpoints[Resource apiv2.ProjectObject](
 	if len(requests) == 0 {
 		return noChange
 	}
-	publish := resource.GetProjectSpec().ShouldStart() && data.inputsPrepared &&
+	publish := !resource.GetProjectSpec().Stop && resource.GetProjectSpec().ShouldStart() && data.inputsPrepared &&
 		(data.state == projectStateRunning || (data.state == projectStateActive && projectLaunchedSessionReady(resource.GetProjectStatus())))
 	addressesReady, endpointErr := syncLogicalEndpoints(ctx, apiClient, reader, resource, ports, ownerUIDField,
 		&data.unobservedChildren, publish, mappings...)

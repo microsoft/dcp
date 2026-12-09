@@ -1049,6 +1049,17 @@ func TestV2PhysicalContainerControllerPreservesRuntimePhaseOnPortMappingFailure(
 		metav1.ConditionFalse,
 		apiv2.PhysicalContainerReasonPortMappingResolutionFailed,
 	)
+
+	_, removeErr := testContainerOrchestrator.RemoveContainers(ctx, containers.RemoveContainersOptions{
+		Containers: []string{runtimeContainerID},
+		Force:      true,
+	})
+	require.NoError(t, removeErr)
+	missingContainer := waitObjectAssumesStateEx(t, ctx, serverInfo.Client, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+		return current.Status.Phase == apiv2.PhysicalContainerPhaseFailed, nil
+	})
+	requireReadyCondition(t, missingContainer.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonRuntimeContainerMissing)
+	require.Empty(t, missingContainer.Status.PortMappings)
 }
 
 func TestV2PhysicalContainerControllerCopiesCreateFilesBeforeStart(t *testing.T) {
@@ -2123,7 +2134,8 @@ func TestV2PhysicalContainerControllerDeletesCreatedContainer(t *testing.T) {
 			Finalizers: []string{controllers.LogicalPhysicalHoldFinalizer},
 		},
 		Spec: apiv2.PhysicalContainerSpec{Container: &apiv2.PhysicalContainerConfig{ImageRef: image.Name,
-			ContainerName: "v2-pctr-delete-created"},
+			ContainerName: "v2-pctr-delete-created",
+			Ports:         []apiv2.ContainerPort{{ContainerPort: 8080}}},
 		},
 	}
 	require.NoError(t, client.Create(ctx, container))
@@ -2132,6 +2144,7 @@ func TestV2PhysicalContainerControllerDeletesCreatedContainer(t *testing.T) {
 	updatedContainer := waitPhysicalContainerPhase(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerPhaseRunning)
 	containerID := updatedContainer.Status.ContainerID
 	require.NotEmpty(t, containerID)
+	require.NotEmpty(t, updatedContainer.Status.PortMappings)
 
 	require.NoError(t, client.Delete(ctx, updatedContainer))
 	cleaned := waitObjectAssumesState(t, ctx, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
@@ -2139,6 +2152,7 @@ func TestV2PhysicalContainerControllerDeletesCreatedContainer(t *testing.T) {
 	})
 	requireReadyCondition(t, cleaned.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonRuntimeContainerMissing)
 	require.Equal(t, apiv2.PhysicalContainerPhaseFailed, cleaned.Status.Phase)
+	require.Empty(t, cleaned.Status.PortMappings)
 	require.Equal(t, containerID, cleaned.Status.ContainerID)
 	waitContainerMissing(t, ctx, containerID)
 	require.NoError(t, controllers.ReleaseLogicalPhysicalHoldFinalizer(ctx, client, cleaned))

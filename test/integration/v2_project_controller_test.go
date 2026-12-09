@@ -698,6 +698,7 @@ func TestV2ProjectProcessDebugAdapterConfigurationDoesNotLaunch(t *testing.T) {
 	stopped := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseStopped)
 	require.Equal(t, adapter, stopped.Spec.DebugAdapter)
 	requireReadyCondition(t, stopped.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonStopped)
+	require.Equal(t, "Stop was requested before a debug session started.", stopped.Status.Conditions[0].Message)
 	require.Empty(t, testProcessExecutor.FindAll([]string{adapterCommand}, "", nil))
 }
 

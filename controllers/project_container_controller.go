@@ -32,7 +32,6 @@ import (
 	"github.com/microsoft/dcp/internal/version"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/logger"
-	"github.com/microsoft/dcp/pkg/process"
 )
 
 const (
@@ -69,18 +68,16 @@ var projectContainerDataHandlers = map[projectState]projectContainerDataHandlerF
 type ProjectContainerReconciler struct {
 	*ReconcilerBase[apiv2.ProjectContainer, *apiv2.ProjectContainer]
 	projects             *ObjectStateMap[types.UID, projectContainerData, *projectContainerData, *apiv2.ProjectContainer]
-	processExecutor      process.Executor
 	containerRuntimeName string
 }
 
 func NewProjectContainerReconciler(
 	ctx context.Context, client ctrl_client.Client, reader ctrl_client.Reader, log logr.Logger,
-	executor process.Executor, containerRuntimeName string,
+	containerRuntimeName string,
 ) *ProjectContainerReconciler {
 	return &ProjectContainerReconciler{
 		ReconcilerBase:       NewReconcilerBase[apiv2.ProjectContainer](client, reader, log, ctx),
 		projects:             NewObjectStateMap[types.UID, projectContainerData, *projectContainerData, *apiv2.ProjectContainer](),
-		processExecutor:      executor,
 		containerRuntimeName: containerRuntimeName,
 	}
 }
@@ -195,11 +192,15 @@ func (r *ProjectContainerReconciler) manageProject(
 	}
 
 	change := noChange
-	if resource.Spec.Stop {
+	if resource.Spec.Stop && (data.state == projectStatePending || data.state == projectStateAwaitingStart) {
 		data.enterStopping()
 	}
 	stateHandler := getStateInitializer(projectContainerDataHandlers, data.state, log)
 	change |= stateHandler(ctx, r, resource, data.state, data, log)
+	if resource.Spec.Stop && !data.terminal() && data.state != projectStateStopping {
+		data.enterStopping()
+		change |= additionalReconciliationNeeded
+	}
 	_ = r.projects.Update(resource.NamespacedName(), resource.UID, data)
 	projectionChange, delay, valid := data.applyTo(resource)
 	if !valid {
@@ -405,7 +406,6 @@ func handleProjectContainerReady(
 	ctx context.Context, reconciler *ProjectContainerReconciler, resource *apiv2.ProjectContainer,
 	_ projectState, data *projectContainerData, log logr.Logger,
 ) objectChange {
-	observeProjectProcesses(reconciler.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
 	physical, change, contextReady, observeErr := reconciler.observePreparedProject(ctx, resource, data, log)
 	if observeErr != nil {
 		return change | additionalReconciliationNeeded
@@ -431,7 +431,6 @@ func handleProjectContainerActive(
 	ctx context.Context, reconciler *ProjectContainerReconciler, resource *apiv2.ProjectContainer,
 	_ projectState, data *projectContainerData, log logr.Logger,
 ) objectChange {
-	observeProjectProcesses(reconciler.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
 	physical, change, contextReady, observeErr := reconciler.observePreparedProject(ctx, resource, data, log)
 	if observeErr != nil {
 		return change | additionalReconciliationNeeded
@@ -458,7 +457,6 @@ func handleProjectContainerRunning(
 	ctx context.Context, reconciler *ProjectContainerReconciler, resource *apiv2.ProjectContainer,
 	_ projectState, data *projectContainerData, log logr.Logger,
 ) objectChange {
-	observeProjectProcesses(reconciler.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
 	physical, change, ready, observeErr := reconciler.observePreparedProject(ctx, resource, data, log)
 	if observeErr != nil {
 		return change | additionalReconciliationNeeded
@@ -549,7 +547,6 @@ func handleProjectContainerTerminal(
 	ctx context.Context, reconciler *ProjectContainerReconciler, resource *apiv2.ProjectContainer,
 	_ projectState, data *projectContainerData, log logr.Logger,
 ) objectChange {
-	observeProjectProcesses(reconciler.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
 	change := reconciler.syncProjectEndpoints(ctx, resource, data, nil, log)
 	if data.physicalUID != "" {
 		lookupData := data.Clone()
@@ -581,7 +578,6 @@ func handleProjectContainerUnknown(
 	ctx context.Context, reconciler *ProjectContainerReconciler, resource *apiv2.ProjectContainer,
 	_ projectState, data *projectContainerData, log logr.Logger,
 ) objectChange {
-	observeProjectProcesses(reconciler.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
 	physical, change, ready, observeErr := reconciler.observePreparedProject(ctx, resource, data, log)
 	if observeErr != nil {
 		return change | additionalReconciliationNeeded
@@ -782,7 +778,6 @@ func (r *ProjectContainerReconciler) handleDeletionRequest(
 		return additionalReconciliationNeeded, delay
 	}
 
-	observeProjectProcesses(r.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
 	cleaned, cleanupChange, cleanupErr := r.cleanupProjectPhysicalResources(ctx, resource, data, log)
 	if cleanupErr != nil {
 		delay = LongDelay
@@ -907,32 +902,30 @@ func (r *ProjectContainerReconciler) deleteProjectPhysicalResource(ctx context.C
 	return nil
 }
 
-// handleProjectContainerStopping observes the stopped physical container; manageProject forwards the stop request.
+// handleProjectContainerStopping waits for active debug sessions to end and then forwards stop to any owned physical container.
 func handleProjectContainerStopping(
 	ctx context.Context, reconciler *ProjectContainerReconciler, resource *apiv2.ProjectContainer,
 	_ projectState, data *projectContainerData, log logr.Logger,
 ) objectChange {
 	data.reason, data.message = "", ""
-	if endpointChange := reconciler.syncProjectEndpoints(ctx, resource, data, nil, log); endpointChange != noChange {
-		return endpointChange
-	}
+	change := reconciler.syncProjectEndpoints(ctx, resource, data, nil, log)
 	if projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) {
 		data.reason, data.message = apiv2.ProjectReasonStopping, "Waiting for debug sessions and adapter cleanup to finish."
-		return additionalReconciliationNeeded
+		return change | additionalReconciliationNeeded
 	}
-	observeProjectProcesses(reconciler.processExecutor, &resource.Status.ProjectCommonStatus, &data.projectData, log)
 	if data.physicalUID == "" {
 		physical, getErr := reconciler.findProjectContainer(ctx, resource, data)
 		if getErr != nil {
 			log.Error(getErr, "Failed to observe stopping Project container")
-			return additionalReconciliationNeeded
+			return change | additionalReconciliationNeeded
 		}
 		if physical == nil {
 			data.state, data.message = projectStateStopped, "Stop was requested before a container was created."
-			return additionalReconciliationNeeded
+			return change | additionalReconciliationNeeded
 		}
 	}
-	physical, change, getErr := reconciler.observeProjectContainer(ctx, resource, data)
+	physical, observeChange, getErr := reconciler.observeProjectContainer(ctx, resource, data)
+	change |= observeChange
 	if getErr != nil {
 		log.Error(getErr, "Failed to observe stopping Project container")
 		return change | additionalReconciliationNeeded

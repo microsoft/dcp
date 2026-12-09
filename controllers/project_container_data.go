@@ -65,6 +65,11 @@ func (data *projectContainerData) updateLifecycleFromContainer(resource *apiv2.P
 		// An adapter-mode container exits with its primary adapter, which ends the Project run.
 		if condition == nil || condition.Reason != string(apiv2.PhysicalContainerReasonRuntimeContainerMissing) {
 			data.prepared = true
+			if resource.Spec.Stop && (physical.Spec.Stop ||
+				(resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeAdapter && projectDebugShutdownInitiated(&resource.Status.ProjectCommonStatus))) {
+				data.state, data.reason, data.message = projectStateStopped, apiv2.ProjectReasonStopped, message
+				return
+			}
 			data.state, data.reason, data.message = projectStateExited, apiv2.ProjectReasonCompleted, message
 			return
 		}
@@ -79,8 +84,9 @@ func (data *projectContainerData) updateLifecycleFromContainer(resource *apiv2.P
 			return
 		}
 	case apiv2.PhysicalContainerPhasePending, "":
-		// The debug runtime starts an adapter-mode container when the first debug session is requested. CreatedAt is
-		// observed by the same inspection as the container environment, which the Ready Project publishes.
+		// The debug runtime starts an adapter-mode container when the first debug session is requested. Waiting for
+		// CreatedAt ensures PhysicalContainer has completed its initial inspection and populated ContainerName, Image,
+		// and CreatedAt before the Project reports Ready.
 		if condition != nil && condition.Reason == string(apiv2.PhysicalContainerReasonAwaitingStart) &&
 			resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeAdapter && physical.Status.ContainerID != "" &&
 			!physical.Status.CreatedAt.IsZero() {
@@ -106,7 +112,8 @@ func (data *projectContainerData) markAdapterReady() {
 }
 
 func (data *projectContainerData) applyTo(resource *apiv2.ProjectContainer) (objectChange, AdditionalReconciliationDelay, bool) {
-	change := setValue(&resource.Status.DebugAdapterPort, projectContainerAdapterPort(resource))
+	change := projectProcessObservations(&resource.Status.ProjectCommonStatus, nil)
+	change |= setValue(&resource.Status.DebugAdapterPort, projectContainerAdapterPort(resource))
 	change |= setValue(&resource.Status.DebugAdapterAddress, data.adapterAddress)
 	physicalRef := ""
 	if data.physicalUID != "" {

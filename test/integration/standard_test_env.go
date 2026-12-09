@@ -440,7 +440,7 @@ func StartTestEnvironmentWithOptions(
 		if setupErr := projectProcessR.SetupWithManager(mgr, instanceTag+"-ProjectProcessReconciler"); setupErr != nil {
 			return nil, nil, fmt.Errorf("failed to initialize ProjectProcess reconciler: %w", setupErr)
 		}
-		projectContainerR := controllers.NewProjectContainerReconciler(ctx, mgr.GetClient(), controllerAPIReaders[ProjectController], log.WithName("ProjectContainerReconciler"), projectExecutor, serverInfo.ContainerOrchestrator.Name())
+		projectContainerR := controllers.NewProjectContainerReconciler(ctx, mgr.GetClient(), controllerAPIReaders[ProjectController], log.WithName("ProjectContainerReconciler"), serverInfo.ContainerOrchestrator.Name())
 		if timingErr := projectContainerR.ConfigureReconciliationTiming(timing); timingErr != nil {
 			return nil, nil, fmt.Errorf("failed to configure ProjectContainer reconciliation timing: %w", timingErr)
 		}

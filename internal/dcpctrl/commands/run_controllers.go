@@ -324,7 +324,7 @@ func runControllers(log logr.Logger) func(cmd *cobra.Command, _ []string) error 
 		}
 
 		projectContainerCtrl := controllers.NewProjectContainerReconciler(
-			ctrlCtx, mgr.GetClient(), mgr.GetAPIReader(), log.WithName("ProjectContainerReconciler"), processExecutor, containerOrchestrator.Name(),
+			ctrlCtx, mgr.GetClient(), mgr.GetAPIReader(), log.WithName("ProjectContainerReconciler"), containerOrchestrator.Name(),
 		)
 		if projectContainerSetupErr := projectContainerCtrl.SetupWithManager(mgr, defaultControllerName); projectContainerSetupErr != nil {
 			log.Error(projectContainerSetupErr, "Unable to set up ProjectContainer controller")

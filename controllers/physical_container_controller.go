@@ -551,7 +551,7 @@ func handlePhysicalContainerStopping(
 	containerID := data.containerID
 	inspectedContainer, inspectErr := r.inspectPhysicalContainer(ctx, containerID)
 	if errors.Is(inspectErr, containers.ErrNotFound) {
-		data.state, data.failureMessage = physicalContainerStateStopped, ""
+		data.state, data.failureMessage, data.portMappingFailureMessage = physicalContainerStateStopped, "", ""
 		return connectionChange | additionalReconciliationNeeded
 	}
 	if inspectErr != nil {
@@ -562,7 +562,7 @@ func handlePhysicalContainerStopping(
 	stoppedContainer, stopErr := r.stopPhysicalContainerIfNecessary(ctx, containerID, inspectedContainer)
 	if errors.Is(stopErr, containers.ErrNotFound) {
 		data.state = physicalContainerStateStopped
-		data.failureMessage = ""
+		data.failureMessage, data.portMappingFailureMessage = "", ""
 		return connectionChange | additionalReconciliationNeeded
 	}
 	if stopErr != nil {
@@ -590,7 +590,7 @@ func handlePhysicalContainerStarting(
 	reconciler.ensurePhysicalContainerWatch(container, log)
 	inspected, inspectErr := reconciler.inspectPhysicalContainer(ctx, data.containerID)
 	if errors.Is(inspectErr, containers.ErrNotFound) {
-		data.state, data.failureMessage = physicalContainerStateMissing, ""
+		data.state, data.failureMessage, data.portMappingFailureMessage = physicalContainerStateMissing, "", ""
 		if container.Spec.Stop {
 			data.state = physicalContainerStateStopped
 		}
@@ -623,7 +623,7 @@ func handlePhysicalContainerUnknown(
 	reconciler.ensurePhysicalContainerWatch(container, log)
 	inspected, inspectErr := reconciler.inspectPhysicalContainer(ctx, data.containerID)
 	if errors.Is(inspectErr, containers.ErrNotFound) {
-		data.state, data.failureMessage = physicalContainerStateMissing, ""
+		data.state, data.failureMessage, data.portMappingFailureMessage = physicalContainerStateMissing, "", ""
 		if container.Spec.Stop {
 			data.state = physicalContainerStateStopped
 		}
@@ -645,7 +645,7 @@ func handlePhysicalContainerRemoving(
 ) objectChange {
 	inspected, inspectErr := reconciler.inspectPhysicalContainer(ctx, data.containerID)
 	if errors.Is(inspectErr, containers.ErrNotFound) {
-		data.state, data.failureMessage = physicalContainerStateMissing, ""
+		data.state, data.failureMessage, data.portMappingFailureMessage = physicalContainerStateMissing, "", ""
 		if container.Spec.Stop {
 			data.state = physicalContainerStateStopped
 		}
@@ -762,7 +762,7 @@ func handlePhysicalContainerAwaitingStart(
 
 	inspected, inspectErr := reconciler.inspectPhysicalContainer(ctx, data.containerID)
 	if errors.Is(inspectErr, containers.ErrNotFound) {
-		data.state, data.failureMessage = physicalContainerStateMissing, ""
+		data.state, data.failureMessage, data.portMappingFailureMessage = physicalContainerStateMissing, "", ""
 		return additionalReconciliationNeeded
 	}
 	if inspectErr != nil {
@@ -1683,7 +1683,7 @@ func (r *PhysicalContainerReconciler) handleDeletionRequest(
 			return connectionChange | setValue(&container.Status.ContainerID, containerID) | additionalReconciliationNeeded, delay
 		}
 		data.state = physicalContainerStateMissing
-		data.failureMessage, data.cleanupMessage = "", ""
+		data.failureMessage, data.cleanupMessage, data.portMappingFailureMessage = "", "", ""
 	}
 
 	dataChange, _, valid := data.applyTo(container)
