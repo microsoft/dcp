@@ -2220,10 +2220,11 @@ func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T)
 				}))
 			}
 
-			createCallCount := orchestrator.CreateContainerCallCount(containerName)
 			require.NoError(t, client.Delete(ctx, container))
 			releaseRemoval()
 			ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainer](t, ctx, client, container)
+			// A creation attempt may already be in flight when deletion is requested; none may start after deletion completes.
+			createCallCount := orchestrator.CreateContainerCallCount(containerName)
 
 			switch failure {
 			case "create", "partial-create", "partial-cleanup":
