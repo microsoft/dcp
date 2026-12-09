@@ -58,8 +58,6 @@ type TestEnvironmentInfo struct {
 }
 
 type TestEnvironmentOptions struct {
-	// ReconciliationTiming overrides the default fast V2 controller timing for timing-sensitive tests.
-	ReconciliationTiming            *controllers.ReconciliationTiming
 	DecoratePhysicalProcessExecutor func(process.Executor) process.Executor
 	ConfigureTunnelProxy            func(*controllers.ContainerNetworkTunnelProxyReconcilerConfig)
 	ConfigureLogicalTunnelProxy     func(*controllers.LogicalContainerTunnelProxyReconcilerConfig)
@@ -69,16 +67,7 @@ type TestEnvironmentOptions struct {
 	DecorateLogger                  func(logr.Logger) logr.Logger
 	WorkloadID                      commonapi.WorkloadID
 	DecorateContainerOrchestrator   func(containers.ContainerOrchestrator, *statestore.Store) containers.ContainerOrchestrator
-	// DecorateAPIReader wraps the uncached API reader of one controller. It is called once for each included controller
-	// among LogicalContainer, LogicalContainerNetwork, LogicalProcess, PhysicalContainerImage, PhysicalContainer,
-	// PhysicalContainerExec, LogicalContainerExec, and LogicalContainerTunnelProxy. Return the reader unchanged to leave
-	// a controller undecorated, and return the same decorator instance for controllers that must share decorator state.
-	// Returning nil fails the environment startup.
-	DecorateAPIReader           func(IncludedController, ctrl_client.Reader) ctrl_client.Reader
-	CreateLogicalServiceProxy   proxy.ProxyFactory
-	DecorateTunnelControlClient func(dcptunproto.TunnelControlClient) dcptunproto.TunnelControlClient
-	// ConfigureCacheInformers registers handlers before the manager starts.
-	ConfigureCacheInformers func(context.Context, ctrl_cache.Informers) error
+	CreateLogicalServiceProxy       proxy.ProxyFactory
 }
 
 func (tei *TestEnvironmentInfo) addAfterShutdown(callback func()) {
@@ -127,9 +116,6 @@ func StartTestEnvironmentWithOptions(
 ) {
 	ctx := parentCtx
 	timing := testReconciliationTiming
-	if options.ReconciliationTiming != nil {
-		timing = *options.ReconciliationTiming
-	}
 	var serverInfo *ctrl_testutil.ApiServerInfo
 	var testEnvironmentInfo *TestEnvironmentInfo
 	if t != nil {
@@ -251,13 +237,6 @@ func StartTestEnvironmentWithOptions(
 		return nil, nil, fmt.Errorf("failed to initialize controller manager: %w", err)
 	}
 
-	if options.ConfigureCacheInformers != nil {
-		configureErr := options.ConfigureCacheInformers(ctx, mgr.GetCache())
-		if configureErr != nil {
-			return nil, nil, fmt.Errorf("failed to configure cache informers: %w", configureErr)
-		}
-	}
-
 	hpSet := health.NewHealthProbeSet(
 		ctx,
 		log.WithName("HealthProbeSet"),
@@ -372,14 +351,7 @@ func StartTestEnvironmentWithOptions(
 		if inclCtrl&controller == 0 {
 			continue
 		}
-		controllerAPIReader := mgr.GetAPIReader()
-		if options.DecorateAPIReader != nil {
-			controllerAPIReader = options.DecorateAPIReader(controller, controllerAPIReader)
-			if controllerAPIReader == nil {
-				return nil, nil, fmt.Errorf("api reader decorator returned nil")
-			}
-		}
-		controllerAPIReaders[controller] = controllerAPIReader
+		controllerAPIReaders[controller] = mgr.GetAPIReader()
 	}
 	if inclCtrl&LogicalContainerController != 0 {
 		logicalContainerR := controllers.NewLogicalContainerReconciler(
@@ -629,12 +601,6 @@ func StartTestEnvironmentWithOptions(
 	if inclCtrl&(ContainerNetworkTunnelProxyController|LogicalContainerTunnelProxyController) != 0 {
 		tcc = ctrl_testutil.NewTestTunnelControlClient()
 		tunnelControlClient = tcc
-		if options.DecorateTunnelControlClient != nil {
-			tunnelControlClient = options.DecorateTunnelControlClient(tunnelControlClient)
-			if tunnelControlClient == nil {
-				return nil, nil, fmt.Errorf("tunnel control client decorator returned nil")
-			}
-		}
 	}
 
 	if inclCtrl&ContainerNetworkTunnelProxyController != 0 {

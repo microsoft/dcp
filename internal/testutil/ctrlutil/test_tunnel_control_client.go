@@ -50,8 +50,7 @@ type TestTunnelControlClient struct {
 	// One-shot errors returned after preparing a tunnel, keyed by request or template fingerprint.
 	prepareResponseErrors map[dcptunproto.TunnelRequestFingerprint]error
 
-	prepareErrors     map[string]error
-	prepareCallCounts map[string]int
+	prepareErrors map[string]error
 
 	// The next tunnel ID to use (monotonically increasing).
 	nextTunnelId uint32
@@ -66,7 +65,6 @@ func NewTestTunnelControlClient() *TestTunnelControlClient {
 		accepting:             make(map[uint32]bool),
 		prepareResponseErrors: make(map[dcptunproto.TunnelRequestFingerprint]error),
 		prepareErrors:         make(map[string]error),
-		prepareCallCounts:     make(map[string]int),
 		nextTunnelId:          InvalidTunnelID + 1,
 	}
 }
@@ -168,13 +166,6 @@ func (t *TestTunnelControlClient) FailPrepareTunnel(tunnelName string, err error
 	})
 }
 
-// PrepareTunnelCallCount reports preparation attempts for tunnelName, including failed attempts.
-func (t *TestTunnelControlClient) PrepareTunnelCallCount(tunnelName string) int {
-	t.lock.Lock()
-	defer t.lock.Unlock()
-	return t.prepareCallCounts[tunnelName]
-}
-
 //
 // TunnelControlClient interface methods
 //
@@ -211,7 +202,6 @@ func (t *TestTunnelControlClient) PrepareTunnel(ctx context.Context, req *dcptun
 	defer t.lock.Unlock()
 
 	tunnelName := req.GetTunnelName()
-	t.prepareCallCounts[tunnelName]++
 	if prepareErr := t.prepareErrors[tunnelName]; prepareErr != nil {
 		return nil, prepareErr
 	}

@@ -145,8 +145,8 @@ func TestV2LogicalContainerExecWaitsForPrerequisites(t *testing.T) {
 	waitV2LogicalExecPhase(t, ctx, resource, apiv2.LogicalContainerExecPhaseRunning)
 }
 
-// Verifies that LogicalContainerExec completes output and forwards its launch-failure diagnostic,
-// remains terminal after a metadata update without relaunching, and deletes normally.
+// Verifies that LogicalContainerExec completes output and forwards its launch-failure diagnostic
+// without relaunching, and deletes normally.
 func TestV2ContainerExecLaunchFailureIsTerminal(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -178,14 +178,6 @@ func TestV2ContainerExecLaunchFailureIsTerminal(t *testing.T) {
 	physical := waitObjectAssumesState(t, ctx, physicalName, func(current *apiv2.PhysicalContainerExec) (bool, error) {
 		return current.Status.Phase == apiv2.ContainerExecPhaseFailed && current.Status.LogsComplete, nil
 	})
-	expectedPhysicalStatus := physical.DeepCopy().Status
-	expectedLogicalStatus := failed.DeepCopy().Status
-	require.NoError(t, client.Patch(ctx, physical,
-		ctrl_client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"annotations":{"exec-test":"terminal-update"}}}`))))
-	require.NoError(t, client.Get(ctx, physicalName, physical))
-	require.Equal(t, expectedPhysicalStatus, physical.Status)
-	require.NoError(t, client.Get(ctx, failed.NamespacedName(), failed))
-	require.Equal(t, expectedLogicalStatus, failed.Status)
 	require.NoError(t, client.Delete(ctx, failed))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, failed)
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, physical)

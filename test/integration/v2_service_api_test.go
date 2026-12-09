@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
@@ -134,23 +135,15 @@ func TestV2ServiceEndpointAPIValidatesUpdates(t *testing.T) {
 	require.True(t, apierrors.IsInvalid(metadataErr), "%v", metadataErr)
 	require.Contains(t, metadataErr.Error(), "metadata.annotations")
 
+	const endpointHold = "tests.dcp.microsoft.com/hold"
 	require.NoError(t, apiClient.Get(ctx, endpoint.NamespacedName(), endpoint))
-	endpoint.Finalizers = []string{"tests.dcp.microsoft.com/hold"}
-	t.Cleanup(func() {
-		cleanupCtx := context.WithoutCancel(ctx)
-		heldEndpoint := &apiv2.ServiceEndpoint{}
-		if getErr := apiClient.Get(cleanupCtx, endpoint.NamespacedName(), heldEndpoint); getErr != nil {
-			require.NoError(t, ctrl_client.IgnoreNotFound(getErr))
-			return
-		}
-		heldEndpoint.Finalizers = nil
-		require.NoError(t, apiClient.Update(cleanupCtx, heldEndpoint))
-	})
+	endpoint.Finalizers = append(endpoint.Finalizers, endpointHold)
 	require.NoError(t, apiClient.Update(ctx, endpoint))
+	removeDependencyHoldOnCleanup(t, ctx, endpoint, endpointHold)
 	require.NoError(t, apiClient.Delete(ctx, endpoint))
 	require.NoError(t, apiClient.Get(ctx, endpoint.NamespacedName(), endpoint))
 	require.False(t, endpoint.DeletionTimestamp.IsZero())
-	endpoint.Finalizers = nil
+	controllerutil.RemoveFinalizer(endpoint, endpointHold)
 	require.NoError(t, apiClient.Update(ctx, endpoint))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, endpoint)
 	require.NoError(t, apiClient.Delete(ctx, namespace))

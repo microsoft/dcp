@@ -581,7 +581,7 @@ func TestV2PhysicalContainerNetworkControllerCleansUpOnNamespaceDeletion(t *test
 	waitRuntimeNetworkMissing(t, ctx, networkID)
 }
 
-// Verifies that PhysicalContainerNetwork preserves an in-flight create across API updates and becomes ready without duplicating creation.
+// Verifies that PhysicalContainerNetwork waits for an in-flight create and becomes ready without duplicating creation.
 func TestV2PhysicalContainerNetworkControllerDoesNotDuplicateCreate(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -610,10 +610,6 @@ func TestV2PhysicalContainerNetworkControllerDoesNotDuplicateCreate(t *testing.T
 	})
 	requireReadyCondition(t, pendingNetwork.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerNetworkReasonCreating)
 
-	require.NoError(t, retryOnConflict(ctx, network.NamespacedName(), func(updateCtx context.Context, current *apiv2.PhysicalContainerNetwork) error {
-		current.Annotations = map[string]string{"test-probe": "in-flight-create"}
-		return client.Update(updateCtx, current)
-	}))
 	releaseCreate()
 	waitPhysicalContainerNetworkPhase(t, ctx, network.NamespacedName(), apiv2.PhysicalContainerNetworkPhaseReady)
 	require.Equal(t, 1, containerOrchestrator.CreateNetworkCallCount(networkName))

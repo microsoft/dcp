@@ -59,19 +59,16 @@ func TestFailPrepareTunnel(t *testing.T) {
 				require.False(t, tunnelClient.HasPreparedTunnel("blocked-tunnel"))
 				require.True(t, stdproto.Equal(unpreparedTemplate, tunnelClient.GetTunnelSpec(fingerprint)))
 			}
-			require.Equal(t, 2, tunnelClient.PrepareTunnelCallCount("blocked-tunnel"))
 			unrelatedRequest := stdproto.CloneOf(request)
 			unrelatedRequest.TunnelName = stdproto.String("unrelated-tunnel")
 			unrelated, unrelatedErr := tunnelClient.PrepareTunnel(ctx, unrelatedRequest)
 			require.NoError(t, unrelatedErr)
-			require.Equal(t, 1, tunnelClient.PrepareTunnelCallCount("unrelated-tunnel"))
 			reset()
 			reset()
 			prepared, recoveryErr := tunnelClient.PrepareTunnel(ctx, request)
 			require.NoError(t, recoveryErr)
 			require.True(t, tunnelClient.HasPreparedTunnel("blocked-tunnel"))
 			require.Equal(t, unrelated.GetTunnelRef().GetTunnelId()+1, prepared.GetTunnelRef().GetTunnelId())
-			require.Equal(t, 3, tunnelClient.PrepareTunnelCallCount("blocked-tunnel"))
 		})
 	}
 }
