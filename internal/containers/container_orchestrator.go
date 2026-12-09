@@ -469,7 +469,9 @@ type StartContainers interface {
 	StartContainers(ctx context.Context, options StartContainersOptions) ([]string, error)
 
 	// StartAttachedContainer starts a created container without a TTY and keeps its standard streams attached.
-	// The returned channel reports the container exit code, or UnknownExitCode if the attachment ends without one.
+	// The returned channel reports the attached runtime command's exit code, or UnknownExitCode if the attachment
+	// ends without one. A known exit code can reflect a CLI/runtime start or daemon failure rather than termination
+	// of the container's primary process.
 	StartAttachedContainer(ctx context.Context, options StartAttachedContainerOptions) (<-chan int32, error)
 }
 

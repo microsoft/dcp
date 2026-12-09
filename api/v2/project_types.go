@@ -498,7 +498,8 @@ type ProjectCommonSpec struct {
 	// resolve paths; a ProjectContainer mounts it only when source.bind is set.
 	RootDirectory string `json:"rootDirectory"`
 	// LaunchMode selects adapter-driven application launch or direct execution of the application template.
-	// Defaults to adapter. Direct execution does not require an adapter or a debug connection.
+	// Defaults to adapter. Direct execution launches the application without waiting for a debug connection;
+	// the required debug adapter runs only when a debug session is requested.
 	// +kubebuilder:default:=adapter
 	LaunchMode ProjectLaunchMode `json:"launchMode,omitempty"`
 	// Start permits initial execution after preparation. Defaults to true.

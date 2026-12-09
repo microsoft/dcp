@@ -9901,7 +9901,7 @@ func schema_microsoft_dcp_api_v2_ProjectCommonSpec(ref common.ReferenceCallback)
 					},
 					"launchMode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "LaunchMode selects adapter-driven application launch or direct execution of the application template. Defaults to adapter. Direct execution does not require an adapter or a debug connection.",
+							Description: "LaunchMode selects adapter-driven application launch or direct execution of the application template. Defaults to adapter. Direct execution launches the application without waiting for a debug connection; the required debug adapter runs only when a debug session is requested.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -10211,7 +10211,7 @@ func schema_microsoft_dcp_api_v2_ProjectContainerSpec(ref common.ReferenceCallba
 					},
 					"launchMode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "LaunchMode selects adapter-driven application launch or direct execution of the application template. Defaults to adapter. Direct execution does not require an adapter or a debug connection.",
+							Description: "LaunchMode selects adapter-driven application launch or direct execution of the application template. Defaults to adapter. Direct execution launches the application without waiting for a debug connection; the required debug adapter runs only when a debug session is requested.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -11283,7 +11283,7 @@ func schema_microsoft_dcp_api_v2_ProjectProcessSpec(ref common.ReferenceCallback
 					},
 					"launchMode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "LaunchMode selects adapter-driven application launch or direct execution of the application template. Defaults to adapter. Direct execution does not require an adapter or a debug connection.",
+							Description: "LaunchMode selects adapter-driven application launch or direct execution of the application template. Defaults to adapter. Direct execution launches the application without waiting for a debug connection; the required debug adapter runs only when a debug session is requested.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
