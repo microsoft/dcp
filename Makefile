@@ -364,17 +364,12 @@ endif
 # mirrored there.
 
 ifeq (4.4,$(firstword $(sort $(MAKE_VERSION) 4.4)))
-TEST_PREREQS := generate-grpc .WAIT build-dcp build-dcptun-containerexe container-probe-tool-containerexe delay-tool lfwriter-tool parrot-tool parrot-tool-containerexe termchild-tool
+TEST_PREREQS := generate-grpc .WAIT build-dcp build-dcptun-containerexe cache-delve container-probe-tool-containerexe delay-tool lfwriter-tool parrot-tool parrot-tool-containerexe projectdebug-tool termchild-tool
 else
-TEST_PREREQS := generate-grpc build-dcp build-dcptun-containerexe container-probe-tool-containerexe delay-tool lfwriter-tool parrot-tool parrot-tool-containerexe termchild-tool
+TEST_PREREQS := generate-grpc build-dcp build-dcptun-containerexe cache-delve container-probe-tool-containerexe delay-tool lfwriter-tool parrot-tool parrot-tool-containerexe projectdebug-tool termchild-tool
 endif
 ifeq ($(build_os),darwin)
 TEST_PREREQS := $(TEST_PREREQS) signal-disposition-tool
-endif
-
-export DCP_TEST_ENABLE_DELVE ?= false
-ifeq ($(DCP_TEST_ENABLE_DELVE),true)
-TEST_PREREQS := $(TEST_PREREQS) cache-delve projectdebug-tool
 endif
 
 .PHONY: test-prereqs
@@ -383,7 +378,7 @@ test-prereqs: $(TEST_PREREQS) ## Ensures all prerequisites for running tests are
 
 # NOTE: Keep scripts/test-ci.ps1 in sync with test-ci-prereqs (see comment above TEST_PREREQS).
 .PHONY: test-ci-prereqs
-test-ci-prereqs: $(TEST_PREREQS) cache-delve projectdebug-tool
+test-ci-prereqs: $(TEST_PREREQS)
 
 COMMON_TEST_OPTS := -coverprofile cover.out -count 1 -timeout 20m
 ifeq ($(CGO_ENABLED),0)
@@ -398,7 +393,6 @@ test: test-prereqs $(GO_RUNTIME_OVERLAY_PREREQ) ## Run all tests in the reposito
 
 # NOTE: Keep scripts/test-ci.ps1 in sync with test-ci (see comment above TEST_PREREQS).
 .PHONY: test-ci
-test-ci: export DCP_TEST_ENABLE_DELVE := true
 test-ci: test-ci-prereqs $(GO_RUNTIME_OVERLAY_PREREQ) ## Runs tests in a way appropriate for CI pipeline, with linting etc.
 	$(GO_BIN) test ./... $(GO_RUNTIME_OVERLAY_ARG) $(TEST_OPTS)
 
@@ -442,12 +436,16 @@ endif
 
 .PHONY: cache-delve
 cache-delve: ## Acquires the host Delve Go tool registered in go.mod without starting a debug session
-	$(CLEAR_GOARGS) $(GOTOOL_BIN) -n github.com/go-delve/delve/cmd/dlv
+ifeq ($(detected_OS),windows)
+	$$env:CGO_ENABLED = "0"; $(CLEAR_GOARGS) $(GOTOOL_BIN) -n github.com/go-delve/delve/cmd/dlv
+else
+	CGO_ENABLED=0 $(CLEAR_GOARGS) $(GOTOOL_BIN) -n github.com/go-delve/delve/cmd/dlv
+endif
 
 .PHONY: projectdebug-tool
 projectdebug-tool: $(PROJECTDEBUG_TOOL) ## Builds the Project debug target with optimizations and inlining disabled
-$(PROJECTDEBUG_TOOL): $(wildcard ./test/projectdebug/*.go) Makefile | $(TOOL_BIN)
-	$(CLEAR_GOARGS) $(GO_BIN) build -gcflags="all=-N -l" -o $(PROJECTDEBUG_TOOL) github.com/microsoft/dcp/test/projectdebug
+$(PROJECTDEBUG_TOOL): $(wildcard ./test/projectdebug/*.go) $(GO_RUNTIME_OVERLAY_PREREQ) Makefile | $(TOOL_BIN)
+	$(GO_BIN) build -o $(PROJECTDEBUG_TOOL) $(GO_RUNTIME_OVERLAY_ARG) -gcflags="all=-N -l" github.com/microsoft/dcp/test/projectdebug
 
 # delay-tool is used for process package testing
 .PHONY: delay-tool

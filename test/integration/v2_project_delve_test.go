@@ -29,7 +29,6 @@ import (
 	"github.com/microsoft/dcp/internal/dap"
 	internaltest "github.com/microsoft/dcp/internal/testutil"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
-	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
@@ -175,9 +174,7 @@ func TestProjectDelveClientBoundsPendingMessages(t *testing.T) {
 // Verifies in opt-in CI that a real Delve adapter runs through the production ProjectProcess DAP endpoint:
 // breakpoint, stack/variable inspection, continuation and adapter cleanup work without a TTY or V1 IDE protocol.
 func TestV2ProjectProcessDelveEndToEnd(t *testing.T) {
-	if !osutil.EnvVarSwitchEnabled("DCP_TEST_ENABLE_DELVE") {
-		t.Skip("real Delve E2E requires DCP_TEST_ENABLE_DELVE from the test entry point")
-	}
+	testutil.SkipIfDelveTestingNotEnabled(t)
 	t.Parallel()
 	for _, ending := range []string{"continue", "delete-at-breakpoint"} {
 		t.Run(ending, func(t *testing.T) {
@@ -200,6 +197,7 @@ func TestV2ProjectProcessDelveEndToEnd(t *testing.T) {
 			executor := process.NewOSExecutor(logr.Discard())
 			t.Cleanup(executor.Dispose)
 			resolve := exec.Command("go", "tool", "-n", "github.com/go-delve/delve/cmd/dlv")
+			resolve.Env = append(os.Environ(), "GOOS=", "GOARCH=", "CGO_ENABLED=0")
 			resolvedPath, resolveDiagnostics := testutil.NewBufferWriter(), testutil.NewBufferWriter()
 			resolve.Stdout, resolve.Stderr = resolvedPath, resolveDiagnostics
 			code, resolveErr := process.RunToCompletion(ctx, executor, resolve)
