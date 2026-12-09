@@ -7,11 +7,8 @@ package integration_test
 
 import (
 	"context"
-	"errors"
 	"slices"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -27,81 +24,6 @@ import (
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
-
-type endpointDeletionFailureClient struct {
-	ctrl_client.Client
-	fail     atomic.Bool
-	attempts atomic.Int32
-}
-
-type endpointStopFailureClient struct {
-	*endpointDeletionFailureClient
-	failStop        atomic.Bool
-	failLookup      atomic.Bool
-	failImageLookup atomic.Bool
-	lookupAttempts  atomic.Int32
-	// lastObservation holds the monotonicNow stamp of the latest physical resource lookup.
-	lastObservation atomic.Int64
-}
-
-func (apiClient *endpointStopFailureClient) List(ctx context.Context, list ctrl_client.ObjectList, options ...ctrl_client.ListOption) error {
-	fail := false
-	switch list.(type) {
-	case *apiv2.PhysicalProcessList, *apiv2.PhysicalContainerList, *apiv2.PhysicalContainerNetworkList, *apiv2.PhysicalContainerExecList:
-		apiClient.lastObservation.Store(monotonicNow())
-		fail = apiClient.failLookup.Load()
-	case *apiv2.PhysicalContainerImageList:
-		apiClient.lastObservation.Store(monotonicNow())
-		fail = apiClient.failImageLookup.Load()
-	}
-	if fail {
-		apiClient.lookupAttempts.Add(1)
-		return errors.New("physical resource lookup unavailable")
-	}
-	return apiClient.Client.List(ctx, list, options...)
-}
-
-func (apiClient *endpointStopFailureClient) Patch(
-	ctx context.Context, object ctrl_client.Object, patch ctrl_client.Patch, options ...ctrl_client.PatchOption,
-) error {
-	stopping := false
-	switch physical := object.(type) {
-	case *apiv2.PhysicalProcess:
-		stopping = physical.Spec.Stop
-	case *apiv2.PhysicalContainer:
-		stopping = physical.Spec.Stop
-	}
-	if stopping && apiClient.failStop.Load() {
-		return errors.New("physical stop request unavailable")
-	}
-	return apiClient.Client.Patch(ctx, object, patch, options...)
-}
-
-func (client *endpointDeletionFailureClient) Delete(
-	ctx context.Context, object ctrl_client.Object, options ...ctrl_client.DeleteOption,
-) error {
-	if _, endpoint := object.(*apiv2.ServiceEndpoint); endpoint && client.fail.Load() {
-		client.attempts.Add(1)
-		return errors.New("endpoint deletion unavailable")
-	}
-	return client.Client.Delete(ctx, object, options...)
-}
-
-func reconcileTerminalObservationAndWaitForIdle(
-	t *testing.T, ctx context.Context, apiClient ctrl_client.Client, decorated *endpointStopFailureClient, logical ctrl_client.Object,
-) {
-	t.Helper()
-	previousRead, previousAttempts := decorated.lastObservation.Load(), decorated.lookupAttempts.Load()
-	require.NoError(t, apiClient.Patch(ctx, logical, ctrl_client.RawPatch(types.MergePatchType,
-		[]byte(`{"metadata":{"annotations":{"terminal-check":"true"}}}`))))
-	require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, false, func(context.Context) (bool, error) {
-		failureObserved := !decorated.failLookup.Load() && !decorated.failImageLookup.Load() ||
-			decorated.lookupAttempts.Load() > previousAttempts
-		return decorated.lastObservation.Load() > previousRead && failureObserved, nil
-	}))
-	waitControllerIdle(t, ctx, &decorated.lastObservation)
-	require.NoError(t, apiClient.Get(ctx, ctrl_client.ObjectKeyFromObject(logical), logical))
-}
 
 type endpointCleanupWorkload struct {
 	logical          ctrl_client.Object

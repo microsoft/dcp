@@ -10,7 +10,6 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -162,18 +161,6 @@ func TestV2LogicalRuntimeStartupLookupFailuresRemainPending(t *testing.T) {
 	require.Equal(t, existingContainerID, existingContainer.Status.ContainerID)
 	require.NoError(t, apiClient.Get(ctx, existingNetwork.NamespacedName(), existingNetwork))
 	require.Equal(t, existingNetworkID, existingNetwork.Status.NetworkID)
-}
-
-type unavailableNamespaceClient struct {
-	ctrl_client.Client
-	unavailable atomic.Bool
-}
-
-func (client *unavailableNamespaceClient) Get(ctx context.Context, key ctrl_client.ObjectKey, obj ctrl_client.Object, options ...ctrl_client.GetOption) error {
-	if _, namespace := obj.(*apiv2.Namespace); namespace && client.unavailable.Load() {
-		return errors.New("injected namespace read failure")
-	}
-	return client.Client.Get(ctx, key, obj, options...)
 }
 
 // Verifies that an initially stopped session waits for its namespace before completing

@@ -369,17 +369,6 @@ func TestV2PhysicalContainerVolumeControllerAdoptsVolumeAfterUncertainCreateFail
 	require.Equal(t, 1, containerOrchestrator.CreateVolumeCallCount(volumeName))
 }
 
-func setPhysicalVolumeFailure(t *testing.T, ctx context.Context, apiClient ctrl_client.Client, volume *apiv2.PhysicalContainerVolume) {
-	t.Helper()
-	volume.Status.Phase = apiv2.PhysicalContainerVolumePhaseFailed
-	apimeta.SetStatusCondition(&volume.Status.Conditions, metav1.Condition{
-		Type: string(apiv2.ConditionReady), Status: metav1.ConditionFalse,
-		ObservedGeneration: volume.Generation, Reason: string(apiv2.PhysicalContainerVolumeReasonCreateFailed),
-		Message: "Injected volume creation failure.",
-	})
-	require.NoError(t, apiClient.Status().Update(ctx, volume))
-}
-
 // Verifies that PhysicalContainerVolume reuses in-use volumes without changing their labels or
 // recreating them, retaining them by default and honoring explicit non-forced deletion.
 func TestV2PhysicalContainerVolumeControllerReusesExistingVolume(t *testing.T) {

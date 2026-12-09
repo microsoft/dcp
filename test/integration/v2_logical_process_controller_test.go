@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 	"time"
 
@@ -544,21 +543,6 @@ func TestV2LogicalProcessControllerPreservesLaunchFailureAfterStopRequest(t *tes
 	requireReadyCondition(t, stopped.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalProcessReasonFailedToStart)
 	require.NoError(t, client.Delete(ctx, resource))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
-}
-
-func forceRemoveLogicalProcessPhysical(
-	t *testing.T, ctx context.Context, apiClient ctrl_client.Client, physical *apiv2.PhysicalProcess,
-) {
-	t.Helper()
-	// Violate the logical hold before graceful deletion can report an orderly runtime exit.
-	require.NoError(t, retryOnConflictEx(ctx, apiClient, physical.NamespacedName(), func(updateCtx context.Context, current *apiv2.PhysicalProcess) error {
-		patch := ctrl_client.MergeFromWithOptions(current.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
-		current.Finalizers = slices.DeleteFunc(current.Finalizers, func(finalizer string) bool {
-			return finalizer == controllers.LogicalPhysicalHoldFinalizer
-		})
-		return apiClient.Patch(updateCtx, current, patch)
-	}))
-	require.NoError(t, apiClient.Delete(ctx, physical))
 }
 
 // Verifies that LogicalProcess projects terminal PhysicalProcess launch failure and releases the

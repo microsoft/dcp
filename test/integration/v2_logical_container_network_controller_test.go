@@ -278,23 +278,6 @@ func TestV2LogicalContainerNetworkControllerMatchesV1HarvestProtection(t *testin
 	require.NotEqual(t, oldNetworkID, recovered.Status.NetworkID)
 }
 
-type namespaceWorkloadFailureReader struct {
-	ctrl_client.Reader
-	namespaceName string
-	fail          atomic.Bool
-	failures      atomic.Uint32
-}
-
-func (reader *namespaceWorkloadFailureReader) Get(
-	ctx context.Context, key ctrl_client.ObjectKey, obj ctrl_client.Object, opts ...ctrl_client.GetOption,
-) error {
-	if _, isNamespace := obj.(*apiv2.Namespace); isNamespace && key.Name == reader.namespaceName && reader.fail.Load() {
-		reader.failures.Add(1)
-		return errors.New("namespace workload lookup unavailable")
-	}
-	return reader.Reader.Get(ctx, key, obj, opts...)
-}
-
 // Verifies that LogicalContainerNetwork adopts an unmanaged persistent container network without
 // replacing it or applying desired labels and IPv6 configuration.
 func TestV2LogicalContainerNetworkControllerAdoptsUnmanagedNetwork(t *testing.T) {

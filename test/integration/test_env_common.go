@@ -9,7 +9,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"testing"
 	"time"
 
 	"github.com/microsoft/dcp/controllers"
@@ -24,19 +23,6 @@ var testReconciliationTiming = controllers.ReconciliationTiming{
 	MonitoringDelay:  time.Second,
 	DebounceDelay:    20 * time.Millisecond,
 	MaxDebounceDelay: 200 * time.Millisecond,
-}
-
-// Returns the test reconciliation timing with retries deferred past the deadline of the given test context,
-// so that state waiting for a retry stays observable for the rest of the test.
-func testReconciliationTimingDeferringRetries(t *testing.T, ctx context.Context) controllers.ReconciliationTiming {
-	t.Helper()
-	deadline, hasDeadline := ctx.Deadline()
-	if !hasDeadline {
-		t.Fatal("deferring retries requires a test context with a deadline")
-	}
-	timing := testReconciliationTiming
-	timing.RetryDelay = time.Until(deadline)
-	return timing
 }
 
 const (

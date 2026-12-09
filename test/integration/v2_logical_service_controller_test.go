@@ -12,16 +12,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
@@ -65,18 +62,6 @@ func (recorder *serviceProxyRecorder) snapshot() []*recordedServiceProxy {
 	recorder.lock.Lock()
 	defer recorder.lock.Unlock()
 	return slices.Clone(recorder.proxies)
-}
-
-// waitControllerIdle waits until the observation stamp (from monotonicNow) is older than two scheduling and
-// debounce cycles of testReconciliationTiming, which the observed controllers must use.
-func waitControllerIdle(t *testing.T, ctx context.Context, lastRead *atomic.Int64) {
-	t.Helper()
-	require.NotZero(t, lastRead.Load())
-	quietPeriod := 2 * (max(testReconciliationTiming.StandardDelay, testReconciliationTiming.RetryDelay,
-		testReconciliationTiming.MonitoringDelay) + testReconciliationTiming.MaxDebounceDelay)
-	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, false, func(context.Context) (bool, error) {
-		return time.Duration(monotonicNow()-lastRead.Load()) >= quietPeriod, nil
-	}))
 }
 
 // Verifies that LogicalService becomes ready with endpoints, preserves its published address as
