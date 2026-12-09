@@ -1424,6 +1424,24 @@ func (to *TestContainerOrchestrator) FailInspectImage(image string, inspectErr e
 	return to.failOperation(operationInspectImage, image, inspectErr)
 }
 
+// InspectImageCallCount reports inspection attempts of the image, by requested reference, ID, or tag.
+func (to *TestContainerOrchestrator) InspectImageCallCount(image string) int {
+	return to.operationCallCount(operationInspectImage, image)
+}
+
+func (to *TestContainerOrchestrator) recordInspectImageLocked(reference string) {
+	identifiers := map[string]struct{}{reference: {}}
+	if image, found := to.findImage(reference); found {
+		identifiers[image.id] = struct{}{}
+		for _, tag := range image.tags {
+			identifiers[tag] = struct{}{}
+		}
+	}
+	for identifier := range identifiers {
+		to.operationCallCounts[testContainerOperationKey{operation: operationInspectImage, resourceID: identifier}]++
+	}
+}
+
 // FailNextInspectImage fails the next inspection of the image reference, whether or not the image exists.
 func (to *TestContainerOrchestrator) FailNextInspectImage(image string, inspectErr error) {
 	if inspectErr == nil {
@@ -1878,6 +1896,7 @@ func (to *TestContainerOrchestrator) InspectImages(ctx context.Context, options 
 	var result []containers.InspectedImage
 
 	for _, imageId := range options.Images {
+		to.recordInspectImageLocked(imageId)
 		nextKey := testContainerOperationKey{operation: operationNextInspectImage, resourceID: imageId}
 		if inspectErr := to.nextOperationErrorLocked(nextKey); inspectErr != nil {
 			err = errors.Join(err, inspectErr)

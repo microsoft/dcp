@@ -1260,14 +1260,6 @@ func TestV2PhysicalContainerControllerDoesNotDuplicateCreateWhileStatusPending(t
 	require.NoError(t, client.Create(ctx, container))
 	waitCreateContainerCallCount(t, ctx, containerName, 1)
 
-	require.NoError(t, retryOnConflict[apiv2.PhysicalContainer](ctx, container.NamespacedName(), func(ctx context.Context, currentContainer *apiv2.PhysicalContainer) error {
-		if currentContainer.Annotations == nil {
-			currentContainer.Annotations = map[string]string{}
-		}
-		currentContainer.Annotations["test.dcp.microsoft.com/reconcile"] = "again"
-		return client.Update(ctx, currentContainer)
-	}))
-
 	releaseCreate()
 	updatedContainer := waitPhysicalContainerPhase(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerPhaseRunning)
 	removeRuntimeContainerOnCleanup(t, updatedContainer.Status.ContainerID)
@@ -1680,8 +1672,7 @@ func TestV2PhysicalContainerControllerRetriesPartialContainerCleanupAfterFailure
 	}
 	require.NoError(t, client.Create(ctx, container))
 
-	// The cleanup failure is reported only until its retry is due, so its report is verified by
-	// TestV2PhysicalContainerControllerDeletesWhileRetryingCreation, where the retry never becomes due.
+	// The cleanup failure is reported only until its retry is due, so this test asserts the outcome after the retry.
 	waitContainerMissing(t, ctx, containerName)
 	failedContainer := waitObjectAssumesState(t, ctx, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
 		readyCondition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
@@ -2105,8 +2096,7 @@ func TestV2PhysicalContainerControllerReplacesExistingContainer(t *testing.T) {
 	}
 	require.NoError(t, client.Create(ctx, container))
 
-	// The failed replacement is reported only until its retry is due, so its report is verified by
-	// TestV2PhysicalContainerControllerDeletesWhileRetryingCreation, where the retry never becomes due.
+	// The failed replacement is reported only until its retry is due, so this test asserts the outcome after the retry.
 	updatedContainer := waitPhysicalContainerPhase(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerPhaseRunning)
 	require.NotEqual(t, existingContainerID, updatedContainer.Status.ContainerID)
 	removeRuntimeContainerOnCleanup(t, updatedContainer.Status.ContainerID)

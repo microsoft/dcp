@@ -460,3 +460,13 @@ func withLineNumberRegexes(lines [][]byte) [][]byte {
 		return updated
 	})
 }
+
+// waitReconciledObservations waits until observations() exceeds previous by two. It must count runtime observations
+// made only during reconciliation of one resource: reconciliations of a resource do not overlap, so the second
+// observation shows that the reconciliation which made the first one, including its status update, has finished.
+func waitReconciledObservations(t *testing.T, ctx context.Context, previous int, observations func() int) {
+	t.Helper()
+	require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(context.Context) (bool, error) {
+		return observations() >= previous+2, nil
+	}))
+}

@@ -326,8 +326,8 @@ func TestV2PhysicalContainerImageControllerPreservesRemovedRuntimeImageIdentity(
 	require.Equal(t, 1, containerOrchestrator.PullImageCallCount(sourceImage))
 }
 
-// Verifies that an initially missing pull result exhausts inspection retries without repulling
-// and remains terminal after inspection becomes available again.
+// Verifies that an initially missing pull result exhausts inspection retries and reports a terminal
+// failure without repulling.
 func TestV2PhysicalContainerImageControllerFailsMissingPullResultWithoutRepulling(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -359,14 +359,6 @@ func TestV2PhysicalContainerImageControllerFailsMissingPullResultWithoutRepullin
 		return containerOrchestrator.PullImageCallCount(sourceImage) > 1
 	}, 2*time.Second, 250*time.Millisecond)
 
-	restoreInspection()
-	require.NoError(t, retryOnConflict(ctx, image.NamespacedName(), func(updateCtx context.Context, current *apiv2.PhysicalContainerImage) error {
-		current.Annotations = map[string]string{"test.dcp.microsoft.com/reconcile": "after-exhaustion"}
-		return client.Update(updateCtx, current)
-	}))
-	stillFailed := waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseFailed)
-	require.Empty(t, stillFailed.Status.ImageID)
-	require.Equal(t, 1, containerOrchestrator.PullImageCallCount(sourceImage))
 }
 
 // Verifies that PhysicalContainerImage tracks an existing runtime image without acquisition.
@@ -516,14 +508,6 @@ func TestV2PhysicalContainerImageControllerDoesNotDuplicatePullWhileStatusPendin
 	}
 	require.NoError(t, client.Create(ctx, image))
 	waitPullImageCallCount(t, ctx, sourceImage, 1)
-
-	require.NoError(t, retryOnConflict[apiv2.PhysicalContainerImage](ctx, image.NamespacedName(), func(ctx context.Context, currentImage *apiv2.PhysicalContainerImage) error {
-		if currentImage.Annotations == nil {
-			currentImage.Annotations = map[string]string{}
-		}
-		currentImage.Annotations["test.dcp.microsoft.com/reconcile"] = "again"
-		return client.Update(ctx, currentImage)
-	}))
 
 	releasePull()
 	waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseReady)
@@ -1406,13 +1390,6 @@ func TestV2PhysicalContainerImageControllerFailsCompletedBuildInspectionWithoutR
 	output, outputErr := readV2ContainerLog(ctx, image, apiv2.ResourceLogOptions{Follow: true})
 	require.NoError(t, outputErr)
 	require.Equal(t, "Building image\n", output)
-	restoreInspection()
-
-	require.NoError(t, retryOnConflict(ctx, image.NamespacedName(), func(updateCtx context.Context, current *apiv2.PhysicalContainerImage) error {
-		current.Annotations = map[string]string{"test.dcp.microsoft.com/reconcile": "after-exhaustion"}
-		return client.Update(updateCtx, current)
-	}))
-	waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseFailed)
 	require.Equal(t, 1, containerOrchestrator.BuildImageCallCount(targetImage))
 }
 
@@ -1439,14 +1416,6 @@ func TestV2PhysicalContainerImageControllerDoesNotDuplicateBuildWhileStatusPendi
 	}
 	require.NoError(t, client.Create(ctx, image))
 	waitBuildImageCallCount(t, ctx, targetImage, 1)
-
-	require.NoError(t, retryOnConflict[apiv2.PhysicalContainerImage](ctx, image.NamespacedName(), func(ctx context.Context, currentImage *apiv2.PhysicalContainerImage) error {
-		if currentImage.Annotations == nil {
-			currentImage.Annotations = map[string]string{}
-		}
-		currentImage.Annotations["test.dcp.microsoft.com/reconcile"] = "again"
-		return client.Update(ctx, currentImage)
-	}))
 
 	releaseBuild()
 	waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseReady)

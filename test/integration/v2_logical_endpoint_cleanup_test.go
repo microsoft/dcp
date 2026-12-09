@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientretry "k8s.io/client-go/util/retry"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/containers"
@@ -199,25 +200,22 @@ func TestV2LogicalEndpointDeletionDoesNotWaitForPhysicalCleanup(t *testing.T) {
 			require.NoError(t, client.Create(ctx, unrelated))
 			const physicalResourceHold = "tests.dcp.microsoft.com/endpoint-cleanup-hold"
 			releaseHold := func() {
-				cleanupCtx := context.WithoutCancel(ctx)
 				require.NoError(t, clientretry.RetryOnConflict(clientretry.DefaultRetry, func() error {
-					if getErr := client.Get(cleanupCtx, ctrl_client.ObjectKeyFromObject(workload.physicalResource), workload.physicalResource); getErr != nil {
+					if getErr := client.Get(ctx, ctrl_client.ObjectKeyFromObject(workload.physicalResource), workload.physicalResource); getErr != nil {
 						return ctrl_client.IgnoreNotFound(getErr)
 					}
-					workload.physicalResource.SetFinalizers(slices.DeleteFunc(workload.physicalResource.GetFinalizers(), func(finalizer string) bool {
-						return finalizer == physicalResourceHold
-					}))
-					return client.Update(cleanupCtx, workload.physicalResource)
+					controllerutil.RemoveFinalizer(workload.physicalResource, physicalResourceHold)
+					return client.Update(ctx, workload.physicalResource)
 				}))
 			}
-			t.Cleanup(releaseHold)
 			require.NoError(t, clientretry.RetryOnConflict(clientretry.DefaultRetry, func() error {
 				if getErr := client.Get(ctx, ctrl_client.ObjectKeyFromObject(workload.physicalResource), workload.physicalResource); getErr != nil {
 					return getErr
 				}
-				workload.physicalResource.SetFinalizers(append(workload.physicalResource.GetFinalizers(), physicalResourceHold))
+				controllerutil.AddFinalizer(workload.physicalResource, physicalResourceHold)
 				return client.Update(ctx, workload.physicalResource)
 			}))
+			removeDependencyHoldOnCleanup(t, ctx, workload.physicalResource.DeepCopyObject().(ctrl_client.Object), physicalResourceHold)
 			require.NoError(t, client.Delete(ctx, workload.logical))
 			require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(pollCtx context.Context) (bool, error) {
 				getErr := client.Get(pollCtx, ctrl_client.ObjectKeyFromObject(workload.physicalResource), workload.physicalResource)

@@ -470,6 +470,19 @@ func TestV2LogicalProcessControllerDeletesDuringRetainedLaunch(t *testing.T) {
 				Spec: apiv2.LogicalProcessSpec{Mode: apiv2.LogicalProcessModePersistent, ProcessName: namespace.Name,
 					Process: &apiv2.LogicalProcessConfig{ExecutablePath: command}}}
 			require.NoError(t, client.Create(ctx, resource))
+			t.Cleanup(func() {
+				cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultIntegrationTestTimeout)
+				defer cleanupCancel()
+				record, recordErr := testStateStore.GetPersistentProcess(cleanupCtx, resource.GetLeaseKey())
+				if errors.Is(recordErr, statestore.ErrPersistentProcessNotFound) {
+					return
+				}
+				require.NoError(t, recordErr)
+				stopErr := testProcessExecutor.StopProcess(cleanupCtx, record.ProcessHandle())
+				require.True(t, stopErr == nil || process.IsProcessGoneErr(stopErr), "%v", stopErr)
+				require.NoError(t, logs.RemoveOutputFiles(cleanupCtx, record.StdOutFile, record.StdErrFile))
+				require.NoError(t, testStateStore.DeletePersistentProcess(cleanupCtx, record.ResourceKey))
+			})
 			select {
 			case <-started:
 			case <-ctx.Done():
@@ -507,9 +520,6 @@ func TestV2LogicalProcessControllerDeletesDuringRetainedLaunch(t *testing.T) {
 			}
 			ctrl_testutil.WaitObjectDeleted(t, ctx, client, namespace)
 			ctrl_testutil.WaitObjectDeleted(t, ctx, client, unrelated)
-			require.NoError(t, testProcessExecutor.StopProcess(ctx, record.ProcessHandle()))
-			require.NoError(t, logs.RemoveOutputFiles(ctx, record.StdOutFile, record.StdErrFile))
-			require.NoError(t, testStateStore.DeletePersistentProcess(ctx, resource.GetLeaseKey()))
 		})
 	}
 }

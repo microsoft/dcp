@@ -903,7 +903,7 @@ func TestRemoveImagesReturnsRequestedIdentifiers(t *testing.T) {
 }
 
 // Verifies that FailNextInspectImage fails one inspection of an image reference, including a missing image,
-// and later inspections report the image's actual state.
+// later inspections report the image's actual state, and InspectImageCallCount counts every attempt.
 func TestFailNextInspectImage(t *testing.T) {
 	t.Parallel()
 
@@ -931,4 +931,6 @@ func TestFailNextInspectImage(t *testing.T) {
 	images, inspectErr := orchestrator.InspectImages(ctx, containers.InspectImagesOptions{Images: []string{imageTag}})
 	require.NoError(t, inspectErr)
 	require.Len(t, images, 1)
+	require.Equal(t, 3, orchestrator.InspectImageCallCount(imageTag))
+	require.Equal(t, 1, orchestrator.InspectImageCallCount(images[0].Id))
 }

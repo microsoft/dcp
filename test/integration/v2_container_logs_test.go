@@ -16,7 +16,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv1 "github.com/microsoft/dcp/api/v1"
@@ -91,9 +90,8 @@ func TestV2LogicalContainerLogFollowerSurvivesInspectionFailure(t *testing.T) {
 	inspectionCount := containerOrchestrator.InspectContainerCallCount(runtimeName)
 	require.NoError(t, client.Patch(ctx, physical, ctrl_client.RawPatch(types.MergePatchType,
 		[]byte(`{"metadata":{"annotations":{"inspect":"unavailable"}}}`))))
-	require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(context.Context) (bool, error) {
-		return containerOrchestrator.InspectContainerCallCount(runtimeName) > inspectionCount, nil
-	}))
+	inspections := func() int { return containerOrchestrator.InspectContainerCallCount(runtimeName) }
+	waitReconciledObservations(t, ctx, inspectionCount, inspections)
 	require.NoError(t, client.Get(ctx, physical.NamespacedName(), physical))
 	require.Equal(t, apiv2.PhysicalContainerPhaseRunning, physical.Status.Phase)
 	require.False(t, physical.GetLogSource().Complete)
@@ -106,9 +104,11 @@ func TestV2LogicalContainerLogFollowerSurvivesInspectionFailure(t *testing.T) {
 	_, continuedErr := io.ReadFull(follower, continued)
 	require.NoError(t, continuedErr)
 	require.Equal(t, "while-unavailable\n", string(continued))
+	recoveryCount := inspections()
 	resetInspection()
 	require.NoError(t, client.Patch(ctx, physical, ctrl_client.RawPatch(types.MergePatchType,
 		[]byte(`{"metadata":{"annotations":{"inspect":"recovered"}}}`))))
+	waitReconciledObservations(t, ctx, recoveryCount, inspections)
 	recovered := waitObjectAssumesState(t, ctx, logical.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
 		return current.Status.Phase == apiv2.LogicalContainerPhaseRunning, nil
 	})

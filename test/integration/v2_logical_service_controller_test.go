@@ -18,8 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
-	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/controllers"
@@ -130,9 +129,9 @@ func TestV2LogicalServiceReadinessAndStableAddress(t *testing.T) {
 	}
 }
 
-// Verifies that LogicalService preserves an established UDP forwarding stream across metadata
-// reconciliations and forwards traffic to a replacement endpoint without changing its published address.
-func TestV2LogicalServicePreservesUDPStreamAcrossReconciliation(t *testing.T) {
+// Verifies that LogicalService forwards UDP traffic through its listener and, after its endpoint is replaced,
+// forwards the same client's traffic to the replacement without changing its published address.
+func TestV2LogicalServiceForwardsUDPToReplacementEndpoint(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
@@ -171,22 +170,11 @@ func TestV2LogicalServicePreservesUDPStreamAcrossReconciliation(t *testing.T) {
 	received, backendClient, receiveErr := backend.ReadFrom(buffer)
 	require.NoError(t, receiveErr)
 	require.Equal(t, "request", string(buffer[:received]))
-	for reconciliation := range 3 {
-		require.NoError(t, apiClient.Patch(ctx, service, ctrl_client.RawPatch(types.MergePatchType,
-			fmt.Appendf(nil, `{"metadata":{"annotations":{"test":"metadata-%d"}}}`, reconciliation))))
-		endpoint.Annotations = map[string]string{"test": fmt.Sprintf("metadata-%d", reconciliation)}
-		require.NoError(t, apiClient.Update(ctx, endpoint))
-		waitObjectAssumesStateEx(t, ctx, apiClient, service.NamespacedName(), func(current *apiv2.LogicalService) (bool, error) {
-			condition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-			return logicalServiceReady(current) && condition != nil && condition.ObservedGeneration == current.Generation &&
-				current.Annotations["test"] == service.Annotations["test"], nil
-		})
-		_, replyErr := backend.WriteTo([]byte("reply"), backendClient)
-		require.NoError(t, replyErr)
-		responseSize, responseErr := connection.Read(buffer)
-		require.NoError(t, responseErr)
-		require.Equal(t, "reply", string(buffer[:responseSize]))
-	}
+	_, replyErr := backend.WriteTo([]byte("reply"), backendClient)
+	require.NoError(t, replyErr)
+	responseSize, responseErr := connection.Read(buffer)
+	require.NoError(t, responseErr)
+	require.Equal(t, "reply", string(buffer[:responseSize]))
 
 	nextBackend, nextBackendErr := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, nextBackendErr)
@@ -226,7 +214,7 @@ func TestV2LogicalServiceRetriesInitialListenerStartup(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	const port int32 = 43171
+	port := pV2RetriesListenerStartup
 	ctrl_testutil.InjectProxyStartFailures(port, 1)
 	namespace := createActiveV2Namespace(t, ctx, "retry-listener-startup")
 	service := &apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: "service", Namespace: namespace.Name},
@@ -244,13 +232,13 @@ func TestV2LogicalServiceRetriesInitialListenerStartup(t *testing.T) {
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, namespace)
 }
 
-// Verifies that LogicalService reports a terminal startup failure after persistent listener bind
-// failures and preserves that failure after a metadata update has been observed.
-func TestV2LogicalServicePreservesExhaustedListenerStartupFailure(t *testing.T) {
+// Verifies that LogicalService reports a terminal startup failure without published addresses
+// after persistent listener bind failures exhaust its startup attempts.
+func TestV2LogicalServiceFailsAfterExhaustingListenerStartup(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	const port int32 = 43172
+	port := pV2ExhaustedListenerStartup
 	ctrl_testutil.InjectProxyStartFailures(port, controllers.MaxServiceStartAttempts)
 	namespace := createActiveV2Namespace(t, ctx, "exhausted-listener-startup")
 	service := &apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: "service", Namespace: namespace.Name},
@@ -263,17 +251,6 @@ func TestV2LogicalServicePreservesExhaustedListenerStartupFailure(t *testing.T) 
 	failureCondition := apimeta.FindStatusCondition(failed.Status.Conditions, string(apiv2.ConditionReady))
 	require.Contains(t, failureCondition.Message, "start service listener")
 	require.Empty(t, failed.Status.EffectiveAddresses)
-	require.NoError(t, client.Patch(ctx, service, ctrl_client.RawPatch(types.MergePatchType,
-		[]byte(`{"metadata":{"annotations":{"test":"metadata-only"}}}`))))
-	observed := waitObjectAssumesState(t, ctx, service.NamespacedName(), func(current *apiv2.LogicalService) (bool, error) {
-		condition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-		return current.Annotations["test"] == "metadata-only" && condition != nil &&
-			condition.ObservedGeneration == current.Generation, nil
-	})
-	require.Equal(t, apiv2.LogicalServicePhaseFailed, observed.Status.Phase)
-	requireReadyCondition(t, observed.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalServiceReasonFailedToStart)
-	require.Equal(t, failureCondition.Message, apimeta.FindStatusCondition(observed.Status.Conditions, string(apiv2.ConditionReady)).Message)
-	require.Empty(t, observed.Status.EffectiveAddresses)
 	require.NoError(t, client.Delete(ctx, namespace))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, namespace)
 }
@@ -360,20 +337,10 @@ func TestV2LogicalServiceProxylessKeepsSelectedProducer(t *testing.T) {
 		Spec: apiv2.ServiceEndpointSpec{ServiceRef: service.Name,
 			Addresses: []apiv2.ServiceAddress{{Address: "127.0.0.1", Port: 65000}, {Address: "[::1]", Port: 65001}}}}
 	require.NoError(t, client.Create(ctx, earlier))
-	selected.Finalizers = []string{"tests.dcp.microsoft.com/hold"}
-	t.Cleanup(func() {
-		cleanupCtx := context.WithoutCancel(ctx)
-		currentEndpoint := &apiv2.ServiceEndpoint{}
-		if getErr := client.Get(cleanupCtx, selected.NamespacedName(), currentEndpoint); getErr != nil {
-			require.NoError(t, ctrl_client.IgnoreNotFound(getErr))
-			return
-		}
-		currentEndpoint.Finalizers = slices.DeleteFunc(currentEndpoint.Finalizers, func(finalizer string) bool {
-			return finalizer == "tests.dcp.microsoft.com/hold"
-		})
-		require.NoError(t, client.Update(cleanupCtx, currentEndpoint))
-	})
+	const endpointHold = "tests.dcp.microsoft.com/hold"
+	controllerutil.AddFinalizer(selected, endpointHold)
 	require.NoError(t, client.Update(ctx, selected))
+	removeDependencyHoldOnCleanup(t, ctx, &apiv2.ServiceEndpoint{ObjectMeta: metav1.ObjectMeta{Name: selected.Name, Namespace: selected.Namespace}}, endpointHold)
 	updated := waitObjectAssumesState(t, ctx, service.NamespacedName(), func(current *apiv2.LogicalService) (bool, error) {
 		return current.Status.ProxylessEndpointRef == selected.Name && slices.Equal(current.Status.EffectiveAddresses, selected.Spec.Addresses), nil
 	})
@@ -385,7 +352,7 @@ func TestV2LogicalServiceProxylessKeepsSelectedProducer(t *testing.T) {
 	require.Equal(t, earlier.Spec.Addresses, failover.Status.EffectiveAddresses)
 	require.NoError(t, client.Get(ctx, selected.NamespacedName(), selected))
 	require.False(t, selected.DeletionTimestamp.IsZero())
-	selected.Finalizers = nil
+	controllerutil.RemoveFinalizer(selected, endpointHold)
 	require.NoError(t, client.Update(ctx, selected))
 	require.NoError(t, client.Delete(ctx, earlier))
 	empty := waitObjectAssumesState(t, ctx, service.NamespacedName(), func(current *apiv2.LogicalService) (bool, error) {

@@ -234,7 +234,9 @@ func startLogicalTunnelApplication(
 		require.NoError(t, startupErr)
 		application.client, application.executor, application.tunnels = server.Client, environment.TestProcessExecutor, environment.TestTunnelControlClient
 	}
-	application.server = &logicalTunnelServerSimulation{t: t, ctx: ctx, tunnels: application.tunnels}
+	// Simulated servers outlive the test body until cleanup stops them, so their context ends only after that.
+	serverCtx, cancelServers := context.WithTimeout(context.WithoutCancel(ctx), defaultIntegrationTestTimeout)
+	application.server = &logicalTunnelServerSimulation{t: t, ctx: serverCtx, tunnels: application.tunnels}
 	namespace := createActiveV2NamespaceEx(t, ctx, application.client, "tunnel-"+string(uuid.NewUUID()))
 	installLogicalTunnelServer(t, application, namespace.Name)
 	network := &apiv2.LogicalContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: "network", Namespace: namespace.Name},
@@ -260,9 +262,20 @@ func startLogicalTunnelApplication(
 				Name: namespace.Name, ServerServiceRef: "host", ClientServiceRef: "client",
 			}}}}
 	t.Cleanup(func() {
+		defer cancelServers()
 		application.server.stopBlocked.Store(false)
 		dispatcherValue, _ := logicalTunnelServerDispatchers.Load(application.executor)
 		dispatcher := dispatcherValue.(*logicalTunnelServerDispatcher)
+		// Stop this test's servers while their route still delivers the stop signal, so none runs after the test ends.
+		executable, pathErr := dcppaths.GetDcpExePath()
+		require.NoError(t, pathErr)
+		running := application.executor.FindAll([]string{executable, "tunnel-server"}, "", func(execution *internal_testutil.ProcessExecution) bool {
+			return execution.Running() && dispatcher.simulation(execution) == application.server
+		})
+		for _, execution := range running {
+			stopErr := application.executor.StopProcess(serverCtx, process.NewHandle(execution.PID, execution.StartedAt))
+			require.True(t, stopErr == nil || process.IsProcessGoneErr(stopErr), "%v", stopErr)
+		}
 		dispatcher.routes.Delete(namespace.Name)
 		dispatcher.routes.Delete(string(proxy.UID))
 	})
@@ -704,6 +717,7 @@ func TestV2LogicalContainerTunnelProxyDeletionCancelsServerStartup(t *testing.T)
 	const hold = "tests.dcp.microsoft.com/observe"
 	proxy.Finalizers = []string{hold}
 	require.NoError(t, client.Create(ctx, proxy))
+	removeDependencyHoldOnCleanup(t, ctx, &apiv2.LogicalContainerTunnelProxy{ObjectMeta: metav1.ObjectMeta{Name: proxy.Name, Namespace: proxy.Namespace}}, hold)
 	waitObjectAssumesStateEx(t, ctx, client, proxy.NamespacedName(), func(current *apiv2.LogicalContainerTunnelProxy) (bool, error) {
 		condition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
 		return current.Status.Phase == apiv2.LogicalContainerTunnelProxyPhasePending && condition != nil &&
@@ -813,6 +827,7 @@ func TestV2LogicalContainerTunnelProxyDeletionLifecycle(t *testing.T) {
 				current.Finalizers = append(current.Finalizers, hold)
 				return client.Update(updateCtx, current)
 			}))
+			removeDependencyHoldOnCleanup(t, ctx, &apiv2.PhysicalContainerImage{ObjectMeta: metav1.ObjectMeta{Name: physicalName.Name, Namespace: physicalName.Namespace}}, hold)
 			require.NoError(t, client.Delete(ctx, proxy))
 			waitObjectAssumesStateEx(t, ctx, client, physicalName, func(current *apiv2.PhysicalContainer) (bool, error) {
 				return !current.DeletionTimestamp.IsZero() && containerOrchestrator.RemoveContainerCallCount(runtimeName) > 0, nil
@@ -1192,6 +1207,7 @@ func TestV2LogicalContainerTunnelProxyWaitsForTerminatingNetwork(t *testing.T) {
 		current.Finalizers = append(current.Finalizers, hold)
 		return client.Update(updateCtx, current)
 	}))
+	removeDependencyHoldOnCleanup(t, ctx, &apiv2.LogicalContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: name.Name, Namespace: name.Namespace}}, hold)
 	network := &apiv2.LogicalContainerNetwork{}
 	require.NoError(t, client.Get(ctx, name, network))
 	require.NoError(t, client.Delete(ctx, network))

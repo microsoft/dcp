@@ -162,12 +162,14 @@ func TestV2ImageInspectionPreservesVerifiedIdentity(t *testing.T) {
 	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-inspect-verified"))
 	source := namespace.Name + "-image"
 	initial := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "image", source)
+	failedInspections := containerOrchestrator.InspectImageCallCount(source)
 	restoreInspection := containerOrchestrator.FailInspectImage(source, errors.New("verified image inspection unavailable"))
 	defer restoreInspection()
 	require.NoError(t, retryOnConflictEx(ctx, client, initial.NamespacedName(), func(updateCtx context.Context, current *apiv2.PhysicalContainerImage) error {
 		current.Annotations = map[string]string{imageReconcileAnnotation: "inspection-failure"}
 		return client.Update(updateCtx, current)
 	}))
+	waitReconciledObservations(t, ctx, failedInspections, func() int { return containerOrchestrator.InspectImageCallCount(source) })
 	container := &apiv2.PhysicalContainer{
 		ObjectMeta: metav1.ObjectMeta{Name: "consumer", Namespace: namespace.Name},
 		Spec: apiv2.PhysicalContainerSpec{Container: &apiv2.PhysicalContainerConfig{

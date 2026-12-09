@@ -353,7 +353,8 @@ func createTerminatingPreparationService(t *testing.T, ctx context.Context, name
 	require.NoError(t, client.Create(ctx, service))
 	require.NoError(t, client.Delete(ctx, service))
 	release := sync.OnceFunc(func() {
-		cleanupCtx := context.WithoutCancel(ctx)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultIntegrationTestTimeout)
+		defer cleanupCancel()
 		require.NoError(t, retryOnConflict(cleanupCtx, service.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalService) error {
 			current.Finalizers = slices.DeleteFunc(current.Finalizers, func(finalizer string) bool { return finalizer == hold })
 			return client.Update(updateCtx, current)
