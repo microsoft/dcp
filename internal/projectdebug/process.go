@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"slices"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -20,7 +19,6 @@ import (
 	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/randdata"
-	"github.com/microsoft/dcp/pkg/resiliency"
 )
 
 func (writer *projectDebugStatusWriter) registerProcess(
@@ -85,7 +83,9 @@ func sameProcessRegistration(existing, registration apiv2.ProjectDebugProcessSta
 // observeProcessMessage records debug targets from adapter messages. Observation is best-effort: a field it cannot
 // decode is treated as absent, so a malformed message is forwarded without ending the session. Only failures to
 // publish the observation are returned.
-func (runtime *projectDebugRuntime) observeProcessMessage(project apiv2.ProjectObject, sessionID string, message dap.Message) error {
+// observeProcessMessage captures debug target identity while the adapter's report is current and returns the
+// status publication for the bridge's session publisher.
+func (runtime *projectDebugRuntime) observeProcessMessage(project apiv2.ProjectObject, sessionID string, message dap.Message) (func() error, error) {
 	var kind, event, command string
 	var success bool
 	_ = json.Unmarshal(message["type"], &kind)
@@ -93,17 +93,17 @@ func (runtime *projectDebugRuntime) observeProcessMessage(project apiv2.ProjectO
 		_ = json.Unmarshal(message["command"], &command)
 		_ = json.Unmarshal(message["success"], &success)
 		if (command != "launch" && command != "attach") || !success {
-			return nil
+			return nil, nil
 		}
 		// A launch without a usable target registration is reported as unconfirmed tracking.
-		return runtime.publishProcess(project, sessionID, nil)
+		return func() error { return runtime.publishProcess(project, sessionID, nil) }, nil
 	}
 	if kind != "event" {
-		return nil
+		return nil, nil
 	}
 	_ = json.Unmarshal(message["event"], &event)
 	if event != "process" {
-		return nil
+		return nil, nil
 	}
 	var body struct {
 		Name        string `json:"name"`
@@ -114,11 +114,11 @@ func (runtime *projectDebugRuntime) observeProcessMessage(project apiv2.ProjectO
 	if decodeErr := json.Unmarshal(message["body"], &body); decodeErr != nil {
 		runtime.log.Info("Ignoring a DAP process event that could not be decoded; the debug target is not tracked",
 			"Project", project.NamespacedName(), "Session", sessionID, "Error", decodeErr.Error())
-		return nil
+		return nil, nil
 	}
 	id, idErr := randdata.MakeRandomString(16)
 	if idErr != nil {
-		return fmt.Errorf("create process registration identity: %w", idErr)
+		return nil, fmt.Errorf("create process registration identity: %w", idErr)
 	}
 	entry := &apiv2.ProjectDebugProcessStatus{ID: string(id), Name: body.Name, PID: body.PID}
 	entry.Attached = body.StartMethod == "attach" || body.StartMethod == "attachForSuspendedLaunch"
@@ -147,17 +147,12 @@ func (runtime *projectDebugRuntime) observeProcessMessage(project apiv2.ProjectO
 	if entry.TrackingError != "" {
 		runtime.log.Info("Debug target tracking is unconfirmed", "Project", project.NamespacedName(), "Session", sessionID, "Reason", entry.TrackingError)
 	}
-	return runtime.publishProcess(project, sessionID, entry)
+	return func() error { return runtime.publishProcess(project, sessionID, entry) }, nil
 }
 
 func (runtime *projectDebugRuntime) publishProcess(project apiv2.ProjectObject, sessionID string, entry *apiv2.ProjectDebugProcessStatus) error {
 	ctx, cancel := process.WithDetachedStopTimeout(runtime.ctx)
 	defer cancel()
-	return resiliency.RetryExponential(ctx, func() error {
-		_, updateErr := runtime.writer.registerProcess(ctx, project.NamespacedName(), project.GetUID(), sessionID, entry)
-		if apierrors.IsNotFound(updateErr) || apierrors.IsConflict(updateErr) || apierrors.IsForbidden(updateErr) {
-			return resiliency.Permanent(updateErr)
-		}
-		return updateErr
-	})
+	_, updateErr := runtime.writer.registerProcess(ctx, project.NamespacedName(), project.GetUID(), sessionID, entry)
+	return updateErr
 }

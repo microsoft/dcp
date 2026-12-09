@@ -6,6 +6,7 @@
 package projectdebug
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os/exec"
@@ -17,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/dap"
@@ -124,14 +126,16 @@ func TestProjectDebugRegistrationFailurePreservesTargets(t *testing.T) {
 			var message dap.Message
 			require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf(
 				`{"type":"event","event":"process","body":{"systemProcessId":%d,"startMethod":%q}}`, handle.Pid, method)), &message))
-			require.True(t, apierrors.IsConflict(debugRuntime.observeProcessMessage(project, session.ID, message)))
+			publication, observationErr := debugRuntime.observeProcessMessage(project, session.ID, message)
+			require.NoError(t, observationErr)
+			require.True(t, apierrors.IsConflict(publication()))
 			require.NoError(t, executor.CheckProcessRunning(handle))
 		})
 	}
 }
 
-// Verifies that process events capture all local targets before forwarding, deduplicate repeated
-// events and retain unconfirmed remote/missing identities without failing a live debug session.
+// Verifies that process events capture all local targets before forwarding, publish them to session status,
+// deduplicate repeated events and retain unconfirmed remote/missing identities without failing a live debug session.
 func TestProjectDebugServingProcessEvents(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -152,8 +156,17 @@ func TestProjectDebugServingProcessEvents(t *testing.T) {
 	}))
 	_, _, launchReadErr := connection.ReadMessage()
 	require.NoError(t, launchReadErr)
-	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
-	require.True(t, project.GetProjectStatus().Debug.Sessions[0].ProcessTrackingUnconfirmed)
+	// Status publication is asynchronous to forwarding.
+	waitSession := func(ready func(apiv2.ProjectDebugSessionStatus) bool) {
+		t.Helper()
+		require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
+			if getErr := apiClient.Get(pollCtx, project.NamespacedName(), project); getErr != nil {
+				return false, getErr
+			}
+			return ready(project.GetProjectStatus().Debug.Sessions[0]), nil
+		}))
+	}
+	waitSession(func(session apiv2.ProjectDebugSessionStatus) bool { return session.ProcessTrackingUnconfirmed })
 	var handles []process.ProcessHandle
 	for range 2 {
 		handle, wait, startErr := executor.TestProcessExecutor.StartProcess(ctx, exec.Command("reported-target"), nil, 0, nil)
@@ -169,15 +182,13 @@ func TestProjectDebugServingProcessEvents(t *testing.T) {
 		require.NoError(t, readErr)
 	}
 	sendEvent(fmt.Sprintf(`{"name":"first","systemProcessId":%d}`, handles[0].Pid))
-	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
-	require.False(t, project.GetProjectStatus().Debug.Sessions[0].ProcessTrackingUnconfirmed)
+	waitSession(func(session apiv2.ProjectDebugSessionStatus) bool { return !session.ProcessTrackingUnconfirmed })
 	sendEvent(fmt.Sprintf(`{"name":"duplicate","systemProcessId":%d}`, handles[0].Pid))
 	sendEvent(fmt.Sprintf(`{"name":"fork","systemProcessId":%d}`, handles[1].Pid))
 	sendEvent(`{"name":"remote","systemProcessId":999,"isLocalProcess":false}`)
 	sendEvent(`{"name":"unknown"}`)
 	sendEvent(`{"name":"unavailable","systemProcessId":999}`)
-	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
-	require.Len(t, project.GetProjectStatus().Debug.Sessions[0].Processes, 5)
+	waitSession(func(session apiv2.ProjectDebugSessionStatus) bool { return len(session.Processes) == 5 })
 	require.Equal(t, apiv2.ProjectDebugPhaseRunning, project.GetProjectStatus().Debug.Sessions[0].Phase)
 	require.True(t, project.GetProjectStatus().Debug.Sessions[0].ProcessTrackingUnconfirmed)
 	require.WithinDuration(t, handles[0].IdentityTime, project.GetProjectStatus().Debug.Sessions[0].Processes[0].IdentityTimestamp.Time, time.Microsecond)
@@ -201,8 +212,9 @@ func TestProjectDebugIgnoresMalformedProcessMessages(t *testing.T) {
 	} {
 		var message dap.Message
 		require.NoError(t, json.Unmarshal([]byte(payload), &message))
-		// The runtime has no status storage, so any attempt to publish an observation would fail.
 		debugRuntime := &projectDebugRuntime{}
-		require.NoError(t, debugRuntime.observeProcessMessage(&apiv2.ProjectProcess{}, "session", message), payload)
+		publication, observationErr := debugRuntime.observeProcessMessage(&apiv2.ProjectProcess{}, "session", message)
+		require.NoError(t, observationErr, payload)
+		require.Nil(t, publication, payload)
 	}
 }

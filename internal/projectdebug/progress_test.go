@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
@@ -62,7 +63,7 @@ func TestProjectDebugSessionProgressOwnership(t *testing.T) {
 	_, disconnectErr := writer.updateProgress(ctx, project.NamespacedName(), project.UID, session.ID, progress)
 	require.NoError(t, disconnectErr)
 	session.Phase, session.FinishedAt = apiv2.ProjectDebugPhaseExited, metav1.NowMicro()
-	session.Conditions = debugConditions("SessionClosed", "Session closed.", false, project.Generation)
+	apimeta.SetStatusCondition(&session.Conditions, debugCondition("SessionClosed", "Session closed.", false, project.Generation))
 	completed, completionErr := writer.update(ctx, project.NamespacedName(), project.UID, nil, session)
 	require.NoError(t, completionErr)
 	require.Equal(t, progress, completed.GetProjectStatus().Debug.Sessions[0].Progress)
@@ -104,4 +105,51 @@ func TestProjectDebugSessionReadyFromInitializedOrLaunchSuccess(t *testing.T) {
 			require.Equal(t, testCase.reason, session.Conditions[0].Reason)
 		})
 	}
+}
+
+// Verifies that debug session progress and session writes keep the Ready condition's transition time while
+// readiness is unchanged, and advance it when readiness changes.
+func TestProjectDebugSessionConditionTransitionTime(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, 0)
+	defer cancel()
+	apiClient, writer := startProjectDebugStatusServer(t, ctx)
+	project := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "condition-transition"},
+		Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Process: apiv2.ProjectProcessTemplate{
+			LogicalProcessConfig: apiv2.LogicalProcessConfig{ExecutablePath: "unused"},
+		}, DebugAdapter: &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}
+	require.NoError(t, apiClient.Create(ctx, project))
+	readySince := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+	session := &apiv2.ProjectDebugSessionStatus{ID: "session", Phase: apiv2.ProjectDebugPhaseRunning}
+	condition := debugCondition("LaunchSucceeded", "Ready.", true, project.Generation)
+	condition.LastTransitionTime = readySince
+	session.Conditions = []metav1.Condition{condition}
+	_, registerErr := writer.update(ctx, project.NamespacedName(), project.UID, nil, session)
+	require.NoError(t, registerErr)
+	readyCondition := func(resource apiv2.ProjectObject) metav1.Condition {
+		t.Helper()
+		found := apimeta.FindStatusCondition(resource.GetProjectStatus().Debug.Sessions[0].Conditions, string(apiv2.ConditionReady))
+		require.NotNil(t, found)
+		return *found
+	}
+
+	progress := &apiv2.ProjectDebugSessionProgress{Phase: apiv2.ProjectDebugConnectionConnected,
+		StreamsConnected: true, InitializeRequested: true, AdapterInitialized: true}
+	initialized, progressErr := writer.updateProgress(ctx, project.NamespacedName(), project.UID, session.ID, progress)
+	require.NoError(t, progressErr)
+	require.Equal(t, "DAPInitialized", readyCondition(initialized).Reason)
+	require.True(t, readyCondition(initialized).LastTransitionTime.Time.Equal(readySince.Time))
+
+	// A session write whose own condition is not ready still resolves to ready from the stored progress.
+	session.Conditions = nil
+	apimeta.SetStatusCondition(&session.Conditions, debugCondition("DAPInitializationPending", "Pending.", false, project.Generation))
+	rewritten, rewriteErr := writer.update(ctx, project.NamespacedName(), project.UID, nil, session)
+	require.NoError(t, rewriteErr)
+	require.Equal(t, metav1.ConditionTrue, readyCondition(rewritten).Status)
+	require.True(t, readyCondition(rewritten).LastTransitionTime.Time.Equal(readySince.Time))
+
+	progress.Phase = apiv2.ProjectDebugConnectionTerminating
+	terminating, terminatingErr := writer.updateProgress(ctx, project.NamespacedName(), project.UID, session.ID, progress)
+	require.NoError(t, terminatingErr)
+	require.Equal(t, metav1.ConditionFalse, readyCondition(terminating).Status)
+	require.True(t, readyCondition(terminating).LastTransitionTime.After(readySince.Time))
 }

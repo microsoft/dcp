@@ -49,7 +49,6 @@ import (
 	"github.com/microsoft/dcp/internal/dcpproc"
 	internaltest "github.com/microsoft/dcp/internal/testutil"
 	"github.com/microsoft/dcp/pkg/commonapi"
-	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/kubeconfig"
 	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
@@ -175,7 +174,7 @@ func TestProjectDebugServingDisconnectsSlowClient(t *testing.T) {
 					return false, nil
 				}
 				require.NotEmpty(t, session.Conditions)
-				require.Contains(t, session.Conditions[0].Message, usvc_io.ErrBufferFull.Error())
+				require.Contains(t, session.Conditions[0].Message, dap.ErrQueueOverflow.Error())
 				return true, nil
 			}))
 			select {
@@ -487,9 +486,7 @@ func TestProjectDebugServingParentStop(t *testing.T) {
 	require.NoError(t, connectErr)
 	defer connection.Close()
 	exchangeDebugBytes(t, ctx, connection)
-	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
-	project.GetProjectSpec().Stop = true
-	require.NoError(t, apiClient.Update(ctx, project))
+	require.NoError(t, apiClient.Patch(ctx, project, ctrlclient.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
 	_, _, readErr := connection.ReadMessage()
 	require.Error(t, readErr)
 	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
@@ -2004,14 +2001,19 @@ func TestProjectDebugServingContainerAdapters(t *testing.T) {
 			}))
 			_, _, eventErr := connection.ReadMessage()
 			require.NoError(t, eventErr)
-			require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+			// Process registrations are published asynchronously to forwarding.
+			require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
+				if getErr := apiClient.Get(pollCtx, project.NamespacedName(), project); getErr != nil {
+					return false, getErr
+				}
+				return len(project.GetProjectStatus().Debug.Sessions[0].Processes) != 0, nil
+			}))
 			target := project.GetProjectStatus().Debug.Sessions[0].Processes[0]
 			require.Equal(t, "container-id", target.ContainerID)
 			require.True(t, target.IdentityTimestamp.IsZero())
 			require.NotEmpty(t, target.TrackingError)
 			if scenario == "stdio" {
-				project.GetProjectSpec().Stop = true
-				require.NoError(t, apiClient.Update(ctx, project))
+				require.NoError(t, apiClient.Patch(ctx, project, ctrlclient.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
 			} else if scenario == "replace-live" {
 				require.NoError(t, apiClient.Status().Patch(ctx, project, ctrlclient.RawPatch(types.MergePatchType,
 					[]byte(`{"status":{"containerID":"replacement"}}`))))

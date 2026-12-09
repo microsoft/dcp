@@ -95,14 +95,15 @@ func TestBridgePublishesSessionObservations(t *testing.T) {
 }
 
 // Verifies that sessionTracker latches independently ordered DAP milestones, including only a successful
-// launch response, without request history, preserves debuggee exit separately, and does not reopen a terminating or disconnected stream.
+// launch response, without request history, preserves debuggee exit separately, does not reopen a terminating or
+// disconnected stream, and publishes only when the state changed.
 func TestSessionTracksMonotonicObservations(t *testing.T) {
 	t.Parallel()
 	var snapshots []SessionState
-	tracker := &sessionTracker{publish: func(state SessionState) error {
+	tracker := newSessionTracker(func(state SessionState) error {
 		snapshots = append(snapshots, state)
 		return nil
-	}}
+	})
 	require.NoError(t, tracker.update(func(state *SessionState) error {
 		state.Phase, state.StreamsConnected = ConnectionConnected, true
 		return nil
@@ -123,10 +124,12 @@ func TestSessionTracksMonotonicObservations(t *testing.T) {
 	require.NoError(t, tracker.message(AdapterToClient, Message{
 		"type": json.RawMessage(`"event"`), "event": json.RawMessage(`"process"`),
 	}))
+	require.NoError(t, tracker.publishPending())
 	snapshotCount := len(snapshots)
 	for sequence := int64(4); sequence < 20; sequence++ {
 		require.NoError(t, tracker.message(ClientToAdapter, testRequest(sequence, "initialize")))
 	}
+	require.NoError(t, tracker.publishPending())
 	require.Len(t, snapshots, snapshotCount)
 	require.True(t, tracker.state.LaunchRequested)
 	require.True(t, tracker.state.AttachRequested)
@@ -152,7 +155,9 @@ func TestSessionTracksMonotonicObservations(t *testing.T) {
 	require.Equal(t, "client closed", tracker.state.ClientDisconnectMessage)
 	require.NoError(t, tracker.disconnect(false, "bridge closed adapter"))
 	require.True(t, tracker.state.AdapterDisconnected)
+	require.NoError(t, tracker.publishPending())
 	require.True(t, snapshots[len(snapshots)-1].StreamsConnected)
+	require.True(t, snapshots[len(snapshots)-1].AdapterDisconnected)
 }
 
 // Verifies that sessionTracker records exit codes from DAP exited events, keeps the bit pattern of unsigned
@@ -172,7 +177,7 @@ func TestSessionRecordsExitedEventExitCodes(t *testing.T) {
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			t.Parallel()
-			tracker := &sessionTracker{publish: func(SessionState) error { return nil }}
+			tracker := newSessionTracker(func(SessionState) error { return nil })
 			require.NoError(t, tracker.message(AdapterToClient, Message{
 				"type": json.RawMessage(`"event"`), "event": json.RawMessage(`"exited"`), "body": json.RawMessage(testCase.body),
 			}))
@@ -199,6 +204,7 @@ func TestBridgeAdmissionRejectsRequestWithoutForwarding(t *testing.T) {
 	client := &testTransport{Conn: clientPeer, reader: bufio.NewReader(clientPeer)}
 	adapter := &testTransport{Conn: adapterPeer, reader: bufio.NewReader(adapterPeer)}
 	var snapshots []SessionState
+	rejectionPublished := make(chan struct{}, 1)
 	done := make(chan error, 1)
 	go func() {
 		done <- Bridge(ctx,
@@ -206,6 +212,12 @@ func TestBridgeAdmissionRejectsRequestWithoutForwarding(t *testing.T) {
 			&testTransport{Conn: adapterBridge, reader: bufio.NewReader(adapterBridge)}, nil, nil, time.Second, nil,
 			func(state SessionState) error {
 				snapshots = append(snapshots, state)
+				if state.Message != "" {
+					select {
+					case rejectionPublished <- struct{}{}:
+					default:
+					}
+				}
 				return nil
 			}, func(request Message) error {
 				if request.text("command") == "launch" {
@@ -222,6 +234,12 @@ func TestBridgeAdmissionRejectsRequestWithoutForwarding(t *testing.T) {
 	require.EqualValues(t, 71, rejected.number("request_seq"))
 	require.JSONEq(t, "false", string(rejected["success"]))
 	require.Equal(t, "launch is not permitted", rejected.text("message"))
+	// Status publication coalesces snapshots, so wait for the rejection before a later request clears its message.
+	select {
+	case <-rejectionPublished:
+	case <-ctx.Done():
+		t.Fatal("rejection was not published")
+	}
 
 	require.NoError(t, client.WriteMessage(testRequest(72, "attach")))
 	forwarded, forwardedErr := adapter.ReadMessage()

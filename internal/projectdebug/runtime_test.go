@@ -19,6 +19,8 @@ import (
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apiserver/pkg/registry/rest"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/dap"
@@ -187,11 +189,13 @@ func TestProjectDebugAcquireRefusesWaiterWhenReleaseFencesProvider(t *testing.T)
 			Spec: apiv2.ProjectContainerSpec{DebugAdapter: &apiv2.ContainerDebugAdapterConfig{
 				DebugAdapterConfig: apiv2.DebugAdapterConfig{Mode: apiv2.DebugAdapterModeTCPConnect}}},
 			Status: apiv2.ProjectContainerStatus{ContainerID: "container"}}
-		// Without status storage the termination outcome cannot be published, so the release keeps stopping until the
-		// publish gives up and then fences the provider.
-		debugRuntime := newProjectDebugRuntime(ctx, executor, &projectDebugStatusWriter{prototype: project}, logr.Discard())
+		// The release keeps stopping while publication of the termination outcome is blocked, then fences the provider
+		// once the publication fails.
+		storage := &blockedStatusStorage{prototype: project, release: make(chan struct{})}
+		debugRuntime := newProjectDebugRuntime(ctx, executor, &projectDebugStatusWriter{prototype: project, storage: storage}, logr.Discard())
 		execution := &projectDebugExecution{runtime: debugRuntime, containerID: "container", done: make(chan struct{}),
-			cancel: func() {}, status: apiv2.ProjectDebugExecutionStatus{Phase: apiv2.ProjectDebugPhaseRunning}}
+			projectName: project.NamespacedName(), projectUID: project.UID,
+			cancel: func() {}, status: apiv2.ProjectDebugExecutionStatus{ID: "execution", Phase: apiv2.ProjectDebugPhaseRunning}}
 		// The attachment ended without confirming the adapter's exit.
 		close(execution.done)
 		provider := &projectDebugProvider{ready: make(chan struct{}), stopped: make(chan struct{}),
@@ -213,12 +217,35 @@ func TestProjectDebugAcquireRefusesWaiterWhenReleaseFencesProvider(t *testing.T)
 			_, _, _, acquireErr := debugRuntime.acquire(acquireCtx, project)
 			acquired <- acquireErr
 		}()
+		synctest.Wait()
+		close(storage.release)
 		require.ErrorContains(test, <-released, "termination is unconfirmed")
 		acquireErr := <-acquired
 		require.True(test, apierrors.IsConflict(acquireErr), "%v", acquireErr)
 		require.ErrorContains(test, acquireErr, "recreate the Project")
 		require.Less(test, time.Since(started), time.Minute)
 	})
+}
+
+// blockedStatusStorage holds status updates until release is closed, then fails them.
+type blockedStatusStorage struct {
+	prototype apiv2.ProjectObject
+	release   chan struct{}
+}
+
+func (storage *blockedStatusStorage) New() runtime.Object {
+	return storage.prototype.DeepCopyObject()
+}
+
+func (storage *blockedStatusStorage) Update(ctx context.Context, _ string, _ rest.UpdatedObjectInfo,
+	_ rest.ValidateObjectFunc, _ rest.ValidateObjectUpdateFunc, _ bool, _ *metav1.UpdateOptions,
+) (runtime.Object, bool, error) {
+	select {
+	case <-storage.release:
+		return nil, false, errors.New("status storage is unavailable")
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
 }
 
 // disposalObservingExecutor records when its executor is disposed.

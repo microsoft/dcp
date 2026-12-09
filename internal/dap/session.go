@@ -11,6 +11,7 @@ import (
 	"math"
 	"sync"
 
+	"github.com/microsoft/dcp/pkg/concurrency"
 	"github.com/microsoft/dcp/pkg/process"
 )
 
@@ -45,10 +46,20 @@ type SessionState struct {
 	Message                  string
 }
 
+// sessionTracker records session state for forwarding goroutines and publishes it from a single publisher
+// goroutine, so forwarding never waits on status writes. State snapshots coalesce to the latest state,
+// while observation publications are delivered in the order they were queued.
 type sessionTracker struct {
-	mu      sync.Mutex
-	state   SessionState
-	publish func(SessionState) error
+	mu           sync.Mutex
+	state        SessionState
+	stateChanged bool
+	publications []func() error
+	pending      *concurrency.AutoResetEvent
+	publish      func(SessionState) error
+}
+
+func newSessionTracker(publish func(SessionState) error) *sessionTracker {
+	return &sessionTracker{pending: concurrency.NewAutoResetEvent(false), publish: publish}
 }
 
 func (tracker *sessionTracker) update(change func(*SessionState) error) error {
@@ -58,15 +69,58 @@ func (tracker *sessionTracker) update(change func(*SessionState) error) error {
 	if updateErr := change(&tracker.state); updateErr != nil {
 		return updateErr
 	}
-	if tracker.state == previous || tracker.publish == nil {
+	if tracker.state != previous {
+		tracker.stateChanged = true
+		tracker.pending.Set()
+	}
+	return nil
+}
+
+// enqueuePublication queues an observation publication for the publisher goroutine.
+func (tracker *sessionTracker) enqueuePublication(publication func() error) {
+	tracker.mu.Lock()
+	tracker.publications = append(tracker.publications, publication)
+	tracker.mu.Unlock()
+	tracker.pending.Set()
+}
+
+// publishPending delivers queued observation publications in order, followed by the latest state snapshot.
+func (tracker *sessionTracker) publishPending() error {
+	tracker.mu.Lock()
+	publications := tracker.publications
+	tracker.publications = nil
+	stateChanged := tracker.stateChanged
+	tracker.stateChanged = false
+	snapshot := tracker.state
+	tracker.mu.Unlock()
+	for _, publication := range publications {
+		if publicationErr := publication(); publicationErr != nil {
+			return publicationErr
+		}
+	}
+	if !stateChanged || tracker.publish == nil {
 		return nil
 	}
-	snapshot := tracker.state
 	if snapshot.DebuggeeExitCode != nil {
 		code := *snapshot.DebuggeeExitCode
 		snapshot.DebuggeeExitCode = &code
 	}
 	return tracker.publish(snapshot)
+}
+
+// runPublisher publishes pending changes until stop is closed or a publication fails.
+// Changes made after stop are published by a final publishPending call.
+func (tracker *sessionTracker) runPublisher(stop <-chan struct{}) error {
+	for {
+		select {
+		case <-tracker.pending.Wait():
+			if publishErr := tracker.publishPending(); publishErr != nil {
+				return publishErr
+			}
+		case <-stop:
+			return nil
+		}
+	}
 }
 
 func (tracker *sessionTracker) message(direction Direction, message Message) error {

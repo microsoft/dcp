@@ -292,7 +292,7 @@ func TestProjectDebugCompletionDoesNotWaitForForwarding(t *testing.T) {
 					}()
 					select {
 					case bridgeErr := <-completed:
-						require.ErrorIs(t, bridgeErr, usvc_io.ErrBufferFull)
+						require.ErrorIs(t, bridgeErr, dap.ErrQueueOverflow)
 					case <-ctx.Done():
 						t.Fatal("overflow did not release blocked forwarding")
 					}

@@ -14,6 +14,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/microsoft/dcp/pkg/concurrency"
+	"github.com/microsoft/dcp/pkg/container"
 )
 
 // ErrShutdownRequested requests bounded protocol shutdown instead of immediate transport teardown.
@@ -40,30 +43,60 @@ type requestIdentity struct {
 	local    bool
 }
 
-// messageWriter assigns wire sequences under the same lock that serializes complete writes.
+// maxQueuedBytes allows eight maximum-sized DAP messages to wait for a slow peer before the session fails.
+const maxQueuedBytes = 8 * MaxFramedMessageSize
+
+// outputDrainTimeout bounds delivery of final messages once forwarding has ended.
+const outputDrainTimeout = 2 * time.Second
+
+// ErrQueueOverflow reports that messages waiting for a peer that stopped reading exceeded the queue bound.
+var ErrQueueOverflow = errors.New("DAP messages queued for a stalled peer exceeded the size limit")
+var errWriterClosed = errors.New("DAP message writer is closed")
+
+type queuedMessage struct {
+	message Message
+	size    int
+}
+
+// messageWriter delivers messages to one peer in sequence order. Senders assign wire sequences and enqueue
+// messages under the same lock, so queue order matches sequence order; a single writer goroutine (run) performs
+// transport I/O without holding the lock.
 type messageWriter struct {
-	transport Transport
-	writeMu   sync.Mutex
-	sequence  int64
-	mapMu     sync.Mutex
-	requests  map[int64]requestIdentity
-	shutdown  bool
+	transport   Transport
+	mu          sync.Mutex
+	sequence    int64
+	requests    map[int64]requestIdentity
+	shutdown    bool
+	queue       *container.RingBuffer[queuedMessage]
+	queuedBytes int
+	inputClosed bool
+	failure     error
+	pending     *concurrency.AutoResetEvent
 }
 
 func newMessageWriter(transport Transport) *messageWriter {
-	return &messageWriter{transport: transport, requests: make(map[int64]requestIdentity)}
+	return &messageWriter{
+		transport: transport, requests: make(map[int64]requestIdentity),
+		queue: container.NewRingBuffer[queuedMessage](), pending: concurrency.NewAutoResetEvent(false),
+	}
 }
 
 // discardsRequests reports whether a forwarded disconnect has stopped request forwarding.
 func (writer *messageWriter) discardsRequests() bool {
-	writer.writeMu.Lock()
-	defer writer.writeMu.Unlock()
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
 	return writer.shutdown
 }
 
 func (writer *messageWriter) send(message Message, local bool) error {
-	writer.writeMu.Lock()
-	defer writer.writeMu.Unlock()
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
+	if writer.failure != nil {
+		return writer.failure
+	}
+	if writer.inputClosed {
+		return errWriterClosed
+	}
 	if message.text("type") == "request" {
 		if writer.shutdown {
 			return nil
@@ -98,21 +131,66 @@ func (writer *messageWriter) send(message Message, local bool) error {
 			writer.shutdown = true
 		}
 	}
+	size := 0
+	for field, value := range message {
+		size += len(field) + len(value)
+	}
+	if writer.queuedBytes+size > maxQueuedBytes {
+		return ErrQueueOverflow
+	}
+	if message.text("type") == "request" && len(writer.requests) >= 4096 {
+		return fmt.Errorf("too many outstanding DAP requests")
+	}
 	writer.sequence++
 	original := message.number("seq")
 	message.setNumber("seq", writer.sequence)
 	if message.text("type") == "request" {
-		writer.mapMu.Lock()
-		if len(writer.requests) >= 4096 {
-			writer.mapMu.Unlock()
-			return fmt.Errorf("too many outstanding DAP requests")
-		}
 		writer.requests[writer.sequence] = requestIdentity{original: original, local: local}
-		writer.mapMu.Unlock()
 	}
-	return writer.transport.WriteMessage(message)
+	writer.queue.Push(queuedMessage{message: message, size: size})
+	writer.queuedBytes += size
+	writer.pending.Set()
+	return nil
 }
 
+// closeInput stops accepting messages; run returns after writing those already queued.
+func (writer *messageWriter) closeInput() {
+	writer.mu.Lock()
+	writer.inputClosed = true
+	writer.mu.Unlock()
+	writer.pending.Set()
+}
+
+// run writes queued messages in order until input is closed and the queue is empty, or a write fails.
+// Closing the transport releases a blocked write.
+func (writer *messageWriter) run() error {
+	for {
+		writer.mu.Lock()
+		next, found := writer.queue.Pop()
+		if found {
+			writer.queuedBytes -= next.size
+		}
+		inputClosed := writer.inputClosed
+		writer.mu.Unlock()
+		if !found {
+			if inputClosed {
+				return nil
+			}
+			<-writer.pending.Wait()
+			continue
+		}
+		if writeErr := writer.transport.WriteMessage(next.message); writeErr != nil {
+			writer.mu.Lock()
+			writer.failure = writeErr
+			writer.queue = container.NewRingBuffer[queuedMessage]()
+			writer.queuedBytes = 0
+			writer.mu.Unlock()
+			return writeErr
+		}
+	}
+}
+
+// remapRequestID requires the caller to hold writer.mu.
 func (writer *messageWriter) remapRequestID(message Message, field string, toWire bool) error {
 	if len(message[field]) == 0 {
 		return nil
@@ -130,7 +208,6 @@ func (writer *messageWriter) remapRequestID(message Message, field string, toWir
 			return fmt.Errorf("invalid DAP %s requestId", field)
 		}
 		mapped := int64(0)
-		writer.mapMu.Lock()
 		if toWire {
 			for sequence, identity := range writer.requests {
 				if !identity.local && identity.original == reference {
@@ -141,7 +218,6 @@ func (writer *messageWriter) remapRequestID(message Message, field string, toWir
 		} else if identity, found := writer.requests[reference]; found && !identity.local {
 			mapped = identity.original
 		}
-		writer.mapMu.Unlock()
 		if mapped != 0 {
 			properties["requestId"] = json.RawMessage(fmt.Sprint(mapped))
 		} else {
@@ -158,6 +234,8 @@ func (writer *messageWriter) remapRequestID(message Message, field string, toWir
 }
 
 func (writer *messageWriter) remap(message Message) (bool, bool, error) {
+	writer.mu.Lock()
+	defer writer.mu.Unlock()
 	if message.text("type") == "event" && message.text("event") == "progressStart" {
 		return true, false, writer.remapRequestID(message, "body", false)
 	}
@@ -165,10 +243,8 @@ func (writer *messageWriter) remap(message Message) (bool, bool, error) {
 		return true, false, nil
 	}
 	wire := message.number("request_seq")
-	writer.mapMu.Lock()
 	identity, found := writer.requests[wire]
 	delete(writer.requests, wire)
-	writer.mapMu.Unlock()
 	if found {
 		if identity.local {
 			var success bool
@@ -199,13 +275,15 @@ type bridgeSession struct {
 	client, adapter        Transport
 	toAdapter, toClient    *messageWriter
 	tracker                *sessionTracker
-	observe                func(Direction, Message) error
+	observe                func(Direction, Message) (func() error, error)
 	admit                  func(Message) error
 	results                chan bridgeResult
-	workers                sync.WaitGroup
 	disconnectAcknowledged atomic.Bool
 	drainTimer             *time.Timer
 	drainExpired           chan struct{}
+	stopPublishing         chan struct{}
+	// Completion of each worker goroutine, waited on individually so close can release peers in dependency order.
+	clientReaderDone, adapterReaderDone, clientWriterDone, adapterWriterDone, publisherDone chan struct{}
 }
 
 // Bridge forwards DAP while preserving extension payloads and request correlation in both directions.
@@ -216,44 +294,86 @@ type bridgeSession struct {
 // Client closure after the adapter acknowledges a client disconnect completes normally; earlier client loss fails.
 // Execution exit or upstream read completion starts a bounded final-output drain.
 // It never synthesizes application exit or terminated events.
+// Messages wait for a slow peer in a bounded per-peer queue; exceeding the bound fails the session.
 // Observe runs before forwarding, after response correlation, and must be bounded and leave messages unchanged.
+// A publication it returns is delivered in order by the session publisher, off the forwarding path.
 // Private shutdown replies and uncorrelated responses are not observed.
-// ObserveState receives serialized snapshots only when connection state or DAP milestones change.
+// ObserveState receives serialized snapshots of the latest state after connection state or DAP milestones change;
+// intermediate states may be coalesced.
 // Admit, when set, runs for each client request before forwarding; a non-nil error is returned to the client as a
 // failed response carrying the error message, the request is not forwarded, and the session continues.
 func Bridge(ctx context.Context, client, adapter Transport, exited, readDone <-chan struct{}, grace time.Duration,
-	observe func(Direction, Message) error, observeState func(SessionState) error, admit func(Message) error,
-) (bridgeErr error) {
+	observe func(Direction, Message) (func() error, error), observeState func(SessionState) error, admit func(Message) error,
+) error {
 	session := &bridgeSession{
 		client: client, adapter: adapter,
 		toAdapter: newMessageWriter(adapter), toClient: newMessageWriter(client),
-		tracker: &sessionTracker{publish: observeState}, observe: observe, admit: admit,
-		results: make(chan bridgeResult, 2), drainExpired: make(chan struct{}),
+		tracker: newSessionTracker(observeState), observe: observe, admit: admit,
+		results: make(chan bridgeResult, 5), drainExpired: make(chan struct{}), stopPublishing: make(chan struct{}),
+		clientReaderDone: make(chan struct{}), adapterReaderDone: make(chan struct{}),
+		clientWriterDone: make(chan struct{}), adapterWriterDone: make(chan struct{}), publisherDone: make(chan struct{}),
 	}
-	defer func() {
-		bridgeErr = errors.Join(bridgeErr, session.close())
+	session.start()
+	runErr := session.run(ctx, exited, readDone, grace)
+	return errors.Join(runErr, session.close())
+}
+
+func (session *bridgeSession) start() {
+	go func() {
+		defer close(session.publisherDone)
+		if publishErr := session.tracker.runPublisher(session.stopPublishing); publishErr != nil {
+			session.results <- bridgeResult{endpoint: bridgeClient, progressErr: publishErr}
+		}
 	}()
+	go func() {
+		defer close(session.adapterWriterDone)
+		if writeErr := session.toAdapter.run(); writeErr != nil {
+			session.results <- bridgeResult{endpoint: bridgeAdapter, err: writeErr, progressErr: session.tracker.disconnect(false, writeErr.Error())}
+		}
+	}()
+	go func() {
+		defer close(session.clientWriterDone)
+		if writeErr := session.toClient.run(); writeErr != nil {
+			session.results <- bridgeResult{endpoint: bridgeClient, err: writeErr, progressErr: session.tracker.disconnect(true, writeErr.Error())}
+		}
+	}()
+	go func() {
+		defer close(session.clientReaderDone)
+		session.results <- session.forwardClientToAdapter()
+	}()
+	go func() {
+		defer close(session.adapterReaderDone)
+		session.results <- session.forwardAdapterToClient()
+	}()
+}
+
+func (session *bridgeSession) run(ctx context.Context, exited, readDone <-chan struct{}, grace time.Duration) error {
 	if connectedErr := session.tracker.update(func(state *SessionState) error {
 		state.Phase, state.StreamsConnected = ConnectionConnected, true
 		return nil
 	}); connectedErr != nil {
 		return connectedErr
 	}
-	session.workers.Add(2)
-	go func() {
-		defer session.workers.Done()
-		session.results <- session.forwardClientToAdapter()
-	}()
-	go func() {
-		defer session.workers.Done()
-		session.results <- session.forwardAdapterToClient()
-	}()
-
 	shutdownRequested, forwardingErr := session.forwardUntilShutdown(ctx, exited, readDone)
 	if forwardingErr != nil || !shutdownRequested {
 		return forwardingErr
 	}
 	return session.disconnectAndDrain(ctx, grace)
+}
+
+// observeMessage runs the observation callback and queues any publication it returns.
+func (session *bridgeSession) observeMessage(direction Direction, message Message) error {
+	if session.observe == nil {
+		return nil
+	}
+	publication, observationErr := session.observe(direction, message)
+	if observationErr != nil {
+		return observationErr
+	}
+	if publication != nil {
+		session.tracker.enqueuePublication(publication)
+	}
+	return nil
 }
 
 func (session *bridgeSession) forwardClientToAdapter() bridgeResult {
@@ -286,10 +406,8 @@ func (session *bridgeSession) forwardClientToAdapter() bridgeResult {
 			if progressErr := session.tracker.message(ClientToAdapter, message); progressErr != nil {
 				return bridgeResult{endpoint: bridgeClient, progressErr: progressErr}
 			}
-			if session.observe != nil {
-				if observationErr := session.observe(ClientToAdapter, message); observationErr != nil {
-					return bridgeResult{endpoint: bridgeClient, err: observationErr}
-				}
+			if observationErr := session.observeMessage(ClientToAdapter, message); observationErr != nil {
+				return bridgeResult{endpoint: bridgeClient, err: observationErr}
 			}
 		}
 		if writeErr := session.toAdapter.send(message, false); writeErr != nil {
@@ -345,10 +463,8 @@ func (session *bridgeSession) forwardAdapterToClient() bridgeResult {
 			if progressErr := session.tracker.message(AdapterToClient, message); progressErr != nil {
 				return bridgeResult{endpoint: bridgeAdapter, progressErr: progressErr}
 			}
-			if session.observe != nil {
-				if observationErr := session.observe(AdapterToClient, message); observationErr != nil {
-					return bridgeResult{endpoint: bridgeAdapter, err: observationErr}
-				}
+			if observationErr := session.observeMessage(AdapterToClient, message); observationErr != nil {
+				return bridgeResult{endpoint: bridgeAdapter, err: observationErr}
 			}
 		}
 		if matched && message.text("type") == "response" && message.text("command") == "disconnect" {
@@ -365,6 +481,9 @@ func (session *bridgeSession) forwardAdapterToClient() bridgeResult {
 func (session *bridgeSession) forwardingResult(completed bridgeResult) error {
 	if completed.progressErr != nil {
 		return errors.Join(completed.err, completed.progressErr)
+	}
+	if errors.Is(completed.err, ErrQueueOverflow) {
+		return completed.err
 	}
 	if completed.endpoint == bridgeClient {
 		if session.disconnectAcknowledged.Load() {
@@ -434,7 +553,7 @@ func (session *bridgeSession) forwardUntilShutdown(ctx context.Context, exited, 
 }
 
 func (session *bridgeSession) startOutputDrain() {
-	session.drainTimer = time.AfterFunc(2*time.Second, func() {
+	session.drainTimer = time.AfterFunc(outputDrainTimeout, func() {
 		close(session.drainExpired)
 		_ = session.client.Close()
 		_ = session.adapter.Close()
@@ -447,46 +566,50 @@ func (session *bridgeSession) disconnectAndDrain(ctx context.Context, grace time
 	defer graceCancel()
 	stopExpiry := context.AfterFunc(graceCtx, func() { _ = session.client.Close(); _ = session.adapter.Close() })
 	defer stopExpiry()
-	shutdownDone := make(chan struct{})
-	var shutdownErr error
-	go func() {
-		defer close(shutdownDone)
-		shutdownErr = session.toAdapter.send(Message{
-			"seq": json.RawMessage("1"), "type": json.RawMessage(`"request"`),
-			"command": json.RawMessage(`"disconnect"`), "arguments": json.RawMessage(`{}`),
-		}, true)
-	}()
-	defer func() { _ = session.adapter.Close(); <-shutdownDone }()
-	shutdownResult := shutdownDone
-	for {
-		select {
-		case <-shutdownResult:
-			shutdownResult = nil
-			if shutdownErr != nil {
-				if graceCtx.Err() != nil {
-					return fmt.Errorf("debug graceful shutdown timed out")
-				}
-				return fmt.Errorf("send debug disconnect: %w", shutdownErr)
-			}
-		case completed := <-session.results:
-			if graceCtx.Err() != nil {
-				return fmt.Errorf("debug graceful shutdown timed out")
-			}
-			return session.forwardingResult(completed)
-		case <-graceCtx.Done():
+	if sendErr := session.toAdapter.send(Message{
+		"seq": json.RawMessage("1"), "type": json.RawMessage(`"request"`),
+		"command": json.RawMessage(`"disconnect"`), "arguments": json.RawMessage(`{}`),
+	}, true); sendErr != nil {
+		return fmt.Errorf("send debug disconnect: %w", sendErr)
+	}
+	select {
+	case completed := <-session.results:
+		if graceCtx.Err() != nil {
 			return fmt.Errorf("debug graceful shutdown timed out")
 		}
+		return session.forwardingResult(completed)
+	case <-graceCtx.Done():
+		return fmt.Errorf("debug graceful shutdown timed out")
 	}
-
 }
 
+// close stops forwarding in dependency order: the adapter side stops first, messages already queued for the client
+// are delivered within the output drain bound, and only then is the client stream closed.
 func (session *bridgeSession) close() error {
 	if session.drainTimer != nil {
 		session.drainTimer.Stop()
 	}
-	_ = session.client.Close()
 	_ = session.adapter.Close()
-	session.workers.Wait()
-	return errors.Join(session.tracker.disconnect(true, "Stream closed by bridge."),
-		session.tracker.disconnect(false, "Stream closed by bridge."))
+	<-session.adapterReaderDone
+	var drainErr error
+	var flushExpired atomic.Bool
+	flushExpiry := time.AfterFunc(outputDrainTimeout, func() {
+		flushExpired.Store(true)
+		_ = session.client.Close()
+	})
+	session.toClient.closeInput()
+	<-session.clientWriterDone
+	flushExpiry.Stop()
+	if flushExpired.Load() {
+		drainErr = fmt.Errorf("debug adapter output drain timed out")
+	}
+	_ = session.client.Close()
+	<-session.clientReaderDone
+	session.toAdapter.closeInput()
+	<-session.adapterWriterDone
+	close(session.stopPublishing)
+	<-session.publisherDone
+	return errors.Join(drainErr, session.tracker.disconnect(true, "Stream closed by bridge."),
+		session.tracker.disconnect(false, "Stream closed by bridge."),
+		session.tracker.publishPending())
 }

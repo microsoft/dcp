@@ -38,7 +38,7 @@ func (transport *testTransport) WriteMessage(message Message) error {
 	return WriteMessage(transport, message)
 }
 
-func bridgeEndpoints(t *testing.T, ctx context.Context, grace time.Duration, observe func(Direction, Message) error, exitSignals ...<-chan struct{}) (*testTransport, *testTransport, <-chan error) {
+func bridgeEndpoints(t *testing.T, ctx context.Context, grace time.Duration, observe func(Direction, Message) (func() error, error), exitSignals ...<-chan struct{}) (*testTransport, *testTransport, <-chan error) {
 	t.Helper()
 	client, bridgeClient := net.Pipe()
 	adapter, bridgeAdapter := net.Pipe()
@@ -92,9 +92,9 @@ func TestBridgeObservesCorrelatedProtocolMessages(t *testing.T) {
 		request   int64
 	}
 	observed := make(chan observation, 8)
-	client, adapter, done := bridgeEndpoints(t, ctx, time.Second, func(direction Direction, message Message) error {
+	client, adapter, done := bridgeEndpoints(t, ctx, time.Second, func(direction Direction, message Message) (func() error, error) {
 		observed <- observation{direction, message.text("command"), message.number("seq"), message.number("request_seq")}
-		return nil
+		return nil, nil
 	})
 	for index, command := range []string{"initialize", "launch"} {
 		request := testRequest(int64(71+index), command)
@@ -140,24 +140,34 @@ func TestBridgeObservesCorrelatedProtocolMessages(t *testing.T) {
 	}
 }
 
-// Verifies that observation failures stop forwarding explicitly and release both transport workers.
+// Verifies that observation failures and failed observation publications stop forwarding explicitly
+// and release both transport workers.
 func TestBridgeObservationFailureClosesTransports(t *testing.T) {
 	t.Parallel()
-	for _, direction := range []Direction{ClientToAdapter, AdapterToClient} {
-		ctx, cancel := testutil.GetTestContext(t, time.Minute)
-		client, adapter, done := bridgeEndpoints(t, ctx, time.Second, func(origin Direction, _ Message) error {
-			if origin == direction {
-				return errors.New("injected observation failure")
+	for _, published := range []bool{false, true} {
+		for _, direction := range []Direction{ClientToAdapter, AdapterToClient} {
+			ctx, cancel := testutil.GetTestContext(t, time.Minute)
+			client, adapter, done := bridgeEndpoints(t, ctx, time.Second, func(origin Direction, _ Message) (func() error, error) {
+				if origin != direction {
+					return nil, nil
+				}
+				if published {
+					return func() error { return errors.New("injected publication failure") }, nil
+				}
+				return nil, errors.New("injected observation failure")
+			})
+			if direction == ClientToAdapter {
+				require.NoError(t, client.WriteMessage(testRequest(1, "initialize")))
+			} else {
+				require.NoError(t, adapter.WriteMessage(Message{"seq": json.RawMessage("1"), "type": json.RawMessage(`"event"`), "event": json.RawMessage(`"output"`)}))
 			}
-			return nil
-		})
-		if direction == ClientToAdapter {
-			require.NoError(t, client.WriteMessage(testRequest(1, "initialize")))
-		} else {
-			require.NoError(t, adapter.WriteMessage(Message{"seq": json.RawMessage("1"), "type": json.RawMessage(`"event"`), "event": json.RawMessage(`"output"`)}))
+			if published {
+				require.ErrorContains(t, <-done, "injected publication failure")
+			} else {
+				require.ErrorContains(t, <-done, "injected observation failure")
+			}
+			cancel()
 		}
-		require.ErrorContains(t, <-done, "injected observation failure")
-		cancel()
 	}
 }
 
@@ -438,11 +448,11 @@ func TestBridgeDiscardsRequestsAfterDisconnect(t *testing.T) {
 				done <- Bridge(ctx,
 					&testTransport{Conn: bridgeClient, reader: bufio.NewReader(bridgeClient)},
 					&testTransport{Conn: bridgeAdapter, reader: bufio.NewReader(bridgeAdapter)}, nil, nil, time.Second,
-					func(direction Direction, message Message) error {
+					func(direction Direction, message Message) (func() error, error) {
 						if direction == ClientToAdapter && isLate(message) {
 							lateHandled.Add(1)
 						}
-						return nil
+						return nil, nil
 					},
 					func(state SessionState) error {
 						stateMu.Lock()
@@ -760,4 +770,100 @@ func TestBridgeShutdownDuringPostExitDrainDeliversFinalEvents(t *testing.T) {
 		require.Equal(test, "exited", event.text("event"))
 		require.NoError(test, <-done)
 	})
+}
+
+// Verifies that Bridge keeps forwarding in both directions while a status publication is blocked, and publishes
+// the latest state once the publication completes.
+func TestBridgeForwardsWhilePublicationBlocks(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	client, bridgeClient := net.Pipe()
+	adapter, bridgeAdapter := net.Pipe()
+	for _, connection := range []net.Conn{client, bridgeClient, adapter, bridgeAdapter} {
+		defer connection.Close()
+	}
+	release := make(chan struct{})
+	var stateMu sync.Mutex
+	var lastState SessionState
+	done := make(chan error, 1)
+	go func() {
+		done <- Bridge(ctx,
+			&testTransport{Conn: bridgeClient, reader: bufio.NewReader(bridgeClient)},
+			&testTransport{Conn: bridgeAdapter, reader: bufio.NewReader(bridgeAdapter)}, nil, nil, time.Second, nil,
+			func(state SessionState) error {
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				stateMu.Lock()
+				lastState = state
+				stateMu.Unlock()
+				return nil
+			}, nil)
+	}()
+	clientTransport := &testTransport{Conn: client, reader: bufio.NewReader(client)}
+	adapterTransport := &testTransport{Conn: adapter, reader: bufio.NewReader(adapter)}
+	require.NoError(t, clientTransport.WriteMessage(testRequest(1, "initialize")))
+	forwarded, forwardErr := adapterTransport.ReadMessage()
+	require.NoError(t, forwardErr)
+	require.NoError(t, adapterTransport.WriteMessage(testResponse(1, forwarded.number("seq"), "initialize")))
+	response, responseErr := clientTransport.ReadMessage()
+	require.NoError(t, responseErr)
+	require.EqualValues(t, 1, response.number("request_seq"))
+	close(release)
+	require.NoError(t, adapterTransport.Close())
+	require.NoError(t, <-done)
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	require.True(t, lastState.InitializeRequested)
+	require.True(t, lastState.AdapterDisconnected)
+}
+
+// Verifies that Bridge delivers adapter messages queued for the client before closing the client stream after
+// the adapter ends, even when the client starts reading only after the adapter has closed.
+func TestBridgeDeliversQueuedClientMessagesAfterAdapterEnds(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	client, adapter, done := bridgeEndpoints(t, ctx, time.Second, nil)
+	for sequence := int64(1); sequence <= 3; sequence++ {
+		event := Message{"type": json.RawMessage(`"event"`), "event": json.RawMessage(`"output"`)}
+		event.setNumber("seq", sequence)
+		require.NoError(t, adapter.WriteMessage(event))
+	}
+	require.NoError(t, adapter.Close())
+	for sequence := int64(1); sequence <= 3; sequence++ {
+		event, readErr := client.ReadMessage()
+		require.NoError(t, readErr)
+		require.EqualValues(t, sequence, event.number("seq"))
+	}
+	_, eofErr := client.ReadMessage()
+	require.ErrorIs(t, eofErr, io.EOF)
+	require.NoError(t, <-done)
+}
+
+// Verifies that Bridge fails the session instead of buffering without limit when the client stops reading.
+func TestBridgeFailsWhenClientQueueOverflows(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	_, adapter, done := bridgeEndpoints(t, ctx, time.Second, nil)
+	output, encodeErr := json.Marshal(strings.Repeat("x", 7*1024*1024))
+	require.NoError(t, encodeErr)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for sequence := int64(1); sequence <= int64(maxQueuedBytes/len(output))+2; sequence++ {
+			event := Message{"type": json.RawMessage(`"event"`), "event": json.RawMessage(`"output"`),
+				"body": json.RawMessage(`{"output":` + string(output) + `}`)}
+			event.setNumber("seq", sequence)
+			if adapter.WriteMessage(event) != nil {
+				return
+			}
+		}
+	}()
+	require.ErrorIs(t, <-done, ErrQueueOverflow)
+	<-writerDone
 }
