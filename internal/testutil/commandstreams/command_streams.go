@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -39,8 +40,30 @@ type commandStreamExecutor struct {
 	deadline  time.Time
 }
 
-// VerifyTarCopy checks owned-pipe stdin transfer, early-exit teardown, copy arguments, and transfer deadlines without invoking a container runtime.
-func VerifyTarCopy(t *testing.T, prefix []string, run func(context.Context, process.Executor, io.Reader) error) {
+type trackedArchive struct {
+	inner   io.ReadCloser
+	closed  atomic.Bool
+	inRead  atomic.Int32
+	onRead  func()
+}
+
+func (archive *trackedArchive) Read(p []byte) (int, error) {
+	archive.inRead.Add(1)
+	defer archive.inRead.Add(-1)
+	if archive.onRead != nil {
+		archive.onRead()
+	}
+	return archive.inner.Read(p)
+}
+
+func (archive *trackedArchive) Close() error {
+	archive.closed.Store(true)
+	return archive.inner.Close()
+}
+
+// VerifyTarCopy checks owned-pipe stdin transfer, early-exit teardown, archive close ownership,
+// copy arguments, and transfer deadlines without invoking a container runtime.
+func VerifyTarCopy(t *testing.T, prefix []string, run func(context.Context, process.Executor, io.ReadCloser) error) {
 	t.Helper()
 	for _, name := range []string{"copy", "launch-failure", "caller-deadline", "early-exit-blocked-reader"} {
 		t.Run(name, func(t *testing.T) {
@@ -61,25 +84,39 @@ func VerifyTarCopy(t *testing.T, prefix []string, run func(context.Context, proc
 			defer owner.Dispose()
 			arguments := []string{"--echo-stdio"}
 			if name == "early-exit-blocked-reader" {
-				arguments = []string{"--exit-code", "1"}
+				arguments = []string{"--delay", "1ms", "--exit-code", "1"}
 			}
 			executor := &commandStreamExecutor{Executor: owner, tool: tool, arguments: arguments, fail: name == "launch-failure"}
-			var archive io.Reader = bytes.NewReader([]byte("tar archive payload"))
+			var returned atomic.Bool
+			var readAfterReturn atomic.Bool
+			archive := &trackedArchive{
+				inner: io.NopCloser(bytes.NewReader([]byte("tar archive payload"))),
+				onRead: func() {
+					if returned.Load() {
+						readAfterReturn.Store(true)
+					}
+				},
+			}
 			var pipeWriter *io.PipeWriter
 			if name == "early-exit-blocked-reader" {
 				var pipeReader *io.PipeReader
 				pipeReader, pipeWriter = io.Pipe()
-				defer func() { _ = pipeWriter.Close(); _ = pipeReader.Close() }()
-				archive = pipeReader
+				defer func() { _ = pipeWriter.Close() }()
+				archive.inner = pipeReader
 			}
 			before := time.Now()
 			copyErr := run(ctx, executor, archive)
+			returned.Store(true)
+			require.True(t, archive.closed.Load(), "CopyFiles must close Archive before returning")
+			require.Zero(t, archive.inRead.Load(), "CopyFiles must join its archive copy goroutine before returning")
+			require.False(t, readAfterReturn.Load(), "CopyFiles must not read Archive after returning")
 			switch name {
 			case "launch-failure":
 				require.ErrorContains(t, copyErr, "injected exec start failure")
 			case "early-exit-blocked-reader":
 				require.ErrorContains(t, copyErr, "non-zero exit code 1")
-				require.NoError(t, pipeWriter.Close())
+				_, writeErr := pipeWriter.Write([]byte("late"))
+				require.ErrorIs(t, writeErr, io.ErrClosedPipe)
 			default:
 				require.NoError(t, copyErr)
 				require.NotNil(t, executor.stdout)

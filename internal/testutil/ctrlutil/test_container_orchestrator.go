@@ -3117,7 +3117,13 @@ func (to *TestContainerOrchestrator) CopyFilesCallCount(name string) int {
 }
 
 func (to *TestContainerOrchestrator) CopyFiles(ctx context.Context, options containers.CopyFilesOptions) error {
-	if options.Container == "" || !path.IsAbs(options.Destination) || options.Archive == nil {
+	if options.Archive == nil {
+		return fmt.Errorf("container, absolute destination, and archive are required")
+	}
+	closeArchive := sync.OnceValue(options.Archive.Close)
+	defer func() { _ = closeArchive() }()
+
+	if options.Container == "" || !path.IsAbs(options.Destination) {
 		return fmt.Errorf("container, absolute destination, and archive are required")
 	}
 	to.mutex.Lock()
@@ -3133,10 +3139,23 @@ func (to *TestContainerOrchestrator) CopyFiles(ctx context.Context, options cont
 		return operationErr
 	}
 	buffer := &bytes.Buffer{}
-	readCtx, cancelRead := context.WithCancel(ctx)
-	defer cancelRead()
-	if _, copyErr := io.Copy(buffer, usvc_io.NewContextReader(readCtx, options.Archive, false)); copyErr != nil {
-		return copyErr
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = closeArchive()
+	})
+	_, copyErr := io.Copy(buffer, options.Archive)
+	stopCancel()
+	closeErr := closeArchive()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	archiveErr := copyErr
+	if archiveErr == nil {
+		archiveErr = closeErr
+	} else if closeErr != nil && !errors.Is(closeErr, archiveErr) {
+		archiveErr = errors.Join(archiveErr, closeErr)
+	}
+	if archiveErr != nil {
+		return archiveErr
 	}
 	to.mutex.Lock()
 	defer to.mutex.Unlock()

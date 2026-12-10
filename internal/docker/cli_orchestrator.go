@@ -980,7 +980,7 @@ func (dco *DockerCliOrchestrator) CreateFiles(ctx context.Context, options conta
 	return dco.CopyFiles(ctx, containers.CopyFilesOptions{
 		Container:     options.Container,
 		Destination:   "/",
-		Archive:       buffer,
+		Archive:       io.NopCloser(buffer),
 		TimeoutOption: containers.TimeoutOption{Timeout: ordinaryDockerCommandTimeout},
 	})
 }

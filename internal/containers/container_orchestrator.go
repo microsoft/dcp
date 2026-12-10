@@ -629,11 +629,11 @@ type CreateFiles interface {
 }
 
 // CopyFilesOptions supplies a tar archive to extract beneath an absolute container destination.
-// The caller owns Archive and keeps it open until CopyFiles returns. A zero Timeout uses CopyFilesTimeout.
+// CopyFiles takes ownership of Archive and always closes it before returning. A zero Timeout uses CopyFilesTimeout.
 type CopyFilesOptions struct {
 	Container   string
 	Destination string
-	Archive     io.Reader
+	Archive     io.ReadCloser
 
 	TimeoutOption
 }

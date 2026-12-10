@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"sync"
 
 	"github.com/go-logr/logr"
 
@@ -21,7 +22,7 @@ import (
 )
 
 // CopyArchiveToCommand runs a container copy CLI command with an owned OS pipe on stdin so early CLI
-// exit or timeout does not wait on a blocked archive reader.
+// exit or timeout closes the archive and joins the copy worker before returning.
 func CopyArchiveToCommand(
 	ctx context.Context,
 	executor process.Executor,
@@ -31,7 +32,13 @@ func CopyArchiveToCommand(
 	options CopyFilesOptions,
 	formatErr func(started bool, ctxErr error, exitCode int32, runErr error) error,
 ) (*bytes.Buffer, error) {
-	if options.Container == "" || !path.IsAbs(options.Destination) || options.Archive == nil {
+	if options.Archive == nil {
+		return nil, fmt.Errorf("container, absolute destination, and archive are required")
+	}
+	closeArchive := sync.OnceValue(options.Archive.Close)
+	defer func() { _ = closeArchive() }()
+
+	if options.Container == "" || !path.IsAbs(options.Destination) {
 		return nil, fmt.Errorf("container, absolute destination, and archive are required")
 	}
 	timeout := options.Timeout
@@ -77,12 +84,22 @@ func CopyArchiveToCommand(
 	}()
 
 	exitInfo, received := <-pic
+	// Closing both the pipe writer and the archive unblocks either side of io.Copy so the worker always exits before return.
 	_ = pipeWriter.Close()
+	closeErr := closeArchive()
+	copyErr := <-copyErrCh
 
-	var copyErr error
-	select {
-	case copyErr = <-copyErrCh:
-	default:
+	if isCopyTeardownErr(copyErr) {
+		copyErr = nil
+	}
+	if isCopyTeardownErr(closeErr) {
+		closeErr = nil
+	}
+	archiveErr := copyErr
+	if archiveErr == nil {
+		archiveErr = closeErr
+	} else if closeErr != nil && !errors.Is(closeErr, archiveErr) {
+		archiveErr = errors.Join(archiveErr, closeErr)
 	}
 
 	exitCode := exitInfo.ExitCode
@@ -95,16 +112,16 @@ func CopyArchiveToCommand(
 	if commandErr == nil && effectiveCtx.Err() != nil {
 		commandErr = effectiveCtx.Err()
 	}
+	if archiveErr != nil {
+		archiveErr = fmt.Errorf("copy archive: %w", archiveErr)
+	}
+	if commandErr != nil && archiveErr != nil {
+		return errBuf, errors.Join(commandErr, archiveErr)
+	}
 	if commandErr != nil {
-		if copyErr != nil && !isCopyTeardownErr(copyErr) {
-			return errBuf, errors.Join(commandErr, fmt.Errorf("copy archive: %w", copyErr))
-		}
 		return errBuf, commandErr
 	}
-	if copyErr != nil && !isCopyTeardownErr(copyErr) {
-		return errBuf, fmt.Errorf("copy archive: %w", copyErr)
-	}
-	return errBuf, nil
+	return errBuf, archiveErr
 }
 
 func isCopyTeardownErr(err error) bool {

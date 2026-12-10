@@ -1370,11 +1370,10 @@ func (r *PhysicalContainerReconciler) copyPhysicalContainerCreateFiles(
 		copyArchiveErr := r.orchestrator.CopyFiles(ctx, containers.CopyFilesOptions{
 			Container: data.containerID, Destination: destination, Archive: archive,
 		})
-		closeErr := archive.Close()
-		if operationErr := errors.Join(copyArchiveErr, closeErr); operationErr != nil {
+		if copyArchiveErr != nil {
 			data.state = physicalContainerStateFileCopyFailed
-			data.failureMessage = fmt.Sprintf("Failed to copy container archive: %v", operationErr)
-			log.Error(operationErr, "Failed to copy container archive")
+			data.failureMessage = fmt.Sprintf("Failed to copy container archive: %v", copyArchiveErr)
+			log.Error(copyArchiveErr, "Failed to copy container archive")
 			return
 		}
 	}

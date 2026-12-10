@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 	"time"
@@ -779,7 +780,7 @@ func (wco *WslcCliOrchestrator) CreateFiles(ctx context.Context, options contain
 	return wco.CopyFiles(ctx, containers.CopyFilesOptions{
 		Container:     options.Container,
 		Destination:   "/",
-		Archive:       archive,
+		Archive:       io.NopCloser(archive),
 		TimeoutOption: containers.TimeoutOption{Timeout: ordinaryCommandTimeout},
 	})
 }

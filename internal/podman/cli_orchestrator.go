@@ -914,7 +914,7 @@ func (pco *PodmanCliOrchestrator) CreateFiles(ctx context.Context, options conta
 	return pco.CopyFiles(ctx, containers.CopyFilesOptions{
 		Container:     options.Container,
 		Destination:   "/",
-		Archive:       buffer,
+		Archive:       io.NopCloser(buffer),
 		TimeoutOption: containers.TimeoutOption{Timeout: ordinaryPodmanCommandTimeout},
 	})
 }

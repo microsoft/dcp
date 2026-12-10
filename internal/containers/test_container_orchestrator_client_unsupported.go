@@ -72,7 +72,10 @@ func (c *TestContainerOrchestratorClient) CreateFiles(_ context.Context, _ Creat
 	return unsupportedOperationError("CreateFiles")
 }
 
-func (c *TestContainerOrchestratorClient) CopyFiles(_ context.Context, _ CopyFilesOptions) error {
+func (c *TestContainerOrchestratorClient) CopyFiles(_ context.Context, options CopyFilesOptions) error {
+	if options.Archive != nil {
+		_ = options.Archive.Close()
+	}
 	return unsupportedOperationError("CopyFiles")
 }
 
