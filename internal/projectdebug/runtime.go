@@ -599,8 +599,19 @@ func (runtime *projectDebugRuntime) launchContainer(
 				runtime.log.Error(closeErr, "Failed to close container adapter output pipe", "Project", project.NamespacedName())
 			}
 		}
+		var completed *containers.InspectedContainer
+		var completionInspectErr error
+		if execution.primary {
+			// The attached start's CLI result can reflect a start or attach failure, so the container reports the
+			// primary adapter's state.
+			inspectCtx, inspectCancel := process.WithDetachedStopTimeout(executionCtx)
+			completed, completionInspectErr = inspectAdapterContainer(inspectCtx, orchestrator, execution.containerID)
+			inspectCancel()
+		}
 		execution.statusMu.Lock()
-		if !open || code == process.UnknownExitCode || executionCtx.Err() != nil {
+		if execution.primary {
+			recordPrimaryAdapterCompletion(execution, completed, completionInspectErr, code, open, project.GetGeneration())
+		} else if !open || code == process.UnknownExitCode || executionCtx.Err() != nil {
 			execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.MicroTime{}
 			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("ContainerAdapterCleanupUnconfirmed",
 				"The attached execution ended without confirming in-container adapter termination.", false, project.GetGeneration()))
@@ -659,13 +670,45 @@ func (execution *projectDebugExecution) stopContainer() error {
 	}
 	execution.statusMu.Lock()
 	defer execution.statusMu.Unlock()
-	if execution.status.Phase == apiv2.ProjectDebugPhaseExited && !execution.status.FinishedAt.IsZero() {
+	// A recorded finish time confirms that no adapter is running, including a primary start that never started the container.
+	if !execution.status.FinishedAt.IsZero() {
 		return nil
 	}
 	stopErr := errors.Join(cleanupCtx.Err(), fmt.Errorf("in-container adapter termination is unconfirmed"))
 	execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.MicroTime{}
 	apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("ContainerAdapterCleanupUnconfirmed", stopErr.Error(), false, execution.generation))
 	return errors.Join(stopErr, execution.runtime.publish(execution.projectName, execution.projectUID, execution.status.DeepCopy(), nil))
+}
+
+// recordPrimaryAdapterCompletion records the outcome of a container's primary adapter from the inspected container,
+// because the attached start's CLI result does not establish it; callers must hold execution.statusMu.
+func recordPrimaryAdapterCompletion(
+	execution *projectDebugExecution, inspected *containers.InspectedContainer, inspectErr error, code int32, open bool, generation int64,
+) {
+	cliResult := "without an exit code"
+	if open && code != process.UnknownExitCode {
+		cliResult = fmt.Sprintf("with exit code %d", code)
+	}
+	switch {
+	case inspectErr != nil:
+		execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.MicroTime{}
+		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("ContainerAdapterCleanupUnconfirmed",
+			fmt.Sprintf("The attached start ended %s and the container could not be inspected: %v", cliResult, inspectErr), false, generation))
+	case inspected.Status == containers.ContainerStatusExited || inspected.Status == containers.ContainerStatusDead:
+		exitCode := inspected.ExitCode
+		execution.status.Phase, execution.status.FinishedAt, execution.status.ExitCode = apiv2.ProjectDebugPhaseExited, metav1.NowMicro(), &exitCode
+		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("AdapterContainerExited",
+			"The container's primary adapter exited.", false, generation))
+	case inspected.Status == containers.ContainerStatusCreated:
+		// The container never started, so no adapter is running.
+		execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.NowMicro()
+		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("AdapterContainerStartFailed",
+			fmt.Sprintf("The attached start ended %s without starting the container.", cliResult), false, generation))
+	default:
+		execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.MicroTime{}
+		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("ContainerAdapterCleanupUnconfirmed",
+			fmt.Sprintf("The attached start ended %s while the container is %s.", cliResult, inspected.Status), false, generation))
+	}
 }
 
 // claimContainerPrimary returns the primary claim for a container and whether the caller now owns it.

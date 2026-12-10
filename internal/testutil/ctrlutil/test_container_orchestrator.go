@@ -116,6 +116,7 @@ type TestContainerOrchestrator struct {
 	execExitCodes            map[string]int32
 	createFiles              map[string][]*containerCreateFile
 	createdContainerStatuses map[string]containers.ContainerStatus
+	createdContainerEnvs     map[string]map[string]string
 	operationCallCounts      map[testContainerOperationKey]int
 	operationBlocks          map[testContainerOperationKey]chan struct{}
 	operationErrors          map[testContainerOperationKey][]error
@@ -238,6 +239,7 @@ func NewTestContainerOrchestrator(
 		containersToHealthcheck:  map[string]containers.ContainerHealthcheck{},
 		createFiles:              map[string][]*containerCreateFile{},
 		createdContainerStatuses: map[string]containers.ContainerStatus{},
+		createdContainerEnvs:     map[string]map[string]string{},
 		operationCallCounts:      map[testContainerOperationKey]int{},
 		operationBlocks:          map[testContainerOperationKey]chan struct{}{},
 		operationErrors:          map[testContainerOperationKey][]error{},
@@ -1333,6 +1335,15 @@ func (to *TestContainerOrchestrator) SetNextCreatedContainerStatus(name string, 
 	to.createdContainerStatuses[name] = status
 }
 
+// SetNextCreatedContainerEnv makes the next creation of the named container include the specified image-default
+// environment variables; variables configured for the container replace same-named defaults.
+func (to *TestContainerOrchestrator) SetNextCreatedContainerEnv(name string, env map[string]string) {
+	to.mutex.Lock()
+	defer to.mutex.Unlock()
+
+	to.createdContainerEnvs[name] = std_maps.Clone(env)
+}
+
 func (to *TestContainerOrchestrator) CreateContainerCallCount(name string) int {
 	return to.operationCallCount(operationCreateContainer, name)
 }
@@ -1841,7 +1852,9 @@ func (to *TestContainerOrchestrator) PullImage(ctx context.Context, options cont
 		tags:    []string{options.Image},
 		secrets: map[string]string{},
 	}
-	if options.Digest != "" {
+	if _, embeddedDigest, digested := strings.Cut(options.Image, "@"); digested && options.Digest == "" {
+		image.digest = embeddedDigest
+	} else if options.Digest != "" {
 		image.digest = options.Digest
 	} else {
 		image.digest = toDigest(sha256.Sum256([]byte(guid)))
@@ -1914,7 +1927,8 @@ func (to *TestContainerOrchestrator) findImage(id string) (*testImage, bool) {
 	name, digest, digested := strings.Cut(id, "@")
 	i := slices.IndexFunc(to.images, func(img *testImage) bool {
 		if digested {
-			return img.digest == digest && slices.Contains(img.tags, name)
+			// A digest-qualified pull is recorded under the reference it was pulled by.
+			return (img.digest == digest && slices.Contains(img.tags, name)) || slices.Contains(img.tags, id)
 		}
 		return img.id == id || slices.Contains(img.tags, id)
 	})
@@ -2112,6 +2126,10 @@ func (to *TestContainerOrchestrator) doCreateContainer(ctx context.Context, opti
 		}
 	}
 
+	if env, found := to.createdContainerEnvs[name]; found {
+		std_maps.Copy(container.Env, env)
+		delete(to.createdContainerEnvs, name)
+	}
 	for _, env := range options.Env {
 		container.Env[env.Name] = env.Value
 	}

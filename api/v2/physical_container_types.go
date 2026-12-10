@@ -181,7 +181,7 @@ type PhysicalContainerConfig struct {
 
 	// MonitorPID optionally scopes a retained runtime container to another process lifetime.
 	// When set, monitorTimestamp must also be set and retainRuntimeContainer must be true.
-	// The container is stopped but not removed when the monitored process exits.
+	// The container is stopped but not removed when the monitored process exits; a container that never started is removed.
 	MonitorPID *int64 `json:"monitorPID,omitempty"`
 
 	// MonitorTimestamp identifies the process in monitorPID and guards against PID reuse.

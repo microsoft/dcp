@@ -7834,7 +7834,7 @@ func schema_microsoft_dcp_api_v2_PhysicalContainerConfig(ref common.ReferenceCal
 					},
 					"monitorPID": {
 						SchemaProps: spec.SchemaProps{
-							Description: "MonitorPID optionally scopes a retained runtime container to another process lifetime. When set, monitorTimestamp must also be set and retainRuntimeContainer must be true. The container is stopped but not removed when the monitored process exits.",
+							Description: "MonitorPID optionally scopes a retained runtime container to another process lifetime. When set, monitorTimestamp must also be set and retainRuntimeContainer must be true. The container is stopped but not removed when the monitored process exits; a container that never started is removed.",
 							Type:        []string{"integer"},
 							Format:      "int64",
 						},

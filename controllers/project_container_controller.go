@@ -501,10 +501,9 @@ func failOnPrimaryAdapterFailure(resource *apiv2.ProjectContainer, data *project
 	return false
 }
 
-// observePreparedProject returns the observed container context when the prepared container is usable.
-// observePreparedProject observes the owned physical resources of a prepared Project. It returns a non-nil error, leaving
-// the Project state unchanged, when an observation is inconclusive; otherwise the returned bool reports whether the
-// execution context is ready.
+// observePreparedProject observes the owned physical resources of a prepared Project and returns the observed container.
+// It returns a non-nil error, leaving the Project state unchanged, when an observation is inconclusive; otherwise the
+// returned bool reports whether the execution context is ready.
 func (r *ProjectContainerReconciler) observePreparedProject(
 	ctx context.Context, resource *apiv2.ProjectContainer, data *projectContainerData, log logr.Logger,
 ) (*apiv2.PhysicalContainer, objectChange, bool, error) {

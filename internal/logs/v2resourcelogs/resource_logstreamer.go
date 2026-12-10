@@ -52,7 +52,9 @@ type logSession struct {
 	// Closed when the runtime capture serving the session has written all output; nil for file-backed sources.
 	captureClosed <-chan struct{}
 	finishing     bool
-	destination   io.Writer
+	// Whether a one-shot read of a running capture ends after the capture stops growing.
+	quietPeriod bool
+	destination io.Writer
 }
 
 type resourceLogStreamer struct {
@@ -332,14 +334,17 @@ func (streamer *resourceLogStreamer) followFile(
 	// A running container's capture writes its history asynchronously, so a one-shot read can reach the end of the
 	// capture file before the history is complete. It stops once the capture stops growing instead.
 	waitForQuiet := !opts.Follow && session.capture.ContainerID != "" && !session.capture.Complete
+	session.quietPeriod = waitForQuiet
 	streamer.lock.Unlock()
 	if waitForQuiet {
 		quiet = resiliency.NewDebounceLastAction(func() {
 			streamer.lock.Lock()
 			quietWriter := session.writer
+			// A completed capture is drained until it closes instead.
+			captured := session.capture.Complete && session.captureClosed != nil
 			streamer.lock.Unlock()
 			// An earlier quiet period cannot end a read whose follower is not installed; installation re-arms it.
-			if quietWriter != nil {
+			if quietWriter != nil && !captured {
 				quietWriter.StopFollow()
 			}
 		}, runningCaptureQuietDelay, logs.FollowStreamCancellationDelay)
@@ -397,10 +402,16 @@ func (streamer *resourceLogStreamer) OnResourceUpdated(evt apiv2.ResourceWatcher
 				continue
 			}
 			// A session whose follower is not yet installed applies capture-close draining when it installs one.
+			wasComplete := session.capture.Complete
 			if evt.Type != watch.Deleted {
 				session.capture.Complete = true
 			}
 			if session.finishing {
+				// A one-shot read waiting for a quiet period drains the completed capture until it closes instead.
+				if session.quietPeriod && !wasComplete && evt.Type != watch.Deleted && session.writer != nil && session.captureClosed != nil {
+					capturedWriters = append(capturedWriters, session.writer)
+					capturesClosed = append(capturesClosed, session.captureClosed)
+				}
 				continue
 			}
 			session.finishing = true

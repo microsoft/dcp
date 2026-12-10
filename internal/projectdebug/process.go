@@ -80,11 +80,9 @@ func sameProcessRegistration(existing, registration apiv2.ProjectDebugProcessSta
 	return osutil.MicroEqual(existing.IdentityTimestamp, registration.IdentityTimestamp)
 }
 
-// observeProcessMessage records debug targets from adapter messages. Observation is best-effort: a field it cannot
-// decode is treated as absent, so a malformed message is forwarded without ending the session. Only failures to
-// publish the observation are returned.
 // observeProcessMessage captures debug target identity while the adapter's report is current and returns the
-// status publication for the bridge's session publisher.
+// status publication for the bridge's session publisher. Observation is best-effort: a field it cannot decode is
+// treated as absent, so a malformed message is forwarded without ending the session.
 func (runtime *projectDebugRuntime) observeProcessMessage(project apiv2.ProjectObject, sessionID string, message dap.Message) (func() error, error) {
 	var kind, event, command string
 	var success bool

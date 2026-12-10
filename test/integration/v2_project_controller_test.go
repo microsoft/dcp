@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -30,7 +29,6 @@ import (
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/controllers"
 	"github.com/microsoft/dcp/internal/containers"
-	"github.com/microsoft/dcp/internal/statestore"
 	internaltest "github.com/microsoft/dcp/internal/testutil"
 	"github.com/microsoft/dcp/internal/testutil/containertest"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
@@ -39,25 +37,6 @@ import (
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
-type projectContainerEnvironmentOrchestrator struct {
-	containers.ContainerOrchestrator
-}
-
-func (orchestrator *projectContainerEnvironmentOrchestrator) InspectContainers(
-	ctx context.Context, options containers.InspectContainersOptions,
-) ([]containers.InspectedContainer, error) {
-	inspected, inspectErr := orchestrator.ContainerOrchestrator.InspectContainers(ctx, options)
-	if inspectErr != nil {
-		return nil, inspectErr
-	}
-	for index := range inspected {
-		environment := map[string]string{"IMAGE_DEFAULT": "from-image", "OVERRIDE": "image-value"}
-		maps.Copy(environment, inspected[index].Env)
-		inspected[index].Env = environment
-	}
-	return inspected, nil
-}
-
 // Verifies that ProjectContainer reports only the evaluated application environment, without image defaults or
 // adapter configuration, while an adapter-mode container receives the adapter's variables with adapter values
 // replacing same-named application values and DCP-only variables removed.
@@ -65,16 +44,14 @@ func TestV2ProjectContainerReportsApplicationEnvironment(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
-	server, _, startupErr := StartTestEnvironmentWithOptions(t, ctx, projectTestControllers, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{DecorateContainerOrchestrator: func(orchestrator containers.ContainerOrchestrator, _ *statestore.Store) containers.ContainerOrchestrator {
-			return &projectContainerEnvironmentOrchestrator{ContainerOrchestrator: orchestrator}
-		}})
-	require.NoError(t, startupErr)
-	namespace := createV2ExecNamespace(t, ctx, server.Client, "v2-project-application-env")
+	namespace := createV2ExecNamespace(t, ctx, client, "v2-project-application-env")
+	imageName := namespace.Name + "-image"
+	releasePull := containerOrchestrator.BlockPullImage(imageName)
+	t.Cleanup(releasePull)
 	resource := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
 		Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Container: apiv2.ProjectContainerTemplate{
 			LogicalContainerConfig: apiv2.LogicalContainerConfig{
-				Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name + "-image"},
+				Image: &apiv2.PhysicalContainerImageConfig{Image: imageName},
 				Env: []commonapi.EnvVar{
 					{Name: "OVERRIDE", Value: `{{printf "configured-value"}}`},
 					{Name: "SHARED", Value: "application"},
@@ -83,22 +60,26 @@ func TestV2ProjectContainerReportsApplicationEnvironment(t *testing.T) {
 			Directory: t.TempDir(), Args: []string{"adapter"},
 			Env: []commonapi.EnvVar{{Name: "SHARED", Value: "adapter"}, {Name: "ADAPTER_ONLY", Value: "adapter"}, {Name: "DCP_SECURE_TOKEN", Value: "secret"}},
 		}}}}
-	require.NoError(t, server.Client.Create(ctx, resource))
-	prepared := waitProjectPhase(t, ctx, server.Client, resource, apiv2.ProjectPhaseReady)
+	require.NoError(t, client.Create(ctx, resource))
+	// The held image pull ensures the container is created only after its image defaults are arranged.
+	containerOrchestrator.SetNextCreatedContainerEnv("project-"+string(resource.UID),
+		map[string]string{"IMAGE_DEFAULT": "from-image", "OVERRIDE": "image-value"})
+	releasePull()
+	prepared := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseReady)
 	expected := []commonapi.EnvVar{{Name: "OVERRIDE", Value: "configured-value"}, {Name: "SHARED", Value: "application"}}
 	require.Equal(t, expected, prepared.Status.EffectiveEnv)
 	physical := &apiv2.PhysicalContainer{}
-	require.NoError(t, server.Client.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: prepared.Status.PhysicalContainerRef}, physical))
+	require.NoError(t, client.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: prepared.Status.PhysicalContainerRef}, physical))
 	require.Equal(t, []commonapi.EnvVar{
 		{Name: "OVERRIDE", Value: "configured-value"}, {Name: "SHARED", Value: "adapter"}, {Name: "ADAPTER_ONLY", Value: "adapter"},
 	}, physical.Spec.Container.Env)
 	require.Contains(t, physical.Status.EffectiveEnv, commonapi.EnvVar{Name: "IMAGE_DEFAULT", Value: "from-image"})
-	require.NoError(t, server.Client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType,
+	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType,
 		[]byte(`{"metadata":{"annotations":{"environment-projection":"repeat"}},"spec":{"stop":true}}`))))
-	stopped := waitProjectPhase(t, ctx, server.Client, resource, apiv2.ProjectPhaseStopped)
+	stopped := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseStopped)
 	require.Equal(t, expected, stopped.Status.EffectiveEnv)
-	require.NoError(t, server.Client.Delete(ctx, resource))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, resource)
+	require.NoError(t, client.Delete(ctx, resource))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
 }
 
 // Verifies that ProjectProcess prepares a process snapshot independently of its source root,
@@ -579,8 +560,9 @@ func TestV2ProjectPreparedEnvironmentSnapshot(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
 	namespace := createActiveV2Namespace(t, ctx, "v2-project-prepared-environment")
+	start := false
 	resource := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
-		Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Process: apiv2.ProjectProcessTemplate{
+		Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir(), Start: &start}, Process: apiv2.ProjectProcessTemplate{
 			LogicalProcessConfig: apiv2.LogicalProcessConfig{
 				ExecutablePath: "application-must-not-start", Args: []string{},
 				Env: []commonapi.EnvVar{
@@ -594,6 +576,7 @@ func TestV2ProjectPreparedEnvironmentSnapshot(t *testing.T) {
 		}, DebugAdapter: &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}
 	require.NoError(t, client.Create(ctx, resource))
 	prepared := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseReady)
+	requireReadyCondition(t, prepared.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonAwaitingStart)
 	require.Empty(t, prepared.Status.EffectiveArgs)
 	environment := make(map[string]string)
 	for _, entry := range prepared.Status.EffectiveEnv {
@@ -615,10 +598,11 @@ func TestV2ProjectPreparedEnvironmentSnapshot(t *testing.T) {
 	require.NotContains(t, environment, "DCP_PROJECT_DECLARED_TEST")
 	require.NotContains(t, environment, "DEBUG_SESSION_PROJECT_DECLARED_TEST")
 	t.Setenv(inherited, "changed-after-preparation")
-	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType,
-		[]byte(`{"metadata":{"annotations":{"prepared-snapshot-probe":"changed"}}}`))))
+	// Starting the prepared Project reconciles it through preparation again, which must reuse the snapshot.
+	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"start":true}}`))))
 	observed := waitObjectAssumesState(t, ctx, resource.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
-		return current.Annotations["prepared-snapshot-probe"] == "changed" && current.Status.Phase == apiv2.ProjectPhaseReady, nil
+		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+		return current.Status.Phase == apiv2.ProjectPhaseReady && ready != nil && ready.Reason == string(apiv2.ProjectReasonPrepared), nil
 	})
 	require.True(t, reflect.DeepEqual(prepared.Status.EffectiveEnv, observed.Status.EffectiveEnv))
 	var physicals apiv2.PhysicalProcessList
@@ -626,6 +610,7 @@ func TestV2ProjectPreparedEnvironmentSnapshot(t *testing.T) {
 	require.Empty(t, physicals.Items)
 	noInheritance := resource.DeepCopy()
 	noInheritance.ObjectMeta = metav1.ObjectMeta{Name: "no-inheritance", Namespace: namespace.Name}
+	noInheritance.Spec.Start = nil
 	noInheritance.Spec.Process.AmbientEnvironment.Behavior = apiv2.EnvironmentBehaviorDoNotInherit
 	noInheritance.Spec.Process.Env = nil
 	require.NoError(t, client.Create(ctx, noInheritance))
@@ -685,16 +670,23 @@ func TestV2ProjectProcessDebugPrerequisites(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
+	const testFinalizer = "test/debug-prerequisite-cleanup"
 	resource := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "v2-project-debug-prerequisites",
-		Finalizers: []string{"test/debug-prerequisite-cleanup"}},
+		Finalizers: []string{testFinalizer}},
 		Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Process: apiv2.ProjectProcessTemplate{LogicalProcessConfig: apiv2.LogicalProcessConfig{ExecutablePath: "v2-project-pending-application"}},
 			DebugAdapter: &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"v2-project-prerequisite-adapter"}}}}
 	require.NoError(t, client.Create(ctx, resource))
+	// Only the test's own finalizer is removed; the controller completes Project deletion normally.
+	releaseTestFinalizer := func(releaseCtx context.Context) error {
+		return ctrl_client.IgnoreNotFound(retryOnConflict(releaseCtx, resource.NamespacedName(), func(updateCtx context.Context, current *apiv2.ProjectProcess) error {
+			current.Finalizers = slices.DeleteFunc(current.Finalizers, func(finalizer string) bool { return finalizer == testFinalizer })
+			return client.Update(updateCtx, current)
+		}))
+	}
 	releaseFinalizer := func() {
 		cleanupCtx, cleanupCancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 		defer cleanupCancel()
-		require.NoError(t, ctrl_client.IgnoreNotFound(client.Patch(cleanupCtx, resource, ctrl_client.RawPatch(types.MergePatchType,
-			[]byte(`{"metadata":{"finalizers":[]}}`)))))
+		require.NoError(t, releaseTestFinalizer(cleanupCtx))
 	}
 	t.Cleanup(releaseFinalizer)
 	pending := waitObjectAssumesStateEx(t, ctx, client, resource.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
@@ -714,8 +706,7 @@ func TestV2ProjectProcessDebugPrerequisites(t *testing.T) {
 	waitObjectAssumesStateEx(t, ctx, client, resource.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
 		return !current.DeletionTimestamp.IsZero(), nil
 	})
-	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType,
-		[]byte(`{"metadata":{"finalizers":[]}}`))))
+	require.NoError(t, releaseTestFinalizer(ctx))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
 }
 

@@ -175,7 +175,6 @@ func (config DebugAdapterConfig) GetConnectionTimeout() time.Duration {
 	return config.ConnectionTimeout.Duration
 }
 
-// GetTCPPort returns the selected internal TCP port, or zero when no listener is required.
 // GetConnectionTimeout returns the setup timeout, defaulting omitted or zero values to 30 seconds.
 func (config ContainerDebugAdapterConfig) GetConnectionTimeout() time.Duration {
 	if config.ConnectionTimeout == nil || config.ConnectionTimeout.Duration == 0 {
@@ -184,6 +183,7 @@ func (config ContainerDebugAdapterConfig) GetConnectionTimeout() time.Duration {
 	return config.ConnectionTimeout.Duration
 }
 
+// GetTCPPort returns the selected internal TCP port, or zero when no listener is required.
 func (config ContainerDebugAdapterConfig) GetTCPPort() int32 {
 	if config.EffectiveMode() != DebugAdapterModeTCPConnect {
 		return 0

@@ -1584,6 +1584,8 @@ type containerAdapterExecutor struct {
 	inspected func(context.Context) error
 	// exitDelay models the runtime CLI's exit latency after its stdio adapter's input closes.
 	exitDelay time.Duration
+	// attachedStartFailure, when nonzero, is the CLI exit code an attached start reports without starting the container.
+	attachedStartFailure int32
 }
 
 // Verifies that container TCP streams share one provider started as the container's attached primary adapter, keep sibling
@@ -1777,6 +1779,13 @@ func (executor *containerAdapterExecutor) StartContainers(context.Context, conta
 func (executor *containerAdapterExecutor) StartAttachedContainer(ctx context.Context, options containers.StartAttachedContainerOptions) (<-chan int32, error) {
 	executor.mu.Lock()
 	executor.attached = append(executor.attached, options)
+	if executor.attachedStartFailure != 0 {
+		executor.mu.Unlock()
+		failed := make(chan int32, 1)
+		failed <- executor.attachedStartFailure
+		close(failed)
+		return failed, nil
+	}
 	if executor.statuses == nil {
 		executor.statuses = make(map[string]containers.ContainerStatus)
 	}
@@ -1792,9 +1801,13 @@ func (executor *containerAdapterExecutor) StartAttachedContainer(ctx context.Con
 	go func() {
 		defer close(containerExits)
 		code, open := <-exits
-		executor.mu.Lock()
-		executor.statuses[options.Container] = containers.ContainerStatusExited
-		executor.mu.Unlock()
+		// A known exit code models the container exiting with its primary adapter; an attachment that ends without
+		// one leaves the container running.
+		if open && code != process.UnknownExitCode {
+			executor.mu.Lock()
+			executor.statuses[options.Container] = containers.ContainerStatusExited
+			executor.mu.Unlock()
+		}
 		if open {
 			containerExits <- code
 		}
@@ -1893,15 +1906,19 @@ func (executor *containerAdapterExecutor) serve(ctx context.Context, options con
 // Verifies that container adapters execute through the selected runtime against a pinned container,
 // keep host handles separate, derive execution from the Project template, record exec'd adapters that exit after
 // their session ends as Exited, and report uncertain setup outcomes explicitly, including a primary adapter start
-// without a completion channel, which is reported as the primary execution and releases its primary claim.
+// without a completion channel, which is reported as the primary execution and releases its primary claim, and a
+// primary adapter start whose CLI exits without starting the container, which is reported as a failed primary execution.
 func TestProjectDebugServingContainerAdapters(t *testing.T) {
-	for _, scenario := range []string{"stdio", "host", "disconnect", "replace-live", "replace-before-exec", "lookup-failure", "setup-timeout", "start-failure", "no-completion", "primary-no-completion"} {
+	for _, scenario := range []string{"stdio", "host", "disconnect", "replace-live", "replace-before-exec", "lookup-failure", "setup-timeout", "start-failure", "no-completion", "primary-no-completion", "primary-start-failure"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := testutil.GetTestContext(t, time.Minute)
 			defer cancel()
 			containerExec := &containerAdapterExecutor{fail: scenario == "start-failure",
 				noCompletion: scenario == "no-completion" || scenario == "primary-no-completion",
-				created:      scenario == "primary-no-completion", exitDelay: 100 * time.Millisecond}
+				created:      scenario == "primary-no-completion" || scenario == "primary-start-failure", exitDelay: 100 * time.Millisecond}
+			if scenario == "primary-start-failure" {
+				containerExec.attachedStartFailure = 125
+			}
 			var apiClient ctrlclient.WithWatch
 			var project apiv2.ProjectObject
 			lookup := func(name string) (containerAdapterRuntime, error) {
@@ -1939,7 +1956,7 @@ func TestProjectDebugServingContainerAdapters(t *testing.T) {
 			}
 			connection, connectErr := connectDebugServing(ctx, config, project)
 			if scenario == "lookup-failure" || scenario == "setup-timeout" || scenario == "replace-before-exec" || scenario == "start-failure" ||
-				scenario == "no-completion" || scenario == "primary-no-completion" {
+				scenario == "no-completion" || scenario == "primary-no-completion" || scenario == "primary-start-failure" {
 				if connection != nil {
 					_ = connection.Close()
 				}
@@ -1949,6 +1966,13 @@ func TestProjectDebugServingContainerAdapters(t *testing.T) {
 				require.Equal(t, apiv2.ProjectDebugPhaseFailed, project.GetProjectStatus().Debug.Executions[0].Phase)
 				if scenario == "replace-before-exec" || scenario == "lookup-failure" {
 					require.Empty(t, containerExec.options)
+				}
+				if scenario == "primary-start-failure" {
+					// The CLI exit code did not come from the adapter; the container never started, so nothing is left running.
+					failed := project.GetProjectStatus().Debug.Executions[0]
+					require.True(t, failed.Primary)
+					require.False(t, failed.FinishedAt.IsZero())
+					require.Nil(t, failed.ExitCode)
 				}
 				if scenario == "primary-no-completion" {
 					require.Len(t, containerExec.attachedStarts(), 1)

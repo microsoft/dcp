@@ -21,6 +21,26 @@ import (
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
+// Verifies that PullImage resolves an image pulled by a digest-qualified reference through that same reference,
+// reporting the referenced digest.
+func TestPullImageResolvesDigestQualifiedReference(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, 0)
+	defer cancel()
+	orchestrator, orchestratorErr := NewTestContainerOrchestrator(ctx, logr.Discard(), TcoOptionNone)
+	require.NoError(t, orchestratorErr)
+	defer func() { require.NoError(t, orchestrator.Close()) }()
+	const digest = "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+	reference := "example.test/pinned@" + digest
+	pulled, pullErr := orchestrator.PullImage(ctx, containers.PullImageOptions{Image: reference})
+	require.NoError(t, pullErr)
+	require.Equal(t, reference, pulled)
+	inspected, inspectErr := orchestrator.InspectImages(ctx, containers.InspectImagesOptions{Images: []string{pulled}})
+	require.NoError(t, inspectErr)
+	require.Len(t, inspected, 1)
+	require.Equal(t, digest, inspected[0].Digest)
+}
+
 // Verifies that simulated exec leaves input ownership with its caller on completion or cancellation
 // and omits live streams from recorded invocation snapshots.
 func TestContainerExecLeavesCallerInputOpen(t *testing.T) {

@@ -189,7 +189,7 @@ func TestDuplexSubresourceWebSocketTransport(t *testing.T) {
 					t.Fatal("ordinary request deadline did not cancel connector setup")
 				}
 				// The timeout filter can abort the connection while the cancelled handler returns its error.
-				if errors.Is(rejectionErr, io.EOF) {
+				if errors.Is(rejectionErr, io.EOF) || errors.Is(rejectionErr, io.ErrUnexpectedEOF) {
 					return
 				}
 			}
