@@ -804,11 +804,8 @@ func (execution *projectDebugExecution) connect(ctx context.Context) (io.ReadWri
 	}
 	// Container runtime port proxies accept connections before the in-container adapter listens,
 	// so the connection remains redialable until the adapter's first output proves it reached the adapter.
-	deadline, hasDeadline := ctx.Deadline()
-	if !hasDeadline {
-		return nil, errors.Join(fmt.Errorf("container adapter connection requires a deadline"), connection.Close())
-	}
-	redialCtx, redialCancel := context.WithDeadline(execution.runtime.ctx, deadline)
+	// Adapters stay silent until the client's first request, so the redial window lasts for the session, not setup.
+	redialCtx, redialCancel := context.WithCancel(execution.runtime.ctx)
 	return newRedialingAdapterConnection(redialCtx, redialCancel, dial, connection), nil
 }
 

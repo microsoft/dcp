@@ -377,6 +377,63 @@ func TestRedialingAdapterConnection(t *testing.T) {
 	}
 }
 
+// Verifies that projectDebugExecution.connect keeps a container adapter connection redialable after the setup deadline,
+// so a client whose first request arrives after setup still reaches an adapter behind a runtime port proxy.
+func TestContainerAdapterConnectionOutlivesSetupDeadline(t *testing.T) {
+	listener, listenErr := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, listenErr)
+	defer listener.Close()
+	go func() {
+		for attempt := 0; ; attempt++ {
+			accepted, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			// The first connection models a runtime port proxy that accepts before the adapter listens.
+			if attempt > 0 {
+				request := make([]byte, len("request"))
+				if _, readErr := io.ReadFull(accepted, request); readErr == nil {
+					_, _ = accepted.Write(append([]byte("reply:"), request...))
+					_, _ = io.Copy(io.Discard, accepted)
+				}
+			}
+			_ = accepted.Close()
+		}
+	}()
+
+	ctx, cancel := testutil.GetTestContext(t, 20*time.Second)
+	defer cancel()
+	executor := internaltest.NewTestProcessExecutor(ctx)
+	defer executor.Dispose()
+	project := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "debug", UID: "project-uid"}}
+	debugRuntime := newProjectDebugRuntime(ctx, executor, &projectDebugStatusWriter{prototype: project}, logr.Discard())
+	execution := &projectDebugExecution{
+		runtime: debugRuntime, containerID: "container", address: listener.Addr().String(), done: make(chan struct{}),
+	}
+	setupCtx, setupCancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer setupCancel()
+	connection, connectErr := execution.connect(setupCtx)
+	require.NoError(t, connectErr)
+	defer connection.Close()
+
+	readDone := make(chan error, 1)
+	response := make([]byte, len("reply:request"))
+	go func() {
+		_, readErr := io.ReadFull(connection, response)
+		readDone <- readErr
+	}()
+	<-setupCtx.Done()
+	_, writeErr := connection.Write([]byte("request"))
+	require.NoError(t, writeErr)
+	select {
+	case readErr := <-readDone:
+		require.NoError(t, readErr)
+		require.Equal(t, "reply:request", string(response))
+	case <-ctx.Done():
+		require.FailNow(t, "the adapter response was not received")
+	}
+}
+
 // Verifies that redialingAdapterConnection forwards a maximum-size DAP message sent before the adapter responds,
 // and that exceeding that bound ends the connection with the overflow error instead of redialing a truncated replay.
 func TestRedialingAdapterConnectionBuffersFullMessageBeforeResponse(t *testing.T) {
