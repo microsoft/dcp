@@ -34,14 +34,15 @@ type commandStreamExecutor struct {
 	arguments []string
 	command   []string
 	stdin     io.Reader
+	stdout    *bytes.Buffer
 	fail      bool
 	deadline  time.Time
 }
 
-// VerifyTarCopy checks archive-reader ownership, copy arguments, and transfer deadlines without invoking a container runtime.
+// VerifyTarCopy checks owned-pipe stdin transfer, early-exit teardown, copy arguments, and transfer deadlines without invoking a container runtime.
 func VerifyTarCopy(t *testing.T, prefix []string, run func(context.Context, process.Executor, io.Reader) error) {
 	t.Helper()
-	for _, name := range []string{"copy", "launch-failure", "caller-deadline"} {
+	for _, name := range []string{"copy", "launch-failure", "caller-deadline", "early-exit-blocked-reader"} {
 		t.Run(name, func(t *testing.T) {
 			testCtx, cancel := testutil.GetTestContext(t, 0)
 			defer cancel()
@@ -58,16 +59,34 @@ func VerifyTarCopy(t *testing.T, prefix []string, run func(context.Context, proc
 			require.NoError(t, toolErr)
 			owner := process.NewOSExecutor(logr.Discard())
 			defer owner.Dispose()
-			executor := &commandStreamExecutor{Executor: owner, tool: tool, arguments: []string{"--echo-stdio"}, fail: name == "launch-failure"}
-			archive := bytes.NewReader([]byte("tar archive payload"))
+			arguments := []string{"--echo-stdio"}
+			if name == "early-exit-blocked-reader" {
+				arguments = []string{"--exit-code", "1"}
+			}
+			executor := &commandStreamExecutor{Executor: owner, tool: tool, arguments: arguments, fail: name == "launch-failure"}
+			var archive io.Reader = bytes.NewReader([]byte("tar archive payload"))
+			var pipeWriter *io.PipeWriter
+			if name == "early-exit-blocked-reader" {
+				var pipeReader *io.PipeReader
+				pipeReader, pipeWriter = io.Pipe()
+				defer func() { _ = pipeWriter.Close(); _ = pipeReader.Close() }()
+				archive = pipeReader
+			}
 			before := time.Now()
 			copyErr := run(ctx, executor, archive)
-			if name == "launch-failure" {
+			switch name {
+			case "launch-failure":
 				require.ErrorContains(t, copyErr, "injected exec start failure")
-			} else {
+			case "early-exit-blocked-reader":
+				require.ErrorContains(t, copyErr, "non-zero exit code 1")
+				require.NoError(t, pipeWriter.Close())
+			default:
 				require.NoError(t, copyErr)
+				require.NotNil(t, executor.stdout)
+				require.Equal(t, "tar archive payload", executor.stdout.String())
 			}
-			require.Same(t, archive, executor.stdin)
+			_, isFileStdin := executor.stdin.(*os.File)
+			require.True(t, isFileStdin, "CopyFiles must pass an owned *os.File pipe to cmd.Stdin")
 			if name == "caller-deadline" {
 				deadline, found := ctx.Deadline()
 				require.True(t, found)
@@ -88,6 +107,9 @@ func (executor *commandStreamExecutor) StartProcess(
 ) (process.ProcessHandle, func(), error) {
 	executor.command = slices.Clone(cmd.Args)
 	executor.stdin = cmd.Stdin
+	if stdoutBuf, ok := cmd.Stdout.(*bytes.Buffer); ok {
+		executor.stdout = stdoutBuf
+	}
 	executor.deadline, _ = ctx.Deadline()
 	if executor.fail {
 		return process.ProcessHandle{}, nil, errors.New("injected exec start failure")

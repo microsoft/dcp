@@ -250,10 +250,11 @@ func (resource *LogicalProcess) GetLogSource() *LogSource {
 }
 
 func (resource *LogicalProcess) GetLogStreams() LogStreams {
-	return LogStreams{
-		OutputSupported: true, Runtime: resource.Status.RuntimeLogs,
-		Complete: resource.Status.Phase == LogicalProcessPhaseExited || resource.Status.Phase == LogicalProcessPhaseFailed,
+	runtimeLogs := resource.Status.RuntimeLogs
+	if runtimeLogs == nil && (resource.Status.Phase == LogicalProcessPhaseExited || resource.Status.Phase == LogicalProcessPhaseFailed) {
+		runtimeLogs = &LogSource{Complete: true}
 	}
+	return LogStreams{OutputSupported: true, Runtime: runtimeLogs}
 }
 
 func (*LogicalProcess) GenericSubResources() []apiserver_resource.GenericSubResource {

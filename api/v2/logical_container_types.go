@@ -394,15 +394,19 @@ func (c *LogicalContainer) GetLogSource() *LogSource {
 	return c.Status.RuntimeLogs
 }
 
-// GetLogStreams treats startup as complete when no inline image acquisition is owned or the container has started or finished.
+// GetLogStreams treats startup as complete when no inline image acquisition is owned, the container has started,
+// or the container finished without publishing an owned image capture.
 func (c *LogicalContainer) GetLogStreams() LogStreams {
+	terminal := c.Status.Phase == LogicalContainerPhaseExited || c.Status.Phase == LogicalContainerPhaseFailed
 	streams := LogStreams{
 		OutputSupported: true, StartupSupported: true,
 		Runtime: c.Status.RuntimeLogs, Startup: c.Status.StartupLogs,
-		Complete: c.Status.Phase == LogicalContainerPhaseExited || c.Status.Phase == LogicalContainerPhaseFailed,
+	}
+	if streams.Runtime == nil && terminal {
+		streams.Runtime = &LogSource{Complete: true}
 	}
 	if streams.Startup == nil && (c.Spec.Container == nil || c.Spec.Container.Image == nil ||
-		!c.Status.StartedAt.IsZero() || streams.Complete) {
+		!c.Status.StartedAt.IsZero() || terminal) {
 		streams.Startup = &LogSource{Complete: true}
 	}
 	return streams

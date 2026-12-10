@@ -129,10 +129,11 @@ func (resource *LogicalContainerExec) GetLogSource() *LogSource {
 }
 
 func (resource *LogicalContainerExec) GetLogStreams() LogStreams {
-	return LogStreams{
-		OutputSupported: true, Runtime: resource.Status.RuntimeLogs,
-		Complete: resource.Status.Phase == LogicalContainerExecPhaseExited || resource.Status.Phase == LogicalContainerExecPhaseFailed,
+	runtimeLogs := resource.Status.RuntimeLogs
+	if runtimeLogs == nil && (resource.Status.Phase == LogicalContainerExecPhaseExited || resource.Status.Phase == LogicalContainerExecPhaseFailed) {
+		runtimeLogs = &LogSource{Complete: true}
 	}
+	return LogStreams{OutputSupported: true, Runtime: runtimeLogs}
 }
 
 func (resource *LogicalContainerExec) Validate(context.Context) field.ErrorList {

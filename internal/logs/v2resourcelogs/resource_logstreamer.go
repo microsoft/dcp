@@ -166,7 +166,7 @@ func (streamer *resourceLogStreamer) StreamLogs(
 	system := opts.Source == string(apiv2.LogStreamSourceSystem)
 	capture := state.logSource(opts.Source)
 	if !system && (capture == nil || !capture.Available) {
-		if state.Complete || (capture != nil && capture.Complete) {
+		if capture != nil && capture.Complete {
 			return logstream.ResourceStreamStatusDone, nil, nil
 		}
 		return logstream.ResourceStreamStatusNotReady, nil, nil

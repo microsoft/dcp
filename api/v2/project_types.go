@@ -518,9 +518,7 @@ func (spec *ProjectCommonSpec) ShouldStart() bool {
 // runtimeLogStreams describes the immediate execution output; an exited Project completes only after its capture does.
 func (status *ProjectCommonStatus) runtimeLogStreams() LogStreams {
 	streams := LogStreams{OutputSupported: true, Runtime: status.RuntimeLogs}
-	streams.Complete = status.Phase == ProjectPhaseStopped || status.Phase == ProjectPhaseFailed ||
-		(status.Phase == ProjectPhaseExited && (streams.Runtime == nil || streams.Runtime.Complete))
-	if streams.Runtime == nil && streams.Complete {
+	if streams.Runtime == nil && (status.Phase == ProjectPhaseStopped || status.Phase == ProjectPhaseFailed || status.Phase == ProjectPhaseExited) {
 		streams.Runtime = &LogSource{Complete: true}
 	}
 	return streams

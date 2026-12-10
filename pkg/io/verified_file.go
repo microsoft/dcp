@@ -51,26 +51,11 @@ func CopySHA256VerifiedFile(ctx context.Context, source, expectedSHA256 string, 
 	if cancellationErr := ctx.Err(); cancellationErr != nil {
 		return cancellationErr
 	}
-	// Opening a FIFO blocks until a writer appears and cannot be cancelled, so reject special files first.
-	sourceInfo, sourceStatErr := os.Stat(source)
-	if sourceStatErr != nil {
-		return fmt.Errorf("inspect file %q: %w", source, sourceStatErr)
-	}
-	if !sourceInfo.Mode().IsRegular() {
-		return fmt.Errorf("file %q is not a regular file", source)
-	}
-	file, openErr := OpenFileReadOnly(source)
+	file, openErr := openVerifiedSourceFile(source)
 	if openErr != nil {
-		return fmt.Errorf("open file %q: %w", source, openErr)
+		return openErr
 	}
 	defer file.Close()
-	info, statErr := file.Stat()
-	if statErr != nil {
-		return fmt.Errorf("inspect file %q: %w", source, statErr)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("file %q is not a regular file", source)
-	}
 	hash := sha256.New()
 	if _, copyErr := io.Copy(io.MultiWriter(destination, hash), NewContextReader(readCtx, file, false)); copyErr != nil {
 		return fmt.Errorf("copy file %q: %w", source, copyErr)
@@ -84,6 +69,12 @@ func CopySHA256VerifiedFile(ctx context.Context, source, expectedSHA256 string, 
 		return fmt.Errorf("SHA256 mismatch for %q: expected %s, got %s", source, expectedSHA256, actual)
 	}
 	return nil
+}
+
+// isVerifiedSourceFileMode accepts regular files and Windows reparse-backed regular files (ModeIrregular,
+// such as OneDrive placeholders) while rejecting directories, symlinks, FIFOs, sockets, and devices.
+func isVerifiedSourceFileMode(mode fs.FileMode) bool {
+	return mode&(fs.ModeType&^fs.ModeIrregular) == 0
 }
 
 // removeOnCloseFile deletes its temporary file when closed.

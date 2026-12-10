@@ -112,13 +112,16 @@ func (resource *ProjectContainer) GetLogSource() *LogSource {
 	return resource.Status.RuntimeLogs
 }
 
-// GetLogStreams treats startup as complete when no image acquisition is owned or the container has started or finished.
+// GetLogStreams treats startup as complete when no image acquisition is owned, the container has started,
+// or the container finished without publishing an owned image capture.
 func (resource *ProjectContainer) GetLogStreams() LogStreams {
 	streams := resource.Status.runtimeLogStreams()
 	streams.StartupSupported = true
 	streams.Startup = resource.Status.StartupLogs
+	terminal := resource.Status.Phase == ProjectPhaseStopped || resource.Status.Phase == ProjectPhaseFailed ||
+		resource.Status.Phase == ProjectPhaseExited
 	if streams.Startup == nil && (resource.Spec.Container.Image == nil ||
-		!resource.Status.StartedAt.IsZero() || streams.Complete) {
+		!resource.Status.StartedAt.IsZero() || terminal) {
 		streams.Startup = &LogSource{Complete: true}
 	}
 	return streams
