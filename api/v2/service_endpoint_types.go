@@ -107,6 +107,15 @@ func (endpoint *ServiceEndpoint) Validate(ctx context.Context) field.ErrorList {
 	return errorList
 }
 
+func (endpoint *ServiceEndpoint) PrepareForCreate(_ context.Context) {
+	endpoint.Generation = 1
+}
+
+func (endpoint *ServiceEndpoint) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*ServiceEndpoint)
+	prepareGenerationForUpdate(&endpoint.ObjectMeta, &oldResource.ObjectMeta, &endpoint.Spec, &oldResource.Spec)
+}
+
 // ValidateUpdate freezes endpoint configuration while permitting metadata changes.
 func (endpoint *ServiceEndpoint) ValidateUpdate(_ context.Context, old runtime.Object) field.ErrorList {
 	if !reflect.DeepEqual(endpoint.Spec, old.(*ServiceEndpoint).Spec) {
@@ -172,3 +181,5 @@ var _ commonapi.ListWithObjectItems[ServiceEndpoint, *ServiceEndpoint] = (*Servi
 var _ apiserver_resourcerest.ShortNamesProvider = (*ServiceEndpoint)(nil)
 var _ apiserver_resourcestrategy.Validater = (*ServiceEndpoint)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*ServiceEndpoint)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*ServiceEndpoint)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*ServiceEndpoint)(nil)

@@ -208,6 +208,15 @@ func (proxy *LogicalContainerTunnelProxy) Validate(context.Context) field.ErrorL
 	return append(errors, proxy.validateSpec()...)
 }
 
+func (proxy *LogicalContainerTunnelProxy) PrepareForCreate(_ context.Context) {
+	proxy.Generation = 1
+}
+
+func (proxy *LogicalContainerTunnelProxy) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*LogicalContainerTunnelProxy)
+	prepareGenerationForUpdate(&proxy.ObjectMeta, &oldResource.ObjectMeta, &proxy.Spec, &oldResource.Spec)
+}
+
 func (proxy *LogicalContainerTunnelProxy) ValidateUpdate(_ context.Context, old runtime.Object) field.ErrorList {
 	previous := old.(*LogicalContainerTunnelProxy)
 	errors := proxy.validateSpec()
@@ -269,3 +278,5 @@ var _ commonapi.ListWithObjectItems[LogicalContainerTunnelProxy, *LogicalContain
 var _ apiserver_resourcerest.ShortNamesProvider = (*LogicalContainerTunnelProxy)(nil)
 var _ apiserver_resourcestrategy.Validater = (*LogicalContainerTunnelProxy)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*LogicalContainerTunnelProxy)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*LogicalContainerTunnelProxy)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*LogicalContainerTunnelProxy)(nil)

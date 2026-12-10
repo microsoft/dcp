@@ -102,6 +102,15 @@ func (resource *PhysicalContainerExec) Validate(context.Context) field.ErrorList
 	errorList = append(errorList, ValidateSameNamespaceResourceReference(resource.Spec.ContainerRef, resource.Namespace, field.NewPath("spec", "containerRef"))...)
 	return append(errorList, resource.Spec.Execution.validate(field.NewPath("spec", "execution"))...)
 }
+func (resource *PhysicalContainerExec) PrepareForCreate(_ context.Context) {
+	resource.Generation = 1
+}
+
+func (resource *PhysicalContainerExec) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*PhysicalContainerExec)
+	prepareGenerationForUpdate(&resource.ObjectMeta, &oldResource.ObjectMeta, &resource.Spec, &oldResource.Spec)
+}
+
 func (resource *PhysicalContainerExec) ValidateUpdate(_ context.Context, old runtime.Object) field.ErrorList {
 	if !reflect.DeepEqual(resource.Spec, old.(*PhysicalContainerExec).Spec) {
 		return field.ErrorList{field.Forbidden(field.NewPath("spec"), "spec is immutable")}
@@ -150,3 +159,5 @@ var _ commonapi.ListWithObjectItems[PhysicalContainerExec, *PhysicalContainerExe
 var _ apiserver_resourcerest.ShortNamesProvider = (*PhysicalContainerExec)(nil)
 var _ apiserver_resourcestrategy.Validater = (*PhysicalContainerExec)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*PhysicalContainerExec)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*PhysicalContainerExec)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*PhysicalContainerExec)(nil)

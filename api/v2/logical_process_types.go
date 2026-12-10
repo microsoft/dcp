@@ -358,6 +358,15 @@ func (resource *LogicalProcess) Validate(ctx context.Context) field.ErrorList {
 	return errorList
 }
 
+func (resource *LogicalProcess) PrepareForCreate(_ context.Context) {
+	resource.Generation = 1
+}
+
+func (resource *LogicalProcess) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*LogicalProcess)
+	prepareGenerationForUpdate(&resource.ObjectMeta, &oldResource.ObjectMeta, &resource.Spec, &oldResource.Spec)
+}
+
 // ValidateUpdate freezes lifecycle configuration while allowing a monotonic stop request.
 func (resource *LogicalProcess) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
 	errorList := field.ErrorList{}
@@ -408,3 +417,5 @@ var _ commonapi.ListWithObjectItems[LogicalProcess, *LogicalProcess] = (*Logical
 var _ apiserver_resourcerest.ShortNamesProvider = (*LogicalProcess)(nil)
 var _ apiserver_resourcestrategy.Validater = (*LogicalProcess)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*LogicalProcess)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*LogicalProcess)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*LogicalProcess)(nil)

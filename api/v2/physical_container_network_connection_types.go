@@ -107,6 +107,15 @@ func (connection *PhysicalContainerNetworkConnection) Validate(ctx context.Conte
 	return errorList
 }
 
+func (connection *PhysicalContainerNetworkConnection) PrepareForCreate(_ context.Context) {
+	connection.Generation = 1
+}
+
+func (connection *PhysicalContainerNetworkConnection) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*PhysicalContainerNetworkConnection)
+	prepareGenerationForUpdate(&connection.ObjectMeta, &oldResource.ObjectMeta, &connection.Spec, &oldResource.Spec)
+}
+
 func (connection *PhysicalContainerNetworkConnection) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
 	oldConnection := old.(*PhysicalContainerNetworkConnection)
 	if oldConnection.Spec.Equal(connection.Spec) {
@@ -153,3 +162,5 @@ var _ commonapi.ListWithObjectItems[PhysicalContainerNetworkConnection, *Physica
 var _ apiserver_resourcerest.ShortNamesProvider = (*PhysicalContainerNetworkConnection)(nil)
 var _ apiserver_resourcestrategy.Validater = (*PhysicalContainerNetworkConnection)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*PhysicalContainerNetworkConnection)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*PhysicalContainerNetworkConnection)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*PhysicalContainerNetworkConnection)(nil)
