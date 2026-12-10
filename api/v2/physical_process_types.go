@@ -334,6 +334,15 @@ func (pp *PhysicalProcess) Validate(ctx context.Context) field.ErrorList {
 	return errorList
 }
 
+func (pp *PhysicalProcess) PrepareForCreate(_ context.Context) {
+	pp.Generation = 1
+}
+
+func (pp *PhysicalProcess) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*PhysicalProcess)
+	prepareGenerationForUpdate(&pp.ObjectMeta, &oldResource.ObjectMeta, &pp.Spec, &oldResource.Spec)
+}
+
 // ValidateUpdate freezes process identity and creation fields while allowing stop to be requested.
 func (pp *PhysicalProcess) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
 	errorList := field.ErrorList{}
@@ -392,3 +401,5 @@ var _ commonapi.ListWithObjectItems[PhysicalProcess, *PhysicalProcess] = (*Physi
 var _ apiserver_resourcerest.ShortNamesProvider = (*PhysicalProcess)(nil)
 var _ apiserver_resourcestrategy.Validater = (*PhysicalProcess)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*PhysicalProcess)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*PhysicalProcess)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*PhysicalProcess)(nil)

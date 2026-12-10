@@ -326,6 +326,15 @@ func (image *PhysicalContainerImageConfig) Validate(imagePath *field.Path) field
 	return errorList
 }
 
+func (pci *PhysicalContainerImage) PrepareForCreate(_ context.Context) {
+	pci.Generation = 1
+}
+
+func (pci *PhysicalContainerImage) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*PhysicalContainerImage)
+	prepareGenerationForUpdate(&pci.ObjectMeta, &oldResource.ObjectMeta, &pci.Spec, &oldResource.Spec)
+}
+
 func (pci *PhysicalContainerImage) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
 	errorList := field.ErrorList{}
 
@@ -465,3 +474,5 @@ var _ commonapi.ListWithObjectItems[PhysicalContainerImage, *PhysicalContainerIm
 var _ apiserver_resourcerest.ShortNamesProvider = (*PhysicalContainerImage)(nil)
 var _ apiserver_resourcestrategy.Validater = (*PhysicalContainerImage)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*PhysicalContainerImage)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*PhysicalContainerImage)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*PhysicalContainerImage)(nil)

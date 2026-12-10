@@ -296,6 +296,15 @@ func (network *LogicalContainerNetwork) Validate(ctx context.Context) field.Erro
 	return errorList
 }
 
+func (network *LogicalContainerNetwork) PrepareForCreate(_ context.Context) {
+	network.Generation = 1
+}
+
+func (network *LogicalContainerNetwork) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*LogicalContainerNetwork)
+	prepareGenerationForUpdate(&network.ObjectMeta, &oldResource.ObjectMeta, &network.Spec, &oldResource.Spec)
+}
+
 // ValidateUpdate freezes the spec while allowing status and metadata updates, including during shutdown.
 func (network *LogicalContainerNetwork) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
 	errorList := field.ErrorList{}
@@ -345,3 +354,5 @@ var _ commonapi.ListWithObjectItems[LogicalContainerNetwork, *LogicalContainerNe
 var _ apiserver_resourcerest.ShortNamesProvider = (*LogicalContainerNetwork)(nil)
 var _ apiserver_resourcestrategy.Validater = (*LogicalContainerNetwork)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*LogicalContainerNetwork)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*LogicalContainerNetwork)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*LogicalContainerNetwork)(nil)
