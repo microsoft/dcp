@@ -297,19 +297,20 @@ func (runtime *projectDebugRuntime) launch(
 		return fail(fmt.Errorf("adapter directory %q is not a directory", project.GetDebugAdapter().Directory))
 	}
 	args := project.GetDebugAdapterArgs()
-	if mode != apiv2.DebugAdapterModeStdio {
+	switch mode {
+	case apiv2.DebugAdapterModeTCPConnect:
 		port, portErr := networking.GetFreePort(commonapi.PortProtocolTCP, "127.0.0.1", runtime.log)
 		if portErr != nil {
 			return fail(portErr)
 		}
 		execution.address = net.JoinHostPort("127.0.0.1", strconv.FormatInt(int64(port), 10))
-	}
-	if mode == apiv2.DebugAdapterModeTCPCallback {
+	case apiv2.DebugAdapterModeTCPCallback:
 		var listenErr error
-		listener, listenErr = net.Listen("tcp", execution.address)
+		listener, listenErr = net.Listen("tcp", "127.0.0.1:0")
 		if listenErr != nil {
 			return fail(listenErr)
 		}
+		execution.address = listener.Addr().String()
 	}
 	if mode != apiv2.DebugAdapterModeStdio {
 		_, portText, portErr := net.SplitHostPort(execution.address)
