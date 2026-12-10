@@ -203,6 +203,15 @@ func (pv *PhysicalContainerVolume) Validate(ctx context.Context) field.ErrorList
 	return errorList
 }
 
+func (pv *PhysicalContainerVolume) PrepareForCreate(_ context.Context) {
+	pv.Generation = 1
+}
+
+func (pv *PhysicalContainerVolume) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*PhysicalContainerVolume)
+	prepareGenerationForUpdate(&pv.ObjectMeta, &oldResource.ObjectMeta, &pv.Spec, &oldResource.Spec)
+}
+
 // ValidateUpdate freezes the spec of an existing PhysicalContainerVolume.
 func (pv *PhysicalContainerVolume) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
 	errorList := field.ErrorList{}
@@ -253,3 +262,5 @@ var _ commonapi.ListWithObjectItems[PhysicalContainerVolume, *PhysicalContainerV
 var _ apiserver_resourcerest.ShortNamesProvider = (*PhysicalContainerVolume)(nil)
 var _ apiserver_resourcestrategy.Validater = (*PhysicalContainerVolume)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*PhysicalContainerVolume)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*PhysicalContainerVolume)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*PhysicalContainerVolume)(nil)

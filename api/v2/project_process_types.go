@@ -130,7 +130,13 @@ func (resource *ProjectProcess) NamespacedName() types.NamespacedName {
 
 // PrepareForCreate prevents callers from supplying prepared inputs or debug observations.
 func (resource *ProjectProcess) PrepareForCreate(context.Context) {
+	resource.Generation = 1
 	resource.Status = ProjectProcessStatus{}
+}
+
+func (resource *ProjectProcess) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*ProjectProcess)
+	prepareGenerationForUpdate(&resource.ObjectMeta, &oldResource.ObjectMeta, &resource.Spec, &oldResource.Spec)
 }
 
 func (resource *ProjectProcess) Validate(context.Context) field.ErrorList {
@@ -186,3 +192,5 @@ var _ apiserver_resource.ObjectList = (*ProjectProcessList)(nil)
 var _ commonapi.ListWithObjectItems[ProjectProcess, *ProjectProcess] = (*ProjectProcessList)(nil)
 var _ apiserver_resourcestrategy.Validater = (*ProjectProcess)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*ProjectProcess)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*ProjectProcess)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*ProjectProcess)(nil)

@@ -529,6 +529,15 @@ func (ct *LogicalContainerConfig) Validate(namespace string, containerPath *fiel
 	return errorList
 }
 
+func (c *LogicalContainer) PrepareForCreate(_ context.Context) {
+	c.Generation = 1
+}
+
+func (c *LogicalContainer) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*LogicalContainer)
+	prepareGenerationForUpdate(&c.ObjectMeta, &oldResource.ObjectMeta, &c.Spec, &oldResource.Spec)
+}
+
 func (c *LogicalContainer) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
 	errorList := field.ErrorList{}
 	oldContainer := old.(*LogicalContainer)
@@ -586,3 +595,5 @@ var _ commonapi.ListWithObjectItems[LogicalContainer, *LogicalContainer] = (*Log
 var _ apiserver_resourcerest.ShortNamesProvider = (*LogicalContainer)(nil)
 var _ apiserver_resourcestrategy.Validater = (*LogicalContainer)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*LogicalContainer)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*LogicalContainer)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*LogicalContainer)(nil)

@@ -121,6 +121,7 @@ func (ns *Namespace) NamespacedName() types.NamespacedName {
 }
 
 func (ns *Namespace) PrepareForCreate(_ context.Context) {
+	ns.Generation = 1
 	if !slices.Contains(ns.Finalizers, NamespaceFinalizer) {
 		ns.Finalizers = append(ns.Finalizers, NamespaceFinalizer)
 	}
