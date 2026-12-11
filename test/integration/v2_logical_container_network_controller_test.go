@@ -455,7 +455,7 @@ func TestV2LogicalContainerNetworkControllerDiscoversOwnedPhysicalResources(t *t
 		ObjectMeta: metav1.ObjectMeta{Name: "duplicate", Namespace: namespace.Name, OwnerReferences: physical.OwnerReferences},
 		Spec:       apiv2.PhysicalContainerNetworkSpec{NetworkID: ready.Status.NetworkID},
 	}
-	controllers.InitializePhysicalResourceFinalizers(duplicate, apiv2.GroupName+"/physicalcontainernetwork-reconciler")
+	controllers.AddLogicalPhysicalHoldFinalizer(duplicate)
 	require.NoError(t, serverInfo.Client.Create(ctx, duplicate))
 	unknown := waitObjectAssumesStateEx(t, ctx, serverInfo.Client, logical.NamespacedName(), func(current *apiv2.LogicalContainerNetwork) (bool, error) {
 		return current.Status.Phase == apiv2.LogicalContainerNetworkPhaseFailed, nil
@@ -1504,8 +1504,7 @@ func TestV2LogicalContainerNetworkControllerDeletesUnstartedPhysicalDuringNamesp
 		Namespace: namespace.Name, Name: "logical-" + string(network.UID),
 	}, physical))
 	require.True(t, metav1.IsControlledBy(physical, network))
-	require.Contains(t, physical.Finalizers, controllers.LogicalPhysicalHoldFinalizer)
-	require.Contains(t, physical.Finalizers, apiv2.GroupName+"/physicalcontainernetwork-reconciler")
+	require.Equal(t, []string{controllers.LogicalPhysicalHoldFinalizer}, physical.Finalizers)
 	require.NoError(t, serverInfo.Client.Delete(ctx, physical))
 	require.NoError(t, environmentInfo.StateStore.VerifyResourceLeaseHeld(ctx, network, environmentInfo.ResourceLeaseOwner))
 	require.NoError(t, serverInfo.Client.Delete(ctx, namespace))

@@ -90,7 +90,7 @@ API construction/create helpers may return resources and errors. They must not c
 ### 6. Handle the API write outcome
 
 - Successful Create supplies the child UID to retain.
-- After an ambiguous Create failure or `AlreadyExists`, perform an immediate uncached owner lookup. A single confirmed child supplies the UID and completes the same creation step; multiple owned children are terminal.
+- After `AlreadyExists`, perform an exact lookup and validate ownership and desired configuration; a confirmed child supplies the UID and completes the same creation step. An ordinary Create failure defers discovery to later owner lookups, which adopt an earlier successful create before creation is attempted again; multiple owned children are terminal.
 - If the write outcome cannot yet be established, report the error and requeue. The next owner query discovers the child independently of whether a Create response supplied its UID. Do not introduce preparation snapshots, uncertainty flags, or a replay engine.
 - Ordinary cached absence is not terminal disappearance. Wait and requeue rather than forcing fresh reads or repeating confirmed non-idempotent work.
 - Once a UID is known, use it for identity checks; do not repeatedly police controller ownership.

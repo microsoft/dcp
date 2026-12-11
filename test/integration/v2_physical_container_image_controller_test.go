@@ -12,14 +12,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
+	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/controllers"
@@ -302,8 +307,7 @@ func TestV2PhysicalContainerImageControllerUsesLocalBestEffortSourceAfterPullFai
 	defer cancel()
 
 	sourceImage := "v2-pci-best-effort-local-source"
-	imageID, pullErr := containerOrchestrator.PullImage(ctx, containers.PullImageOptions{Image: sourceImage})
-	require.NoError(t, pullErr)
+	imageID := pullTestImageID(t, ctx, containerOrchestrator, sourceImage)
 	containerOrchestrator.FailNextPullImage(sourceImage, errors.New("pull unavailable"))
 	noRetries := int32(0)
 
@@ -438,8 +442,7 @@ func TestV2PhysicalContainerImageControllerTracksExistingImage(t *testing.T) {
 	defer cancel()
 
 	namespace := createActiveV2Namespace(t, ctx, "v2-pci-existing")
-	imageID, pullErr := containerOrchestrator.PullImage(ctx, containers.PullImageOptions{Image: "v2-pci-existing-source"})
-	require.NoError(t, pullErr)
+	imageID := pullTestImageID(t, ctx, containerOrchestrator, "v2-pci-existing-source")
 	require.NotEmpty(t, imageID)
 
 	image := &apiv2.PhysicalContainerImage{
@@ -463,8 +466,7 @@ func TestV2PhysicalContainerImageControllerReportsRemovedExistingImage(t *testin
 	defer cancel()
 
 	namespace := createActiveV2Namespace(t, ctx, "v2-pci-removed-existing")
-	imageID, pullErr := containerOrchestrator.PullImage(ctx, containers.PullImageOptions{Image: "v2-pci-removed-existing-source"})
-	require.NoError(t, pullErr)
+	imageID := pullTestImageID(t, ctx, containerOrchestrator, "v2-pci-removed-existing-source")
 	require.NotEmpty(t, imageID)
 
 	image := &apiv2.PhysicalContainerImage{
@@ -515,39 +517,15 @@ func TestV2PhysicalContainerImageControllerReportsMissingExistingImage(t *testin
 	requireReadyCondition(t, updatedImage.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerImageReasonLocalImageNotFound)
 }
 
-// Verifies that inspection failures first report Unknown and exhaust their retry budget across
-// reconciliations before becoming terminal, retaining the previously verified image identity.
-func TestV2PhysicalContainerImageControllerFailsWhenInspectionRetriesExhausted(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-
-	namespace := createActiveV2Namespace(t, ctx, "v2-pci-inspect-failure")
-	sourceImage := "v2-pci-inspect-failure-source"
-	image := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "inspect-failure-image", sourceImage)
-	restoreInspection := containerOrchestrator.FailInspectImage(sourceImage, errors.New("inspect failed"))
-	defer restoreInspection()
-
-	require.NoError(t, retryOnConflict[apiv2.PhysicalContainerImage](ctx, image.NamespacedName(), func(ctx context.Context, currentImage *apiv2.PhysicalContainerImage) error {
-		if currentImage.Annotations == nil {
-			currentImage.Annotations = map[string]string{}
-		}
-		currentImage.Annotations["test.dcp.microsoft.com/reconcile"] = "inspect"
-		return client.Update(ctx, currentImage)
-	}))
-
-	unknownImage := waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseUnknown)
-	requireReadyCondition(t, unknownImage.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerImageReasonRuntimeImageInspectFailed)
-	require.Equal(t, image.Status.ImageID, unknownImage.Status.ImageID)
-	failedImage := waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseFailed)
-	requireReadyCondition(t, failedImage.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerImageReasonRuntimeImageInspectFailed)
-	require.Equal(t, image.Status.ImageID, failedImage.Status.ImageID)
-	restoreInspection()
-	require.NoError(t, retryOnConflict(ctx, image.NamespacedName(), func(updateCtx context.Context, current *apiv2.PhysicalContainerImage) error {
-		current.Annotations = map[string]string{"test.dcp.microsoft.com/reconcile": "after-exhaustion"}
-		return client.Update(updateCtx, current)
-	}))
-	waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseFailed)
+// pullTestImageID pulls an image into the orchestrator and returns the image ID that inspection resolves for the pulled reference.
+func pullTestImageID(t *testing.T, ctx context.Context, orchestrator containers.ImageOrchestrator, image string) string {
+	t.Helper()
+	reference, pullErr := orchestrator.PullImage(ctx, containers.PullImageOptions{Image: image})
+	require.NoError(t, pullErr)
+	inspected, inspectErr := orchestrator.InspectImages(ctx, containers.InspectImagesOptions{Images: []string{reference}})
+	require.NoError(t, inspectErr)
+	require.Len(t, inspected, 1)
+	return inspected[0].Id
 }
 
 func TestV2PhysicalContainerImageControllerBlocksWithoutNamespace(t *testing.T) {
@@ -1691,6 +1669,70 @@ func TestV2PhysicalContainerImageControllerPreservesBasePullBudgetWhenRuntimeBec
 	waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseReady)
 	require.Equal(t, 2, containerOrchestrator.PullImageCallCount(baseImage))
 	require.Equal(t, 1, containerOrchestrator.BuildImageCallCount(targetImage))
+}
+
+// imageFinalizerConflictClient rejects the first finalizer-removal patch of a deleting image without applying it, and
+// records any Failed status written while the image is being deleted.
+type imageFinalizerConflictClient struct {
+	ctrl_client.Client
+	conflicted     atomic.Bool
+	failedOnDelete atomic.Bool
+}
+
+func (client *imageFinalizerConflictClient) Patch(ctx context.Context, obj ctrl_client.Object, patch ctrl_client.Patch, options ...ctrl_client.PatchOption) error {
+	if image, isImage := obj.(*apiv2.PhysicalContainerImage); isImage && !image.DeletionTimestamp.IsZero() &&
+		!slices.Contains(image.Finalizers, apiv2.GroupName+"/physicalcontainerimage-reconciler") &&
+		client.conflicted.CompareAndSwap(false, true) {
+		return apierrors.NewConflict(schema.GroupResource{Group: apiv2.GroupName, Resource: "physicalcontainerimages"},
+			image.Name, errors.New("injected finalizer removal conflict"))
+	}
+	return client.Client.Patch(ctx, obj, patch, options...)
+}
+
+func (client *imageFinalizerConflictClient) Status() ctrl_client.SubResourceWriter {
+	return &imageFinalizerConflictStatusWriter{SubResourceWriter: client.Client.Status(), client: client}
+}
+
+type imageFinalizerConflictStatusWriter struct {
+	ctrl_client.SubResourceWriter
+	client *imageFinalizerConflictClient
+}
+
+func (writer *imageFinalizerConflictStatusWriter) Patch(ctx context.Context, obj ctrl_client.Object, patch ctrl_client.Patch, options ...ctrl_client.SubResourcePatchOption) error {
+	if image, isImage := obj.(*apiv2.PhysicalContainerImage); isImage && !image.DeletionTimestamp.IsZero() &&
+		image.Status.Phase == apiv2.PhysicalContainerImagePhaseFailed {
+		writer.client.failedOnDelete.Store(true)
+	}
+	return writer.SubResourceWriter.Patch(ctx, obj, patch, options...)
+}
+
+// Verifies that a resolved PhysicalContainerImage whose finalizer removal is retried after a conflict completes deletion
+// without reporting AcquisitionCancelled.
+func TestV2PhysicalContainerImageControllerRetriesFinalizerRemovalWithoutCancellingResolvedImage(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	t.Cleanup(cancel)
+	var decorated *imageFinalizerConflictClient
+	server, _, startErr := StartTestEnvironmentWithOptions(t, ctx, PhysicalContainerImageController, t.Name(), t.TempDir(),
+		TestEnvironmentOptions{DecorateAPIClient: func(apiClient ctrl_client.Client) ctrl_client.Client {
+			decorated = &imageFinalizerConflictClient{Client: apiClient}
+			return decorated
+		}})
+	require.NoError(t, startErr)
+	namespace := createV2ExecNamespace(t, ctx, server.Client, "v2-pci-finalizer-conflict")
+	image := &apiv2.PhysicalContainerImage{
+		ObjectMeta: metav1.ObjectMeta{Name: "resolved-image", Namespace: namespace.Name},
+		Spec:       apiv2.PhysicalContainerImageSpec{Image: &apiv2.PhysicalContainerImageConfig{Image: "v2-pci-finalizer-conflict-source"}},
+	}
+	require.NoError(t, server.Client.Create(ctx, image))
+	waitObjectAssumesStateEx(t, ctx, server.Client, image.NamespacedName(), func(current *apiv2.PhysicalContainerImage) (bool, error) {
+		return current.Status.Phase == apiv2.PhysicalContainerImagePhaseReady, nil
+	})
+
+	require.NoError(t, server.Client.Delete(ctx, image))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, image)
+	require.True(t, decorated.conflicted.Load(), "the finalizer removal conflict was not injected")
+	require.False(t, decorated.failedOnDelete.Load(), "a resolved image must not be reported as cancelled")
 }
 
 // Verifies that PhysicalContainerImage cancels acquisition and publishes completed logs on

@@ -83,6 +83,8 @@ var NamespaceResources = []*CleanupResource{
 			(&apiv2.LogicalContainerTunnelProxy{}).GetGroupVersionResource(),
 			(&apiv2.LogicalProcess{}).GetGroupVersionResource(),
 			(&apiv2.LogicalContainer{}).GetGroupVersionResource(),
+			(&apiv2.ProjectProcess{}).GetGroupVersionResource(),
+			(&apiv2.ProjectContainer{}).GetGroupVersionResource(),
 		},
 	},
 	{
@@ -92,6 +94,16 @@ var NamespaceResources = []*CleanupResource{
 		GVR: (&apiv2.PhysicalContainerExec{}).GetGroupVersionResource(),
 		CleanUpAfter: []schema.GroupVersionResource{
 			(&apiv2.LogicalContainerExec{}).GetGroupVersionResource(),
+		},
+	},
+	{
+		GVR: (&apiv2.ProjectProcess{}).GetGroupVersionResource(),
+	},
+	{
+		GVR: (&apiv2.ProjectContainer{}).GetGroupVersionResource(),
+		CleanUpAfter: []schema.GroupVersionResource{
+			(&apiv2.LogicalContainerExec{}).GetGroupVersionResource(),
+			(&apiv2.PhysicalContainerExec{}).GetGroupVersionResource(),
 		},
 	},
 	{
@@ -115,6 +127,7 @@ var NamespaceResources = []*CleanupResource{
 		GVR: (&apiv2.PhysicalProcess{}).GetGroupVersionResource(),
 		CleanUpAfter: []schema.GroupVersionResource{
 			(&apiv2.LogicalProcess{}).GetGroupVersionResource(),
+			(&apiv2.ProjectProcess{}).GetGroupVersionResource(),
 		},
 	},
 	{
@@ -126,6 +139,7 @@ var NamespaceResources = []*CleanupResource{
 			(&apiv2.LogicalContainerTunnelProxy{}).GetGroupVersionResource(),
 			(&apiv2.PhysicalContainerExec{}).GetGroupVersionResource(),
 			(&apiv2.LogicalContainer{}).GetGroupVersionResource(),
+			(&apiv2.ProjectContainer{}).GetGroupVersionResource(),
 			(&apiv2.PhysicalContainerNetworkConnection{}).GetGroupVersionResource(),
 		},
 	},

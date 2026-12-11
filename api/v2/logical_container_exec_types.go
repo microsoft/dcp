@@ -128,6 +128,14 @@ func (resource *LogicalContainerExec) GetLogSource() *LogSource {
 	return resource.Status.RuntimeLogs
 }
 
+func (resource *LogicalContainerExec) GetLogStreams() LogStreams {
+	runtimeLogs := resource.Status.RuntimeLogs
+	if runtimeLogs == nil && (resource.Status.Phase == LogicalContainerExecPhaseExited || resource.Status.Phase == LogicalContainerExecPhaseFailed) {
+		runtimeLogs = &LogSource{Complete: true}
+	}
+	return LogStreams{OutputSupported: true, Runtime: runtimeLogs}
+}
+
 func (resource *LogicalContainerExec) Validate(context.Context) field.ErrorList {
 	errorList := ValidateNamespacedResourceMetadata(resource)
 	if commonapi.ResourceCreationProhibited.Load() && resource.DeletionTimestamp.IsZero() {
@@ -187,6 +195,7 @@ func (list *LogicalContainerExecList) GetItems() []*LogicalContainerExec {
 func init() { SchemeBuilder.Register(&LogicalContainerExec{}, &LogicalContainerExecList{}) }
 
 var _ apiserver_resource.Object = (*LogicalContainerExec)(nil)
+var _ LogStreamingResource = (*LogicalContainerExec)(nil)
 var _ apiserver_resource.ObjectWithStatusSubResource = (*LogicalContainerExec)(nil)
 var _ apiserver_resource.StatusSubResource = (*LogicalContainerExecStatus)(nil)
 var _ apiserver_resource.ObjectList = (*LogicalContainerExecList)(nil)

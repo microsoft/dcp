@@ -52,7 +52,7 @@ func NewContainerCommand(log logr.Logger) (*cobra.Command, error) {
 
 This command is used to ensure that containers are properly cleaned up when
 DCP terminates unexpectedly. It performs a graceful stop followed by removal of the container
-unless --stop-only is specified.`,
+unless --stop-only is specified, which retains a container that has started.`,
 		RunE:         monitorContainer(log),
 		SilenceUsage: true,
 		Args:         cobra.NoArgs,
@@ -69,7 +69,7 @@ unless --stop-only is specified.`,
 		return nil, flagErr
 	}
 
-	containerCmd.Flags().BoolVar(&containerStopOnly, "stop-only", false, "Stop the container when the monitored process exits, but do not remove it")
+	containerCmd.Flags().BoolVar(&containerStopOnly, "stop-only", false, "Stop the container when the monitored process exits, but do not remove it unless it never started")
 
 	// Mostly for testing purposes.
 	containerCmd.Flags().DurationVar(&containerPollInterval, "containerPollInterval", defaultContainerPollInterval,
@@ -213,7 +213,8 @@ func doCleanupContainer(
 		}
 	}
 
-	if stopOnly {
+	// A container that never started holds nothing worth retaining, and leaving it would let a later start run unmonitored.
+	if stopOnly && container.Status != containers.ContainerStatusCreated {
 		return nil
 	}
 

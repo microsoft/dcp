@@ -10,6 +10,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -49,7 +50,7 @@ func TestCreatePhysicalResourcePreservesCreationFlow(t *testing.T) {
 			existing := desired.DeepCopy()
 			existing.UID = "committed-image"
 			existing.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(owner, apiv2.GroupVersion.WithKind("LogicalContainer"))}
-			InitializePhysicalResourceFinalizers(existing, physicalContainerImageFinalizer)
+			AddLogicalPhysicalHoldFinalizer(existing)
 			builder := fake.NewClientBuilder().WithScheme(scheme)
 			if scenario != "success" {
 				builder = builder.WithObjects(existing)
@@ -63,7 +64,7 @@ func TestCreatePhysicalResourcePreservesCreationFlow(t *testing.T) {
 			var pending unobservedLogicalChildren
 			var uid types.UID
 			validated := false
-			declared, declarationErr := createPhysicalResource(t.Context(), client, reader, owner, desired, physicalContainerImageFinalizer,
+			declared, declarationErr := createPhysicalResource(t.Context(), client, reader, owner, desired,
 				&uid, &pending, func(*apiv2.PhysicalContainerImage) error { validated = true; return nil })
 			require.Equal(t, 1, client.calls)
 			require.Len(t, pending, 1)
@@ -137,7 +138,7 @@ func TestLogicalChildConfirmationSeparatesKinds(t *testing.T) {
 	require.Equal(t, []types.NamespacedName{image.NamespacedName()}, reader.calls)
 }
 
-// Verifies that logical state snapshots do not share mutable child-creation tracking.
+// Verifies that logical and Project state snapshots do not share mutable child-creation tracking.
 func TestLogicalChildTrackingClonesIndependently(t *testing.T) {
 	t.Parallel()
 	for name, clone := range map[string]func(unobservedLogicalChildren) unobservedLogicalChildren{
@@ -157,6 +158,14 @@ func TestLogicalChildTrackingClonesIndependently(t *testing.T) {
 			data := &logicalContainerExecData{unobservedChildren: pending}
 			return data.Clone().unobservedChildren
 		},
+		"project-container": func(pending unobservedLogicalChildren) unobservedLogicalChildren {
+			data := &projectContainerData{projectData: projectData{unobservedChildren: pending}}
+			return data.Clone().unobservedChildren
+		},
+		"project-process": func(pending unobservedLogicalChildren) unobservedLogicalChildren {
+			data := &projectProcessData{projectData: projectData{unobservedChildren: pending}}
+			return data.Clone().unobservedChildren
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			child := &apiv2.PhysicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "child"}}
@@ -170,16 +179,16 @@ func TestLogicalChildTrackingClonesIndependently(t *testing.T) {
 	}
 }
 
-// Verifies that InitializePhysicalResourceFinalizers preserves existing finalizers without aliasing
-// their storage and installs each required finalizer only once.
-func TestInitializePhysicalResourceFinalizers(t *testing.T) {
+// Verifies that AddLogicalPhysicalHoldFinalizer preserves existing finalizers without aliasing
+// their storage and installs the logical hold finalizer only once.
+func TestAddLogicalPhysicalHoldFinalizer(t *testing.T) {
 	t.Parallel()
 	existing := make([]string, 1, 3)
 	existing[0] = "other.example.com/owner"
 	image := &apiv2.PhysicalContainerImage{ObjectMeta: metav1.ObjectMeta{Finalizers: existing}}
-	InitializePhysicalResourceFinalizers(image, physicalContainerImageFinalizer)
-	InitializePhysicalResourceFinalizers(image, physicalContainerImageFinalizer)
-	require.Equal(t, []string{existing[0], LogicalPhysicalHoldFinalizer, physicalContainerImageFinalizer}, image.Finalizers)
+	AddLogicalPhysicalHoldFinalizer(image)
+	AddLogicalPhysicalHoldFinalizer(image)
+	require.Equal(t, []string{existing[0], LogicalPhysicalHoldFinalizer}, image.Finalizers)
 	require.Equal(t, []string{existing[0], "", ""}, existing[:cap(existing)])
 }
 
@@ -235,4 +244,31 @@ func TestReleaseLogicalPhysicalHoldFinalizer(t *testing.T) {
 	saved := &apiv2.PhysicalContainerImage{}
 	require.NoError(t, client.Get(ctx, image.NamespacedName(), saved))
 	require.Equal(t, []string{physicalContainerImageFinalizer, "other.example.com/owner"}, saved.Finalizers)
+}
+
+// Verifies that requestPhysicalStop sets spec.stop on both PhysicalContainer and PhysicalProcess
+// and is a no-op when stop is already set.
+func TestRequestPhysicalStop(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, 0)
+	defer cancel()
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv2.AddToScheme(scheme))
+	container := &apiv2.PhysicalContainer{ObjectMeta: metav1.ObjectMeta{Name: "container", Namespace: "test"}}
+	processResource := &apiv2.PhysicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: "test"}}
+	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(container, processResource).Build()
+	require.NoError(t, client.Get(ctx, container.NamespacedName(), container))
+	require.NoError(t, client.Get(ctx, processResource.NamespacedName(), processResource))
+
+	require.NoError(t, requestPhysicalStop(ctx, client, container, logr.Discard()))
+	require.NoError(t, requestPhysicalStop(ctx, client, processResource, logr.Discard()))
+	require.NoError(t, client.Get(ctx, container.NamespacedName(), container))
+	require.NoError(t, client.Get(ctx, processResource.NamespacedName(), processResource))
+	require.True(t, container.Spec.Stop)
+	require.True(t, processResource.Spec.Stop)
+
+	// Calling again when Spec.Stop is already true skips patching, even with a stale ResourceVersion.
+	stale := container.DeepCopy()
+	stale.ResourceVersion = "stale"
+	require.NoError(t, requestPhysicalStop(ctx, client, stale, logr.Discard()))
 }

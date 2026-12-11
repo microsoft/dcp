@@ -416,7 +416,7 @@ func (r *LogicalProcessReconciler) ensureLogicalPhysicalProcess(
 		if ownerErr != nil {
 			return nil, fmt.Errorf("could not set physical process owner: %w", ownerErr)
 		}
-		InitializePhysicalResourceFinalizers(physical, physicalProcessFinalizer)
+		AddLogicalPhysicalHoldFinalizer(physical)
 		data.unobservedChildren.recordCreateAttempt(physical)
 		createErr := r.Create(ctx, physical)
 		if physical.UID != "" {
@@ -488,7 +488,10 @@ func handleLogicalProcessCreating(
 		if data.state == logicalProcessStateCreating {
 			data.message = "Waiting for the physical controller to cancel process startup."
 		}
-		return change | reconciler.requestPhysicalStop(ctx, physical, data, log)
+		if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
+			data.message = fmt.Sprintf("Failed to request physical process stop: %v", stopErr)
+		}
+		return change | additionalReconciliationNeeded
 	}
 	if data.state == logicalProcessStateRunning && len(resource.Spec.Ports) > 0 {
 		if _, endpointErr := syncLogicalEndpoints(ctx, reconciler.Client, reconciler.NoCacheClient, resource, data, logicalProcessOwnerUIDField, &data.unobservedChildren, true); endpointErr != nil {
@@ -528,7 +531,10 @@ func handleLogicalProcessRunning(
 	change |= statusChange
 	data.updateLifecycleFromPhysicalProcess(physical)
 	if resource.Spec.Stop && !data.terminal() {
-		return change | reconciler.requestPhysicalStop(ctx, physical, data, log)
+		if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
+			data.message = fmt.Sprintf("Failed to request physical process stop: %v", stopErr)
+		}
+		return change | additionalReconciliationNeeded
 	}
 	if data.state != logicalProcessStateRunning {
 		return change | additionalReconciliationNeeded
@@ -566,28 +572,14 @@ func handleLogicalProcessStopping(
 	if data.terminal() {
 		return change | additionalReconciliationNeeded
 	}
-	change |= reconciler.requestPhysicalStop(ctx, physical, data, log)
+	if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
+		data.message = fmt.Sprintf("Failed to request physical process stop: %v", stopErr)
+	}
+	change |= additionalReconciliationNeeded
 	if data.lease != nil && logicalPhysicalProcessStartupSettled(physical) {
 		change |= reconciler.persistLogicalProcess(ctx, resource, data, physical, log)
 	}
 	return change
-}
-
-func (r *LogicalProcessReconciler) requestPhysicalStop(
-	ctx context.Context, physical *apiv2.PhysicalProcess, data *logicalProcessData, log logr.Logger,
-) objectChange {
-	if !physical.Spec.Stop {
-		patch := ctrl_client.MergeFromWithOptions(physical.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
-		update := physical.DeepCopy()
-		update.Spec.Stop = true
-		stopErr := r.Patch(ctx, update, patch)
-		if stopErr != nil {
-			log.Error(stopErr, "Failed to request physical process stop")
-
-			data.message = fmt.Sprintf("Failed to request physical process stop: %v", stopErr)
-		}
-	}
-	return additionalReconciliationNeeded
 }
 
 func handleLogicalProcessTerminal(
@@ -608,8 +600,8 @@ func handleLogicalProcessTerminal(
 	if data.physicalUID == "" {
 		return change
 	}
-	lookupData := *data
-	physical, getErr := reconciler.findPhysicalProcess(ctx, resource, &lookupData, "")
+	lookupData := data.Clone()
+	physical, getErr := reconciler.findPhysicalProcess(ctx, resource, lookupData, "")
 	if getErr != nil {
 		log.Error(getErr, "Failed to get terminal physical process")
 		if lookupData.state == logicalProcessStateMissing {
@@ -619,6 +611,13 @@ func handleLogicalProcessTerminal(
 	}
 	statusChange, _ := applyLogicalProcessPhysicalStatus(resource, physical)
 	change |= statusChange
+	// A terminal logical process never leaves a process it launched running; referenced and retained processes
+	// outlive their owner, as on deletion.
+	if !physical.Spec.Stop && physical.Spec.Process != nil && !physical.Spec.Process.RetainRuntimeProcess {
+		if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
+			change |= additionalReconciliationNeeded
+		}
+	}
 	return change
 }
 
@@ -844,7 +843,10 @@ func handleLogicalProcessUnknown(
 	previouslyStarted := data.started
 	data.updateLifecycleFromPhysicalProcess(physical)
 	if resource.Spec.Stop && !data.terminal() {
-		return change | reconciler.requestPhysicalStop(ctx, physical, data, log)
+		if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
+			data.message = fmt.Sprintf("Failed to request physical process stop: %v", stopErr)
+		}
+		return change | additionalReconciliationNeeded
 	}
 	if data.state != logicalProcessStateUnknown {
 		if data.state == logicalProcessStateRunning {

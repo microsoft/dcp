@@ -383,7 +383,7 @@ func (r *LogicalContainerTunnelProxyReconciler) ensurePhysicalContainerImage(
 			}},
 		}
 
-		createdImage, createErr := createPhysicalResource(ctx, r.Client, r.NoCacheClient, proxy, desiredImage, physicalContainerImageFinalizer,
+		createdImage, createErr := createPhysicalResource(ctx, r.Client, r.NoCacheClient, proxy, desiredImage,
 			&data.imageUID, &data.unobservedChildren, func(existing *apiv2.PhysicalContainerImage) error {
 				expected := desiredImage.Spec.DeepCopy()
 				if existing.Spec.Image != nil && existing.Spec.Image.Build != nil {
@@ -545,7 +545,7 @@ func (r *LogicalContainerTunnelProxyReconciler) ensurePhysicalContainer(
 			}},
 		}
 
-		createdContainer, createErr := createPhysicalResource(ctx, r.Client, r.NoCacheClient, proxy, desiredContainer, physicalContainerFinalizer,
+		createdContainer, createErr := createPhysicalResource(ctx, r.Client, r.NoCacheClient, proxy, desiredContainer,
 			&data.containerUID, &data.unobservedChildren, nil)
 		if createErr != nil {
 			log.Error(createErr, "Failed to declare tunnel container")
@@ -1262,8 +1262,8 @@ func handleLogicalTunnelProxyTerminal(
 
 	if data.imageBuildPlan != nil {
 		// The image may still be building after the proxy stopped; its watch reconciles the proxy once acquisition settles.
-		imageLookupData := *data
-		image, imageErr := r.findPhysicalContainerImage(ctx, proxy, &imageLookupData)
+		imageLookupData := data.Clone()
+		image, imageErr := r.findPhysicalContainerImage(ctx, proxy, imageLookupData)
 		if imageErr != nil {
 			log.Error(imageErr, "Failed to get terminal tunnel image")
 			change |= additionalReconciliationNeeded

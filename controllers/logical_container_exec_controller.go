@@ -234,10 +234,6 @@ func (r *LogicalContainerExecReconciler) resolveExecutionTarget(
 		data.fail(apiv2.LogicalContainerExecReasonFailedToStart, "The target LogicalContainer has exited, failed, or is being deleted.")
 		return nil, nil
 	}
-	if target.Spec.Stop {
-		data.fail(apiv2.LogicalContainerExecReasonFailedToStart, "The target LogicalContainer is stopping.")
-		return nil, nil
-	}
 	if condition == nil || condition.Status != metav1.ConditionTrue ||
 		target.Status.Phase != apiv2.LogicalContainerPhaseRunning || target.Status.PhysicalContainerRef == "" {
 		data.reason, data.message = apiv2.LogicalContainerExecReasonStarting, "Waiting for logical container readiness."
@@ -275,7 +271,7 @@ func (reconciler *LogicalContainerExecReconciler) ensureLogicalPhysicalContainer
 			data.fail(apiv2.LogicalContainerExecReasonFailedToStart, ownerErr.Error())
 			return noChange
 		}
-		InitializePhysicalResourceFinalizers(physical, physicalContainerExecFinalizer)
+		AddLogicalPhysicalHoldFinalizer(physical)
 		data.unobservedChildren.recordCreateAttempt(physical)
 		createErr := reconciler.Create(ctx, physical)
 		if physical.UID != "" {
@@ -505,8 +501,8 @@ func handleLogicalContainerExecTerminal(
 	if data.physicalUID == "" || data.state == logicalContainerExecStateMissing {
 		return noChange
 	}
-	lookupData := *data
-	physical, getErr := reconciler.findPhysicalContainerExec(ctx, resource, &lookupData)
+	lookupData := data.Clone()
+	physical, getErr := reconciler.findPhysicalContainerExec(ctx, resource, lookupData)
 	if getErr != nil {
 		log.Error(getErr, "Failed to refresh terminal physical execution")
 		if lookupData.state == logicalContainerExecStateMissing {

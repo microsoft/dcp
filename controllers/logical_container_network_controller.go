@@ -361,7 +361,7 @@ func (r *LogicalContainerNetworkReconciler) createPhysicalContainerNetwork(
 	physical := &apiv2.PhysicalContainerNetwork{
 		ObjectMeta: metav1.ObjectMeta{Name: "logical-" + string(network.UID), Namespace: network.Namespace}, Spec: spec,
 	}
-	InitializePhysicalResourceFinalizers(physical, physicalContainerNetworkFinalizer)
+	AddLogicalPhysicalHoldFinalizer(physical)
 	ownerErr := ctrl.SetControllerReference(network, physical, r.Scheme())
 	if ownerErr != nil {
 		return nil, fmt.Errorf("set physical network owner: %w", ownerErr)
@@ -492,8 +492,8 @@ func handleLogicalContainerNetworkTerminal(
 	if data.physicalNetworkUID == "" {
 		return change
 	}
-	lookupData := *data
-	physical, lookupErr := reconciler.findLogicalNetworkPhysical(ctx, network, &lookupData, reconciler.Client,
+	lookupData := data.Clone()
+	physical, lookupErr := reconciler.findLogicalNetworkPhysical(ctx, network, lookupData, reconciler.Client,
 		ctrl_client.MatchingFields{logicalNetworkOwnerUIDField: string(network.UID)})
 	if lookupErr != nil {
 		log.Error(lookupErr, "Failed to get terminal physical network")

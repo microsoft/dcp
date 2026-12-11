@@ -52,6 +52,10 @@ func (c *TestContainerOrchestratorClient) RunContainer(_ context.Context, _ RunC
 	return "", unsupportedOperationError("RunContainer")
 }
 
+func (c *TestContainerOrchestratorClient) StartAttachedContainer(_ context.Context, _ StartAttachedContainerOptions) (<-chan int32, error) {
+	return nil, unsupportedOperationError("StartAttachedContainer")
+}
+
 func (c *TestContainerOrchestratorClient) ListContainers(_ context.Context, _ ListContainersOptions) ([]ListedContainer, error) {
 	return nil, unsupportedOperationError("ListContainers")
 }
@@ -66,6 +70,13 @@ func (c *TestContainerOrchestratorClient) AttachContainer(_ context.Context, _ A
 
 func (c *TestContainerOrchestratorClient) CreateFiles(_ context.Context, _ CreateFilesOptions) error {
 	return unsupportedOperationError("CreateFiles")
+}
+
+func (c *TestContainerOrchestratorClient) CopyFiles(_ context.Context, options CopyFilesOptions) error {
+	if options.Archive != nil {
+		_ = options.Archive.Close()
+	}
+	return unsupportedOperationError("CopyFiles")
 }
 
 func (c *TestContainerOrchestratorClient) ApplyImageLayers(_ context.Context, _ ApplyImageLayersOptions) (string, error) {

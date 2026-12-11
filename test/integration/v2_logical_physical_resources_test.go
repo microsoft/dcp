@@ -314,7 +314,7 @@ func TestV2LogicalContainerDiscoversAndDeletesOwnedPhysicalResources(t *testing.
 					image := &apiv2.PhysicalContainerImage{
 						ObjectMeta: metadata, Spec: apiv2.PhysicalContainerImageSpec{Image: logical.Spec.Container.Image.DeepCopy()},
 					}
-					controllers.InitializePhysicalResourceFinalizers(image, apiv2.GroupName+"/physicalcontainerimage-reconciler")
+					controllers.AddLogicalPhysicalHoldFinalizer(image)
 					require.NoError(t, server.Client.Create(ctx, image))
 					waitObjectAssumesStateEx(t, ctx, server.Client, image.NamespacedName(), func(current *apiv2.PhysicalContainerImage) (bool, error) {
 						return current.Status.Phase == apiv2.PhysicalContainerImagePhaseReady, nil
@@ -323,7 +323,7 @@ func TestV2LogicalContainerDiscoversAndDeletesOwnedPhysicalResources(t *testing.
 					physical := &apiv2.PhysicalContainer{
 						ObjectMeta: metadata, Spec: apiv2.PhysicalContainerSpec{ContainerID: runtimeID},
 					}
-					controllers.InitializePhysicalResourceFinalizers(physical, apiv2.GroupName+"/physicalcontainer-reconciler")
+					controllers.AddLogicalPhysicalHoldFinalizer(physical)
 					require.NoError(t, server.Client.Create(ctx, physical))
 					waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
 						ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
@@ -342,7 +342,7 @@ func TestV2LogicalContainerDiscoversAndDeletesOwnedPhysicalResources(t *testing.
 						ContainerName: logical.Spec.ContainerName, ImageRef: "owned-child-0",
 					}},
 				}
-				controllers.InitializePhysicalResourceFinalizers(physical, apiv2.GroupName+"/physicalcontainer-reconciler")
+				controllers.AddLogicalPhysicalHoldFinalizer(physical)
 				require.NoError(t, server.Client.Create(ctx, physical))
 				waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
 					return current.Status.Phase == apiv2.PhysicalContainerPhaseRunning, nil
@@ -515,7 +515,7 @@ func TestV2LogicalContainerPendingAcquiresOwnedImage(t *testing.T) {
 					},
 					Spec: apiv2.PhysicalContainerImageSpec{Image: logical.Spec.Container.Image.DeepCopy()},
 				}
-				controllers.InitializePhysicalResourceFinalizers(image, apiv2.GroupName+"/physicalcontainerimage-reconciler")
+				controllers.AddLogicalPhysicalHoldFinalizer(image)
 				require.NoError(t, server.Client.Create(ctx, image))
 				ownedImageUID = image.UID
 				waitObjectAssumesStateEx(t, ctx, server.Client, image.NamespacedName(), func(current *apiv2.PhysicalContainerImage) (bool, error) {
@@ -532,7 +532,7 @@ func TestV2LogicalContainerPendingAcquiresOwnedImage(t *testing.T) {
 				if testCase.confirmTemplate {
 					physical.Name = "logical-" + string(logical.UID)
 				}
-				controllers.InitializePhysicalResourceFinalizers(physical, apiv2.GroupName+"/physicalcontainer-reconciler")
+				controllers.AddLogicalPhysicalHoldFinalizer(physical)
 				require.NoError(t, server.Client.Create(ctx, physical))
 				ownedContainerUID = physical.UID
 				waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
@@ -711,8 +711,8 @@ func TestV2LogicalContainerDeletesWithoutInitializingLifecycle(t *testing.T) {
 					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(logical, apiv2.GroupVersion.WithKind("LogicalContainer"))}}
 				physical := &apiv2.PhysicalContainer{ObjectMeta: metadata, Spec: apiv2.PhysicalContainerSpec{ContainerID: "uninitialized-container-id"}}
 				image := &apiv2.PhysicalContainerImage{ObjectMeta: metadata, Spec: apiv2.PhysicalContainerImageSpec{ImageID: "uninitialized-image-id"}}
-				controllers.InitializePhysicalResourceFinalizers(physical, apiv2.GroupName+"/physicalcontainer-reconciler")
-				controllers.InitializePhysicalResourceFinalizers(image, apiv2.GroupName+"/physicalcontainerimage-reconciler")
+				controllers.AddLogicalPhysicalHoldFinalizer(physical)
+				controllers.AddLogicalPhysicalHoldFinalizer(image)
 				require.NoError(t, server.Client.Create(ctx, physical))
 				require.NoError(t, server.Client.Create(ctx, image))
 				gated.containerHidden.Store(true)
@@ -813,8 +813,7 @@ func TestV2LogicalContainerDeletesUnobservedPhysicalAfterNamespaceTermination(t 
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	require.Len(t, physical.Finalizers, 2)
-	require.Contains(t, physical.Finalizers, controllers.LogicalPhysicalHoldFinalizer)
+	require.Equal(t, []string{controllers.LogicalPhysicalHoldFinalizer}, physical.Finalizers)
 	require.Empty(t, physical.Status.Conditions)
 	require.NoError(t, server.Client.Delete(ctx, physical))
 	require.NoError(t, server.Client.Delete(ctx, namespace))
@@ -866,8 +865,9 @@ func (client *physicalResourceStatusConflicts) Patch(ctx context.Context, obj ct
 }
 
 // Verifies that removing either owned physical resource's logical hold reports terminal failure,
-// including after physical resource deletion and a later metadata wake, without recreating the physical resource
-// or falsely completing its last observed log source.
+// including after physical resource deletion and a later metadata wake, without recreating the physical resource.
+// A container whose own hold was removed keeps running without its log source completing; a container that is
+// still owned after its image's hold was removed is stopped by the failed logical container.
 func TestV2LogicalContainerRejectsUnauthorizedPhysicalRelease(t *testing.T) {
 	t.Parallel()
 	for _, physicalResourceKind := range []string{"container", "image"} {
@@ -931,14 +931,22 @@ func TestV2LogicalContainerRejectsUnauthorizedPhysicalRelease(t *testing.T) {
 				ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
 				return current.Status.Phase == apiv2.LogicalContainerPhaseFailed && ready != nil && ready.Reason == string(reason), nil
 			})
-			require.Equal(t, running.Status.RuntimeLogs, unknown.Status.RuntimeLogs)
 			require.Equal(t, running.Status.StartupLogs, unknown.Status.StartupLogs)
-			require.NoError(t, orchestrator.SimulateContainerLogging(running.Status.ContainerID,
-				apiv1.LogStreamSourceStdout, []byte("after-release\n")))
-			continued := make([]byte, len("after-release\n"))
-			_, continuedErr := io.ReadFull(follower, continued)
-			require.NoError(t, continuedErr)
-			require.Equal(t, "after-release\n", string(continued))
+			if physicalResourceKind == "container" {
+				// Without its hold the container is no longer verifiably owned, so it keeps running and streaming.
+				require.Equal(t, running.Status.RuntimeLogs, unknown.Status.RuntimeLogs)
+				require.NoError(t, orchestrator.SimulateContainerLogging(running.Status.ContainerID,
+					apiv1.LogStreamSourceStdout, []byte("after-release\n")))
+				continued := make([]byte, len("after-release\n"))
+				_, continuedErr := io.ReadFull(follower, continued)
+				require.NoError(t, continuedErr)
+				require.Equal(t, "after-release\n", string(continued))
+			} else {
+				// The container is still verifiably owned, so the failed logical container stops it.
+				waitObjectAssumesStateEx(t, ctx, server.Client, name, func(current *apiv2.PhysicalContainer) (bool, error) {
+					return current.Spec.Stop && current.Status.Phase == apiv2.PhysicalContainerPhaseExited, nil
+				})
+			}
 			require.NoError(t, server.Client.Delete(ctx, physicalResource))
 			switch currentPhysical := physicalResource.(type) {
 			case *apiv2.PhysicalContainer:

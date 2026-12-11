@@ -11,9 +11,9 @@
 # script to match. See also the comments above those targets in the Makefile.
 #
 # The sequence implemented here mirrors, for the non-make-4.4 TEST_PREREQS:
-#   generate-grpc build-dcp build-dcptun-containerexe
+#   generate-grpc build-dcp build-dcptun-containerexe cache-delve
 #   container-probe-tool-containerexe delay-tool lfwriter-tool
-#   parrot-tool parrot-tool-containerexe termchild-tool
+#   parrot-tool parrot-tool-containerexe projectdebug-tool termchild-tool
 # followed by `go test ./... -coverprofile cover.out -count 1 -timeout 20m`.
 #
 # The Windows CI job runs with CGO_ENABLED=0, so no C toolchain (mingw/gcc) is
@@ -181,6 +181,25 @@ function Build-TestPrereqs {
     Invoke-GoBuild -Output (Join-Path $ToolBin 'termchild.exe') -Package 'github.com/microsoft/dcp/test/termchild'
     # parrot-tool-containerexe (static Linux binary for the scratch-based test image)
     Invoke-GoBuild -Output (Join-Path $ToolBin 'parrot_c') -Package 'github.com/microsoft/dcp/test/parrot' -TargetGoos 'linux' -CgoEnabled '0'
+
+    $savedGoos = $env:GOOS
+    $savedGoarch = $env:GOARCH
+    $savedCgoEnabled = $env:CGO_ENABLED
+    try {
+        $env:GOOS = ''
+        $env:GOARCH = ''
+        $env:CGO_ENABLED = '0'
+        Invoke-Native -Description 'cache registered Delve Go tool' -Script {
+            & go tool -n github.com/go-delve/delve/cmd/dlv
+        }
+        Invoke-Native -Description 'build Project debug target' -Script {
+            & go build '-gcflags=all=-N -l' -o (Join-Path $ToolBin 'projectdebug.exe') 'github.com/microsoft/dcp/test/projectdebug'
+        }
+    } finally {
+        $env:GOOS = $savedGoos
+        $env:GOARCH = $savedGoarch
+        $env:CGO_ENABLED = $savedCgoEnabled
+    }
 }
 
 function Invoke-Tests {

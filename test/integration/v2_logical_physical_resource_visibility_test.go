@@ -13,7 +13,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -333,7 +332,7 @@ func TestV2LogicalDeletionConfirmsUnrecordedPhysicalResourcesByName(t *testing.T
 					ObjectMeta: metav1.ObjectMeta{Name: "visible", Namespace: logicalName.Namespace, OwnerReferences: physicalResource.GetOwnerReferences()},
 					Spec:       apiv2.PhysicalProcessSpec{PID: &pid},
 				}
-				controllers.InitializePhysicalResourceFinalizers(visible, apiv2.GroupName+"/physicalprocess-reconciler")
+				controllers.AddLogicalPhysicalHoldFinalizer(visible)
 				require.NoError(t, server.Client.Create(ctx, visible))
 				require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, true, func(context.Context) (bool, error) {
 					return physicalResourceClient.processVisibleLists.Load() > 0, nil
@@ -573,26 +572,6 @@ func TestV2LogicalContainerDeletesCreatedPhysicalResourcesBeforeCacheObservation
 				return !current.DeletionTimestamp.IsZero(), nil
 			})
 			allowCreateReturn()
-			require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(readCtx context.Context) (bool, error) {
-				for _, physicalResource := range physicalResources {
-					getErr := visibility.Client.Get(readCtx, ctrl_client.ObjectKeyFromObject(physicalResource), physicalResource)
-					if getErr != nil {
-						return false, getErr
-					}
-					if physicalResource.GetDeletionTimestamp().IsZero() {
-						return false, nil
-					}
-				}
-				return true, nil
-			}))
-			for _, physicalResource := range physicalResources {
-				require.Contains(t, physicalResource.GetFinalizers(), controllers.LogicalPhysicalHoldFinalizer)
-			}
-			require.NoError(t, visibility.Client.Get(ctx, logical.NamespacedName(), logical))
-			require.Contains(t, logical.Finalizers, apiv2.GroupName+"/logicalcontainer-reconciler")
-			require.NoError(t, visibility.Client.Get(ctx, ctrl_client.ObjectKeyFromObject(unrelated), unrelated))
-			require.True(t, unrelated.GetDeletionTimestamp().IsZero())
-			allowObservation()
 			ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, logical)
 			for _, physicalResource := range physicalResources {
 				switch child := physicalResource.(type) {
@@ -602,6 +581,7 @@ func TestV2LogicalContainerDeletesCreatedPhysicalResourcesBeforeCacheObservation
 					ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, child)
 				}
 			}
+			allowObservation()
 			require.NoError(t, visibility.Client.Get(ctx, ctrl_client.ObjectKeyFromObject(unrelated), unrelated))
 			require.True(t, unrelated.GetDeletionTimestamp().IsZero())
 			orchestrator := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)

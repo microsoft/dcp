@@ -36,6 +36,40 @@ type liveLogSource struct {
 	stopped chan error
 }
 
+type delayedLogSource struct {
+	delay time.Duration
+}
+
+func (source *delayedLogSource) CaptureContainerLogs(
+	ctx context.Context, _ string, stdout, stderr usvc_io.WriteSyncerCloser, _ containers.StreamContainerLogsOptions,
+) error {
+	go func() {
+		defer func() {
+			_ = stdout.Close()
+			_ = stderr.Close()
+		}()
+		writer := usvc_io.NewTimestampWriter(stdout)
+		for _, line := range []string{"delayed-first\n", "delayed-second\n"} {
+			timer := time.NewTimer(source.delay)
+			select {
+			case <-ctx.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				return
+			case <-timer.C:
+			}
+			if _, writeErr := writer.Write([]byte(line)); writeErr != nil {
+				return
+			}
+		}
+	}()
+	return nil
+}
+
 func (source *liveLogSource) CaptureContainerLogs(
 	ctx context.Context, _ string, stdout, stderr usvc_io.WriteSyncerCloser, _ containers.StreamContainerLogsOptions,
 ) error {
@@ -238,6 +272,269 @@ func TestContainerLogsRemainAvailableAfterFailedStart(t *testing.T) {
 	}
 	require.Equal(t, "shared-output\n", output.String())
 	require.Equal(t, 1, source.captures)
+}
+
+// Verifies that following a completed container capture allows delayed output and gaps between chunks to drain.
+func TestCompletedContainerCaptureAllowsGracefulDrain(t *testing.T) {
+	t.Parallel()
+	hostCtx, cancelHost := testutil.GetTestContext(t, time.Minute)
+	defer cancelHost()
+	hostCtx = context.WithValue(hostCtx, contextdata.HostLifetimeContextKey, hostCtx)
+	streamCtx, cancelStream := context.WithCancel(hostCtx)
+	source := &delayedLogSource{delay: logs.FollowStreamCancellationDelay / 4}
+	streamer := &resourceLogStreamer{
+		sessions: make(map[types.UID]map[uint64]*logSession), source: source,
+		captures: logs.NewLogDescriptorSet(hostCtx, t.TempDir(), logr.Discard()), log: logr.Discard(),
+	}
+	defer func() { require.NoError(t, streamer.Dispose()) }()
+	physical := &apiv2.PhysicalContainer{
+		ObjectMeta: metav1.ObjectMeta{Name: "physical", Namespace: "namespace", UID: "completed-uid"},
+		Status: apiv2.PhysicalContainerStatus{
+			ContainerID: "runtime-id", Phase: apiv2.PhysicalContainerPhaseExited,
+		},
+	}
+	reader, writer := io.Pipe()
+	defer func() { require.NoError(t, reader.Close()) }()
+	defer func() { require.NoError(t, writer.Close()) }()
+	status, done, streamErr := streamer.StreamLogs(streamCtx, writer, physical,
+		&apiv2.ResourceLogOptions{Follow: true}, logr.Discard())
+	require.NoError(t, streamErr)
+	require.Equal(t, logstream.ResourceStreamStatusStreaming, status)
+	output := make([]byte, len("delayed-first\ndelayed-second\n"))
+	_, readErr := io.ReadFull(reader, output)
+	require.NoError(t, readErr)
+	require.Equal(t, "delayed-first\ndelayed-second\n", string(output))
+	cancelStream()
+	select {
+	case <-done:
+	case <-hostCtx.Done():
+		t.Fatal("completed container stream did not stop after cancellation")
+	}
+}
+
+// Verifies that a one-shot read of a completed container capture returns all output written before the capture
+// closes, including output arriving after a gap, and completes once the capture closes.
+func TestCompletedContainerCaptureOneShotReadWaitsForCaptureClose(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	ctx = context.WithValue(ctx, contextdata.HostLifetimeContextKey, ctx)
+	streamer := &resourceLogStreamer{
+		sessions: make(map[types.UID]map[uint64]*logSession), source: &delayedLogSource{delay: logs.FollowStreamCancellationDelay / 10},
+		captures: logs.NewLogDescriptorSet(ctx, t.TempDir(), logr.Discard()), log: logr.Discard(),
+	}
+	defer func() { require.NoError(t, streamer.Dispose()) }()
+	physical := &apiv2.PhysicalContainer{
+		ObjectMeta: metav1.ObjectMeta{Name: "physical", Namespace: "namespace", UID: "one-shot-uid"},
+		Status:     apiv2.PhysicalContainerStatus{ContainerID: "runtime-id", Phase: apiv2.PhysicalContainerPhaseExited},
+	}
+	var output bytes.Buffer
+	start := time.Now()
+	status, done, streamErr := streamer.StreamLogs(ctx, &output, physical, &apiv2.ResourceLogOptions{}, logr.Discard())
+	require.NoError(t, streamErr)
+	require.Equal(t, logstream.ResourceStreamStatusStreaming, status)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		require.FailNow(t, "one-shot container log stream did not finish")
+	}
+	require.Equal(t, "delayed-first\ndelayed-second\n", output.String())
+	require.Less(t, time.Since(start), logs.FollowStreamCancellationDelay)
+}
+
+// Verifies that a one-shot read of a running container's capture returns output the capture writes after a pause in
+// its history, and ends once the capture stops growing rather than at the first end of the capture file.
+func TestRunningContainerCaptureOneShotReadWaitsForQuietCapture(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	ctx = context.WithValue(ctx, contextdata.HostLifetimeContextKey, ctx)
+	// The gap exceeds the follow reader's retry interval, so the reader reaches the end of the file between lines.
+	streamer := &resourceLogStreamer{
+		sessions: make(map[types.UID]map[uint64]*logSession), source: &delayedLogSource{delay: runningCaptureQuietDelay / 2},
+		captures: logs.NewLogDescriptorSet(ctx, t.TempDir(), logr.Discard()), log: logr.Discard(),
+	}
+	defer func() { require.NoError(t, streamer.Dispose()) }()
+	physical := &apiv2.PhysicalContainer{
+		ObjectMeta: metav1.ObjectMeta{Name: "physical", Namespace: "namespace", UID: "running-one-shot-uid"},
+		Status: apiv2.PhysicalContainerStatus{ContainerID: "runtime-id", Phase: apiv2.PhysicalContainerPhaseRunning,
+			StartedAt: metav1.NowMicro()},
+	}
+	var output bytes.Buffer
+	status, done, streamErr := streamer.StreamLogs(ctx, &output, physical, &apiv2.ResourceLogOptions{}, logr.Discard())
+	require.NoError(t, streamErr)
+	require.Equal(t, logstream.ResourceStreamStatusStreaming, status)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		require.FailNow(t, "one-shot running container log stream did not finish")
+	}
+	require.Equal(t, "delayed-first\ndelayed-second\n", output.String())
+}
+
+// steppedLogSource writes one line, then writes a second line and closes the capture once released.
+type steppedLogSource struct {
+	release chan struct{}
+}
+
+func (source *steppedLogSource) CaptureContainerLogs(
+	ctx context.Context, _ string, stdout, stderr usvc_io.WriteSyncerCloser, _ containers.StreamContainerLogsOptions,
+) error {
+	go func() {
+		defer func() {
+			_ = stdout.Close()
+			_ = stderr.Close()
+		}()
+		writer := usvc_io.NewTimestampWriter(stdout)
+		if _, writeErr := writer.Write([]byte("stepped-first\n")); writeErr != nil {
+			return
+		}
+		select {
+		case <-source.release:
+		case <-ctx.Done():
+			return
+		}
+		_, _ = writer.Write([]byte("stepped-second\n"))
+	}()
+	return nil
+}
+
+// firstWriteSignallingBuffer records output for concurrent readers and signals its first write.
+type firstWriteSignallingBuffer struct {
+	mu      sync.Mutex
+	output  bytes.Buffer
+	written chan struct{}
+	once    sync.Once
+}
+
+func (buffer *firstWriteSignallingBuffer) Write(contents []byte) (int, error) {
+	buffer.mu.Lock()
+	defer buffer.mu.Unlock()
+	buffer.once.Do(func() { close(buffer.written) })
+	return buffer.output.Write(contents)
+}
+
+func (buffer *firstWriteSignallingBuffer) String() string {
+	buffer.mu.Lock()
+	defer buffer.mu.Unlock()
+	return buffer.output.String()
+}
+
+// Verifies that a one-shot read of a running container whose completion arrives after its follower is installed drains
+// the capture until it closes, rather than ending after the running-capture quiet period.
+func TestContainerCompletionAfterFollowerSetupWaitsForCaptureClose(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	ctx = context.WithValue(ctx, contextdata.HostLifetimeContextKey, ctx)
+	source := &steppedLogSource{release: make(chan struct{})}
+	streamer := &resourceLogStreamer{
+		sessions: make(map[types.UID]map[uint64]*logSession), source: source,
+		captures: logs.NewLogDescriptorSet(ctx, t.TempDir(), logr.Discard()), log: logr.Discard(),
+	}
+	defer func() { require.NoError(t, streamer.Dispose()) }()
+	physical := &apiv2.PhysicalContainer{
+		ObjectMeta: metav1.ObjectMeta{Name: "physical", Namespace: "namespace", UID: "later-completion-uid"},
+		Status: apiv2.PhysicalContainerStatus{
+			ContainerID: "runtime-id", StartedAt: metav1.NowMicro(), Phase: apiv2.PhysicalContainerPhaseRunning,
+		},
+	}
+	output := &firstWriteSignallingBuffer{written: make(chan struct{})}
+	status, done, streamErr := streamer.StreamLogs(ctx, output, physical, &apiv2.ResourceLogOptions{}, logr.Discard())
+	require.NoError(t, streamErr)
+	require.Equal(t, logstream.ResourceStreamStatusStreaming, status)
+	select {
+	case <-output.written:
+	case <-ctx.Done():
+		require.FailNow(t, "first capture line was not forwarded")
+	}
+	exited := physical.DeepCopy()
+	exited.Status.Phase = apiv2.PhysicalContainerPhaseExited
+	streamer.OnResourceUpdated(apiv2.ResourceWatcherEvent{Type: watch.Modified, Object: exited}, logr.Discard())
+	// Final output arrives after the quiet period but within the capture drain allowance.
+	time.Sleep(runningCaptureQuietDelay + runningCaptureQuietDelay/2)
+	close(source.release)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		require.FailNow(t, "one-shot log stream did not finish")
+	}
+	require.Equal(t, "stepped-first\nstepped-second\n", output.String())
+}
+
+// gatedLogSource holds capture startup until released, then writes delayed output like delayedLogSource.
+type gatedLogSource struct {
+	delayedLogSource
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (source *gatedLogSource) CaptureContainerLogs(
+	ctx context.Context, container string, stdout, stderr usvc_io.WriteSyncerCloser, options containers.StreamContainerLogsOptions,
+) error {
+	close(source.entered)
+	select {
+	case <-source.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return source.delayedLogSource.CaptureContainerLogs(ctx, container, stdout, stderr, options)
+}
+
+// Verifies that a one-shot read whose container completes before its follower is installed still waits
+// for the capture to close instead of stopping at the first end of file.
+func TestContainerCompletionBeforeFollowerSetupWaitsForCaptureClose(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	ctx = context.WithValue(ctx, contextdata.HostLifetimeContextKey, ctx)
+	source := &gatedLogSource{
+		delayedLogSource: delayedLogSource{delay: logs.FollowStreamCancellationDelay / 10},
+		entered:          make(chan struct{}), release: make(chan struct{}),
+	}
+	streamer := &resourceLogStreamer{
+		sessions: make(map[types.UID]map[uint64]*logSession), source: source,
+		captures: logs.NewLogDescriptorSet(ctx, t.TempDir(), logr.Discard()), log: logr.Discard(),
+	}
+	defer func() { require.NoError(t, streamer.Dispose()) }()
+	physical := &apiv2.PhysicalContainer{
+		ObjectMeta: metav1.ObjectMeta{Name: "physical", Namespace: "namespace", UID: "setup-completion-uid"},
+		Status: apiv2.PhysicalContainerStatus{
+			ContainerID: "runtime-id", StartedAt: metav1.NowMicro(), Phase: apiv2.PhysicalContainerPhaseRunning,
+		},
+	}
+	type streamResult struct {
+		done <-chan struct{}
+		err  error
+	}
+	var output bytes.Buffer
+	started := make(chan streamResult, 1)
+	go func() {
+		_, done, streamErr := streamer.StreamLogs(ctx, &output, physical, &apiv2.ResourceLogOptions{}, logr.Discard())
+		started <- streamResult{done: done, err: streamErr}
+	}()
+	select {
+	case <-source.entered:
+	case <-ctx.Done():
+		require.FailNow(t, "capture did not start")
+	}
+	exited := physical.DeepCopy()
+	exited.Status.Phase = apiv2.PhysicalContainerPhaseExited
+	streamer.OnResourceUpdated(apiv2.ResourceWatcherEvent{Type: watch.Modified, Object: exited}, logr.Discard())
+	close(source.release)
+	var result streamResult
+	select {
+	case result = <-started:
+	case <-ctx.Done():
+		require.FailNow(t, "log stream did not start")
+	}
+	require.NoError(t, result.err)
+	select {
+	case <-result.done:
+	case <-ctx.Done():
+		require.FailNow(t, "log stream did not finish")
+	}
+	require.Equal(t, "delayed-first\ndelayed-second\n", output.String())
 }
 
 // Verifies that disposing a streamer unblocks an active response write and joins its client

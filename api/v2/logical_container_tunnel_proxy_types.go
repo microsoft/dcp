@@ -177,6 +177,11 @@ func (proxy *LogicalContainerTunnelProxy) GetResourceId() string {
 	return fmt.Sprintf("logicalcontainertunnelproxy-%s", proxy.UID)
 }
 
+// GetLogStreams reports that tunnel proxies expose only the system log.
+func (*LogicalContainerTunnelProxy) GetLogStreams() LogStreams {
+	return LogStreams{}
+}
+
 func (proxy *LogicalContainerTunnelProxy) validateSpec() field.ErrorList {
 	specPath := field.NewPath("spec")
 	errors := ValidateSameNamespaceResourceReference(proxy.Spec.NetworkRef, proxy.Namespace, specPath.Child("networkRef"))
@@ -278,5 +283,6 @@ var _ commonapi.ListWithObjectItems[LogicalContainerTunnelProxy, *LogicalContain
 var _ apiserver_resourcerest.ShortNamesProvider = (*LogicalContainerTunnelProxy)(nil)
 var _ apiserver_resourcestrategy.Validater = (*LogicalContainerTunnelProxy)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*LogicalContainerTunnelProxy)(nil)
+var _ LogStreamingResource = (*LogicalContainerTunnelProxy)(nil)
 var _ apiserver_resourcestrategy.PrepareForCreater = (*LogicalContainerTunnelProxy)(nil)
 var _ apiserver_resourcestrategy.PrepareForUpdater = (*LogicalContainerTunnelProxy)(nil)

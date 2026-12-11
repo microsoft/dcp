@@ -28,7 +28,7 @@ DCP's main executable (`dcp`) can run in one of several modes depending on how i
 
 ### Supported container runtimes
 
-DCP supports Docker, Podman, and WSLC (Windows only). The runtime's CLI must be available on `PATH`. WSLC requires both the client and session manager to be version **3.0.4.0 or newer**.
+DCP supports Docker, Podman, and WSLC (Windows only). The runtime's CLI must be available on `PATH`. On Windows, Podman requires a client version of **5.5.0 or newer**. WSLC requires both the client and session manager to be version **3.0.4.0 or newer**.
 
 Select a runtime explicitly with `--container-runtime docker`, `--container-runtime podman`, or `--container-runtime wslc`. When no runtime is specified, DCP prefers healthy Docker, then Podman, then WSLC.
 
@@ -59,5 +59,6 @@ DCP has knowledge of a number of environment variables that can change its behav
 | `DCP_IP_VERSION_PREFERENCE` | Describes which version of the IP protocol will be preferred for communicating with DCP and for allocating service ports. Can be set to `IPv4`, `v4` or `4` (to prefer IP protocol version 4) or `IPv6`, `v6` or `6` (to prefer IP protocol version 6). <br/> <br/> The preference determines which type of available IP addresses will be preferred when resolving `localhost` host name. `localhost` is the default pseudo-address that both Services and DCP itself bind to. The value of `DCP_IP_VERSION_PREFERENCE` environment variable is not used if a Service requests specific address, or if a Service uses an address allocation mode that is different from `localhost`. |
 | `DCP_SHUTDOWN_TIMEOUT_SECONDS` | Overrides the default DCP shutdown timeout (120 seconds). DCP will use this timeout to wait for all resources to be cleaned up before shutting down. |
 | `DCP_SECURE_TOKEN` | Provides a predetermined bearer token for DCP to use rather than generating a randm one. If this is set, DCP will write a placeholder value to the kubeconfig file. Any client trying to connect will have to know this predetermined token and apply it to their config themselves. |
+| `DCP_DEBUG_SESSION_TOKEN` | Configures a shared secret token for V2 Project `debug` subresource connections. Project debug sessions are refused unless either `DCP_SECURE_TOKEN` or `DCP_DEBUG_SESSION_TOKEN` is set. When `DCP_DEBUG_SESSION_TOKEN` is set, clients must also pass the matching value in the `X-DCP-Debug-Session-Token` request header. |
 | `DCP_PERF_TRACE` | If set, instructs DCP to capture a performance trace during startup and/or shutdown. For more information see [performance investigations page](https://github.com/microsoft/dcp/blob/main/doc/performance-investigations.md). |
 | `DCP_DISABLE_PROCESS_CLEANUP_JOB` | On Windows, DCP will use a Win32 Job object to ensure that processes it launches are terminated when it shuts down. This alters standard process startup sequence and might not work on tightly locked-down machines, or might be flagged as "suspicious behavior" by antivirus software. If DCP cannot start processes and complains about "process cleanup job" errors, setting `DCP_DISABLE_PROCESS_CLEANUP_JOB` to `1` or `true` should help. |

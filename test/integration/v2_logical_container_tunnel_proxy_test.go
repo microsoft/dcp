@@ -1053,10 +1053,6 @@ func TestV2LogicalContainerTunnelProxyDeletionLifecycle(t *testing.T) {
 				})
 				initialPhase, initialReason = apiv2.LogicalContainerTunnelProxyPhaseExited, apiv2.LogicalContainerTunnelProxyReasonStopped
 			}
-			if scenario == "unknown" {
-				runtime := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
-				require.NoError(t, runtime.SimulateContainerStatus(ctx, initial.Status.ContainerID, containers.ContainerStatusRunning))
-			}
 			require.NoError(t, retryOnConflictEx(ctx, server.Client, physicalResourceName, func(updateCtx context.Context, current *apiv2.PhysicalContainer) error {
 				current.Finalizers = slices.DeleteFunc(current.Finalizers, func(value string) bool { return value == hold })
 				return server.Client.Update(updateCtx, current)

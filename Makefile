@@ -111,6 +111,7 @@ OPENAPI_GEN ?= $(GOTOOL_BIN) k8s.io/kube-openapi/cmd/openapi-gen
 GOVERSIONINFO_GEN ?= $(GOTOOL_BIN) github.com/josephspurrier/goversioninfo/cmd/goversioninfo
 GOLANGCI_LINT_TOOL ?= $(GOTOOL_BIN) -n github.com/golangci/golangci-lint/v2/cmd/golangci-lint
 DELAY_TOOL ?= $(TOOL_BIN)/delay$(exe_suffix)
+PROJECTDEBUG_TOOL ?= $(TOOL_BIN)/projectdebug$(exe_suffix)
 LFWRITER_TOOL ?= $(TOOL_BIN)/lfwriter$(exe_suffix)
 PARROT_TOOL ?= $(TOOL_BIN)/parrot$(exe_suffix)
 PARROT_TOOL_CONTAINER_BINARY ?= $(TOOL_BIN)/parrot_c
@@ -363,9 +364,9 @@ endif
 # mirrored there.
 
 ifeq (4.4,$(firstword $(sort $(MAKE_VERSION) 4.4)))
-TEST_PREREQS := generate-grpc .WAIT build-dcp build-dcptun-containerexe container-probe-tool-containerexe delay-tool lfwriter-tool parrot-tool parrot-tool-containerexe termchild-tool
+TEST_PREREQS := generate-grpc .WAIT build-dcp build-dcptun-containerexe cache-delve container-probe-tool-containerexe delay-tool lfwriter-tool parrot-tool parrot-tool-containerexe projectdebug-tool termchild-tool
 else
-TEST_PREREQS := generate-grpc build-dcp build-dcptun-containerexe container-probe-tool-containerexe delay-tool lfwriter-tool parrot-tool parrot-tool-containerexe termchild-tool
+TEST_PREREQS := generate-grpc build-dcp build-dcptun-containerexe cache-delve container-probe-tool-containerexe delay-tool lfwriter-tool parrot-tool parrot-tool-containerexe projectdebug-tool termchild-tool
 endif
 ifeq ($(build_os),darwin)
 TEST_PREREQS := $(TEST_PREREQS) signal-disposition-tool
@@ -432,6 +433,19 @@ $(PROTOC): | $(TOOL_BIN)
 		&& unzip -q -o -DD '$(TOOL_BIN)/$(PROTOC_ZIP)' -d '$(TOOL_BIN)/protoc'; \
 	}
 endif
+
+.PHONY: cache-delve
+cache-delve: ## Acquires the host Delve Go tool registered in go.mod without starting a debug session
+ifeq ($(detected_OS),windows)
+	$$env:CGO_ENABLED = "0"; $(CLEAR_GOARGS) $(GOTOOL_BIN) -n github.com/go-delve/delve/cmd/dlv
+else
+	CGO_ENABLED=0 $(CLEAR_GOARGS) $(GOTOOL_BIN) -n github.com/go-delve/delve/cmd/dlv
+endif
+
+.PHONY: projectdebug-tool
+projectdebug-tool: $(PROJECTDEBUG_TOOL) ## Builds the Project debug target with optimizations and inlining disabled
+$(PROJECTDEBUG_TOOL): $(wildcard ./test/projectdebug/*.go) $(GO_RUNTIME_OVERLAY_PREREQ) Makefile | $(TOOL_BIN)
+	$(GO_BIN) build -o $(PROJECTDEBUG_TOOL) $(GO_RUNTIME_OVERLAY_ARG) -gcflags="all=-N -l" github.com/microsoft/dcp/test/projectdebug
 
 # delay-tool is used for process package testing
 .PHONY: delay-tool

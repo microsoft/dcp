@@ -220,6 +220,11 @@ func (pp *PhysicalProcess) GetResourceId() string {
 	return fmt.Sprintf("physicalprocess-%s", pp.UID)
 }
 
+// StopFlag returns a pointer to the resource's stop request field.
+func (pp *PhysicalProcess) StopFlag() *bool {
+	return &pp.Spec.Stop
+}
+
 // GetLogSource describes output captured or referenced by this PhysicalProcess.
 func (pp *PhysicalProcess) GetLogSource() *LogSource {
 	return &LogSource{
@@ -227,6 +232,10 @@ func (pp *PhysicalProcess) GetLogSource() *LogSource {
 		Available: pp.Status.StdoutFile != "" || pp.Status.StderrFile != "", Complete: pp.Status.LogsComplete,
 		Raw: pp.Spec.PID != nil || (pp.Spec.Process != nil && pp.Spec.Process.RetainRuntimeProcess),
 	}
+}
+
+func (pp *PhysicalProcess) GetLogStreams() LogStreams {
+	return capturedLogStreams(pp.GetLogSource())
 }
 
 func (*PhysicalProcess) GenericSubResources() []apiserver_resource.GenericSubResource {
@@ -394,6 +403,7 @@ func init() {
 
 // Ensure types support interfaces expected by our API server.
 var _ apiserver_resource.Object = (*PhysicalProcess)(nil)
+var _ LogStreamingResource = (*PhysicalProcess)(nil)
 var _ apiserver_resource.ObjectWithStatusSubResource = (*PhysicalProcess)(nil)
 var _ apiserver_resource.StatusSubResource = (*PhysicalProcessStatus)(nil)
 var _ apiserver_resource.ObjectList = (*PhysicalProcessList)(nil)

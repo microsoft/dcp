@@ -25,9 +25,11 @@ Fetch the `go.mod` from the tilt-apiserver release tag (e.g. `https://raw.github
 
 Other (non-Kubernetes) packages that are shared between `tilt-apiserver` and DCP do not need to be kept at the same version. Upgrade them like any other packages (see next step).
 
-### 3. Update other packages
+### 3. Update other packages and tool dependencies
 
-Check the latest versions of other direct dependencies (those **not** marked `// indirect`). Use the Go module proxy to check latest versions: `https://proxy.golang.org/<module>/@latest`.
+Check the latest versions of other direct dependencies (those **not** marked `// indirect`), as well as the modules backing every entry in the `tool (...)` block in `go.mod` (whose `require` lines carry `// indirect`, such as `github.com/go-delve/delve` and `github.com/golangci/golangci-lint/v2`). Keeping `github.com/go-delve/delve` up to date is especially important when bumping Go, because Delve enforces a maximum supported Go minor version.
+
+Use the Go module proxy to check latest versions: `https://proxy.golang.org/<module>/@latest`.
 
 - If the latest version differs only by **minor or patch** level, update it without asking.
 - If the newest version involves a **major version change**, ask the user what to do (one question per package).

@@ -15,13 +15,13 @@ import (
 	"io"
 	"os/exec"
 	"regexp"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
+	k8s_version "k8s.io/apimachinery/pkg/util/version"
 
 	"github.com/microsoft/dcp/pkg/concurrency"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
@@ -74,7 +74,12 @@ var (
 	networkEventReplayMargin          = time.Second
 
 	errNetworkIDNotCached = errors.New("network ID is not cached")
+
+	// Earlier Windows clients cannot copy archives from stdin into container paths that do not exist yet.
+	minimumSupportedWindowsPodmanVersion = k8s_version.MustParseSemantic(minimumWindowsPodmanVersion)
 )
+
+const minimumWindowsPodmanVersion = "5.5.0"
 
 type PodmanCliOrchestrator struct {
 	log logr.Logger
@@ -240,11 +245,50 @@ func (pco *PodmanCliOrchestrator) getStatus(ctx context.Context) containers.Cont
 		}
 	}
 
+	if osutil.IsWindows() {
+		if versionErr := pco.checkWindowsClientVersion(ctx); versionErr != nil {
+			return containers.ContainerRuntimeStatus{
+				Installed: true,
+				Error:     versionErr.Error(),
+			}
+		}
+	}
+
 	// Info command returned successfully, assume runtime is ready
 	return containers.ContainerRuntimeStatus{
 		Installed: true,
 		Running:   true,
 	}
+}
+
+// checkWindowsClientVersion verifies that the Windows Podman client can copy archives from stdin into containers.
+func (pco *PodmanCliOrchestrator) checkWindowsClientVersion(ctx context.Context) error {
+	cmd := makePodmanCommand("version", "--format", "json")
+	outBuf, errBuf, runErr := pco.runBufferedPodmanCommand(ctx, "Version", cmd, nil, nil, ordinaryPodmanCommandTimeout)
+	if runErr != nil {
+		return fmt.Errorf("checking Podman client version: %w", errors.Join(runErr, normalizeCliErrors(errBuf)))
+	}
+
+	var diagnostics containers.ContainerDiagnostics
+	if decodeErr := unmarshalDiagnostics(outBuf.Bytes(), &diagnostics); decodeErr != nil {
+		return fmt.Errorf("output from the Podman version command was invalid: %w", decodeErr)
+	}
+	return validateWindowsClientVersion(diagnostics.ClientVersion)
+}
+
+func validateWindowsClientVersion(version string) error {
+	normalized := strings.TrimSpace(version)
+	if normalized == "" {
+		return fmt.Errorf("output from the Podman version command did not contain a client version")
+	}
+	parsedVersion, parseErr := k8s_version.ParseSemantic(normalized)
+	if parseErr != nil {
+		return fmt.Errorf("parsing Podman client version %q: %w", version, parseErr)
+	}
+	if !parsedVersion.AtLeast(minimumSupportedWindowsPodmanVersion) {
+		return fmt.Errorf("podman client version %s is unsupported on Windows; DCP requires Podman %s or newer", version, minimumWindowsPodmanVersion)
+	}
+	return nil
 }
 
 func (pco *PodmanCliOrchestrator) GetDiagnostics(ctx context.Context) (containers.ContainerDiagnostics, error) {
@@ -414,11 +458,7 @@ func (pco *PodmanCliOrchestrator) PullImage(ctx context.Context, options contain
 		return "", errors.Join(err, normalizeCliErrors(errBuf, imageNotFoundErrorMatch))
 	}
 
-	imageID, inspectErr := containers.InspectPulledImage(ctx, pco, imageReference)
-	if inspectErr != nil {
-		return "", fmt.Errorf("inspect pulled image %q: %w", imageReference, inspectErr)
-	}
-	return imageID, nil
+	return imageReference, nil
 }
 
 func (pco *PodmanCliOrchestrator) RemoveImages(ctx context.Context, options containers.RemoveImagesOptions) ([]string, error) {
@@ -550,6 +590,8 @@ func applyCreateContainerOptions(args []string, options containers.CreateContain
 	if options.AttachTerminal {
 		// Attach a TTY (-t) and keep STDIN open (-i) if a terminal is requested
 		args = append(args, "-it")
+	} else if options.OpenStdin {
+		args = append(args, "--interactive")
 	}
 
 	args = append(args, options.RunArgs...)
@@ -620,6 +662,9 @@ func (pco *PodmanCliOrchestrator) RunContainer(ctx context.Context, options cont
 
 func (pco *PodmanCliOrchestrator) ExecContainer(ctx context.Context, options containers.ExecContainerOptions) (<-chan int32, error) {
 	args := []string{"exec"}
+	if options.StdInStream != nil {
+		args = append(args, "--interactive")
+	}
 
 	if options.WorkingDirectory != "" {
 		args = append(args, "--workdir", options.WorkingDirectory)
@@ -642,6 +687,7 @@ func (pco *PodmanCliOrchestrator) ExecContainer(ctx context.Context, options con
 
 	cmd := makePodmanCommand(args...)
 
+	cmd.Stdin = options.StdInStream
 	cmd.Stdout = options.StdOutStream
 	cmd.Stderr = options.StdErrStream
 	cmd.WaitDelay = 2 * time.Second
@@ -658,11 +704,12 @@ func (pco *PodmanCliOrchestrator) ExecContainer(ctx context.Context, options con
 	}
 
 	pco.log.V(1).Info("Running Podman command", "Command", cmd.String())
-	_, startWaitForProcessExit, err := pco.executor.StartProcess(ctx, cmd, process.ProcessExitHandlerFunc(exitHandler), process.CreationFlagsNone, nil)
+	handle, startWaitForProcessExit, err := pco.executor.StartProcess(ctx, cmd, process.ProcessExitHandlerFunc(exitHandler), process.CreationFlagEnsureKillOnDispose, nil)
 	if err != nil {
 		close(exitCh)
 		return nil, errors.Join(err, fmt.Errorf("failed to start Podman command '%s'", "ExecContainer"))
 	}
+	dcpproc.RunProcessWatcher(pco.executor, handle, pco.log)
 	startWaitForProcessExit()
 
 	return exitCh, nil
@@ -761,6 +808,43 @@ func (pco *PodmanCliOrchestrator) StartContainers(ctx context.Context, options c
 	return started, err
 }
 
+func (pco *PodmanCliOrchestrator) StartAttachedContainer(ctx context.Context, options containers.StartAttachedContainerOptions) (<-chan int32, error) {
+	if options.Container == "" {
+		return nil, fmt.Errorf("must specify a container")
+	}
+	args := []string{"container", "start", "--attach"}
+	if options.StdInStream != nil {
+		args = append(args, "--interactive")
+	}
+	args = append(args, options.Container)
+
+	cmd := makePodmanCommand(args...)
+	cmd.Stdin = options.StdInStream
+	cmd.Stdout = options.StdOutStream
+	cmd.Stderr = options.StdErrStream
+	cmd.WaitDelay = 2 * time.Second
+
+	exitCh := make(chan int32, 1)
+	exitHandler := func(_ process.Pid_t, exitCode int32, err error) {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			pco.log.Error(err, "Unexpected error during attached container start command", "Command", cmd.String())
+		}
+		exitCh <- exitCode
+		close(exitCh)
+	}
+
+	pco.log.V(1).Info("Running Podman command", "Command", cmd.String())
+	handle, startWaitForProcessExit, err := pco.executor.StartProcess(ctx, cmd, process.ProcessExitHandlerFunc(exitHandler), process.CreationFlagEnsureKillOnDispose, nil)
+	if err != nil {
+		close(exitCh)
+		return nil, errors.Join(err, fmt.Errorf("failed to start Podman command '%s'", "StartAttachedContainer"))
+	}
+	dcpproc.RunProcessWatcher(pco.executor, handle, pco.log)
+	startWaitForProcessExit()
+
+	return exitCh, nil
+}
+
 func (pco *PodmanCliOrchestrator) StopContainers(ctx context.Context, options containers.StopContainersOptions) ([]string, error) {
 	if len(options.Containers) == 0 {
 		return nil, fmt.Errorf("must specify at least one container")
@@ -818,14 +902,6 @@ func (pco *PodmanCliOrchestrator) RemoveContainers(ctx context.Context, options 
 }
 
 func (pco *PodmanCliOrchestrator) CreateFiles(ctx context.Context, options containers.CreateFilesOptions) error {
-	args := []string{"container", "cp"}
-
-	// Read the tar file to copy from standard input
-	// Apply ownership information from the tar file
-	args = append(args, "-a=false", "-")
-
-	args = append(args, options.Container+":/")
-
 	buffer, archiveErr := containers.CreateFilesArchive(ctx, pco.log, options)
 	if archiveErr != nil {
 		return archiveErr
@@ -835,19 +911,28 @@ func (pco *PodmanCliOrchestrator) CreateFiles(ctx context.Context, options conta
 		return nil
 	}
 
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		// TODO: Remove this workaround once podman cli supports copy via stdio on Windows
-		cmd = makePodmanMachineCommand(args...)
-	} else {
-		cmd = makePodmanCommand(args...)
-	}
+	return pco.CopyFiles(ctx, containers.CopyFilesOptions{
+		Container:     options.Container,
+		Destination:   "/",
+		Archive:       io.NopCloser(buffer),
+		TimeoutOption: containers.TimeoutOption{Timeout: ordinaryPodmanCommandTimeout},
+	})
+}
 
-	cmd.Stdin = buffer
-
-	_, errBuf, err := pco.runBufferedPodmanCommand(ctx, "CopyFile", cmd, nil, nil, ordinaryPodmanCommandTimeout)
+func (pco *PodmanCliOrchestrator) CopyFiles(ctx context.Context, options containers.CopyFilesOptions) error {
+	cmd := makePodmanCommand("container", "cp", "-a=false", "-", options.Container+":"+options.Destination)
+	errBuf, err := containers.CopyArchiveToCommand(ctx, pco.executor, pco.log, "CopyFiles", cmd, options,
+		func(started bool, ctxErr error, exitCode int32, runErr error) error {
+			if !started {
+				return errors.Join(ctxErr, runErr, fmt.Errorf("failed to start Podman command 'CopyFiles'"))
+			}
+			if exitCode != 0 || runErr != nil {
+				return errors.Join(ctxErr, runErr, fmt.Errorf("podman command 'CopyFiles' returned with non-zero exit code %d", exitCode))
+			}
+			return nil
+		})
 	if err != nil {
-		return errors.Join(err, normalizeCliErrors(errBuf))
+		return errors.Join(err, normalizeCliErrors(errBuf, newContainerNotFoundErrorMatch.MaxObjects(1)))
 	}
 
 	return nil
@@ -869,7 +954,7 @@ func (pco *PodmanCliOrchestrator) CaptureContainerLogs(ctx context.Context, cont
 
 	cmd := makePodmanCommand(args...)
 
-	exitCh, err := pco.streamPodmanCommand(ctx, "CaptureContainerLogs", cmd, stdout, stderr, streamCommandOptionUseWatcher)
+	exitCh, err := pco.streamPodmanCommand(ctx, "CaptureContainerLogs", cmd, stdout, stderr, streamCommandOptionUseWatcher, process.CreationFlagEnsureKillOnDispose)
 	if err != nil {
 		return err
 	}
@@ -878,7 +963,7 @@ func (pco *PodmanCliOrchestrator) CaptureContainerLogs(ctx context.Context, cont
 		// Wait for the command to finish and clean up any resources
 		exitErr := <-exitCh
 		if exitErr != nil && !errors.Is(exitErr, context.Canceled) && !errors.Is(exitErr, context.DeadlineExceeded) {
-			pco.log.Error(err, "Capturing container logs failed", "Container", container)
+			pco.log.Error(exitErr, "Capturing container logs failed", "Container", container)
 		}
 
 		if stdOutCloseErr := stdout.Close(); stdOutCloseErr != nil {
@@ -1121,7 +1206,7 @@ func (pco *PodmanCliOrchestrator) doWatchContainers(watcherCtx context.Context, 
 	// Container events are delivered on best-effort basis.
 	// If the "podman events" command fails unexpectedly, we will log the error,
 	// but we won't try to restart it.
-	handle, startWaitForProcessExit, err := pco.executor.StartProcess(watcherCtx, cmd, peh, process.CreationFlagsNone, nil)
+	handle, startWaitForProcessExit, err := pco.executor.StartProcess(watcherCtx, cmd, peh, process.CreationFlagEnsureKillOnDispose, nil)
 	if err != nil {
 		pco.log.Error(err, "Could not execute 'podman events' command; container events unavailable")
 		return
@@ -1135,7 +1220,7 @@ func (pco *PodmanCliOrchestrator) doWatchContainers(watcherCtx context.Context, 
 	select {
 	case exitInfo = <-pic:
 		if exitInfo.Err != nil {
-			pco.log.Error(err, "'podman events' command failed")
+			pco.log.Error(exitInfo.Err, "'podman events' command failed")
 		}
 	case <-watcherCtx.Done():
 		// We are asked to shut down
@@ -1218,7 +1303,7 @@ func (pco *PodmanCliOrchestrator) doWatchNetworks(watcherCtx context.Context, ss
 	// Container events are delivered on best-effort basis.
 	// If the "podman events" command fails unexpectedly, we will log the error,
 	// but we won't try to restart it.
-	handle, startWaitForProcessExit, err := pco.executor.StartProcess(watcherCtx, cmd, peh, process.CreationFlagsNone, nil)
+	handle, startWaitForProcessExit, err := pco.executor.StartProcess(watcherCtx, cmd, peh, process.CreationFlagEnsureKillOnDispose, nil)
 	if err != nil {
 		pco.log.Error(err, "Could not execute 'podman events' command; network events unavailable")
 		return
@@ -1232,7 +1317,7 @@ func (pco *PodmanCliOrchestrator) doWatchNetworks(watcherCtx context.Context, ss
 	select {
 	case exitInfo = <-pic:
 		if exitInfo.Err != nil {
-			pco.log.Error(err, "'podman events' command failed")
+			pco.log.Error(exitInfo.Err, "'podman events' command failed")
 		}
 	case <-watcherCtx.Done():
 		// We are asked to shut down
@@ -1263,24 +1348,25 @@ func (pco *PodmanCliOrchestrator) streamPodmanCommand(
 	stdOutWriter io.Writer,
 	stdErrWriter io.Writer,
 	opts streamPodmanCommandOption,
+	flags process.ProcessCreationFlag,
 ) (<-chan error, error) {
 	cmd.Stdout = stdOutWriter
 	cmd.Stderr = stdErrWriter
 
-	exitCh := make(chan error)
+	// The handler sends at most one result, so a reader that receives once never strands it.
+	exitCh := make(chan error, 1)
 	exitHandler := func(_ process.Pid_t, exitCode int32, err error) {
 		defer close(exitCh)
+		if exitCode != 0 {
+			err = errors.Join(err, fmt.Errorf("podman command '%s' returned with non-zero exit code %d", commandName, exitCode))
+		}
 		if err != nil {
 			exitCh <- err
-		}
-
-		if exitCode != 0 {
-			exitCh <- fmt.Errorf("podman command '%s' returned with non-zero exit code %d", commandName, exitCode)
 		}
 	}
 
 	pco.log.V(1).Info("Running podman command", "Command", cmd.String())
-	handle, startWaitForProcessExit, err := pco.executor.StartProcess(ctx, cmd, process.ProcessExitHandlerFunc(exitHandler), process.CreationFlagsNone, nil)
+	handle, startWaitForProcessExit, err := pco.executor.StartProcess(ctx, cmd, process.ProcessExitHandlerFunc(exitHandler), flags, nil)
 	if err != nil {
 		close(exitCh)
 		return nil, errors.Join(err, fmt.Errorf("failed to start podman command '%s'", commandName))
@@ -1324,7 +1410,7 @@ func (pco *PodmanCliOrchestrator) runBufferedPodmanCommand(
 		stdErrWriter = errBuf
 	}
 
-	exitCh, err := pco.streamPodmanCommand(effectiveCtx, commandName, cmd, stdOutWriter, stdErrWriter, streamCommandOptionNone)
+	exitCh, err := pco.streamPodmanCommand(effectiveCtx, commandName, cmd, stdOutWriter, stdErrWriter, streamCommandOptionNone, process.CreationFlagsNone)
 	if err == nil {
 		// If we successfully started running, wait for the command to finish
 		exitErr := <-exitCh
@@ -1367,12 +1453,6 @@ func (pco *PodmanCliOrchestrator) MakeCommand(args ...string) *exec.Cmd {
 
 func (pco *PodmanCliOrchestrator) RunBufferedCommand(ctx context.Context, opName string, cmd *exec.Cmd, stdout io.WriteCloser, stderr io.WriteCloser, timeout time.Duration) (*bytes.Buffer, *bytes.Buffer, error) {
 	return pco.runBufferedPodmanCommand(ctx, opName, cmd, stdout, stderr, timeout)
-}
-
-func makePodmanMachineCommand(args ...string) *exec.Cmd {
-	args = append([]string{"machine", "ssh", "podman"}, args...)
-	cmd := exec.Command("podman", args...)
-	return cmd
 }
 
 // Podman CLI returns a JSON array for most of its commands, so unmarshal the entire output as an array of values.

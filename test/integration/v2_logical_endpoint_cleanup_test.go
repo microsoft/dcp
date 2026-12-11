@@ -40,7 +40,6 @@ type endpointDeletionFailureClient struct {
 type endpointStopFailureClient struct {
 	*endpointDeletionFailureClient
 	failStop        atomic.Bool
-	stopAttempts    atomic.Int32
 	failLookup      atomic.Bool
 	failImageLookup atomic.Bool
 	lookupAttempts  atomic.Int32
@@ -75,11 +74,8 @@ func (apiClient *endpointStopFailureClient) Patch(
 	case *apiv2.PhysicalContainer:
 		stopping = physical.Spec.Stop
 	}
-	if stopping {
-		apiClient.stopAttempts.Add(1)
-		if apiClient.failStop.Load() {
-			return errors.New("physical stop request unavailable")
-		}
+	if stopping && apiClient.failStop.Load() {
+		return errors.New("physical stop request unavailable")
 	}
 	return apiClient.Client.Patch(ctx, object, patch, options...)
 }
@@ -112,18 +108,19 @@ func TestV2LogicalEndpointsWithdrawBeforeStopCompletes(t *testing.T) {
 				decorated.failStop.Store(failure == "stop")
 				decorated.fail.Store(failure == "endpoint")
 				decorated.failLookup.Store(failure == "lookup")
+				physicalStopRequested := func(pollCtx context.Context) (bool, error) {
+					if getErr := apiClient.Get(pollCtx, ctrl_client.ObjectKeyFromObject(workload.physicalResource), workload.physicalResource); getErr != nil {
+						return false, getErr
+					}
+					if physical, isProcess := workload.physicalResource.(*apiv2.PhysicalProcess); isProcess {
+						return physical.Spec.Stop, nil
+					}
+					return workload.physicalResource.(*apiv2.PhysicalContainer).Spec.Stop, nil
+				}
 				require.NoError(t, apiClient.Patch(ctx, workload.logical,
 					ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
 				if failure == "endpoint" {
-					require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
-						if getErr := apiClient.Get(pollCtx, ctrl_client.ObjectKeyFromObject(workload.physicalResource), workload.physicalResource); getErr != nil {
-							return false, getErr
-						}
-						if physical, isProcess := workload.physicalResource.(*apiv2.PhysicalProcess); isProcess {
-							return physical.Spec.Stop, nil
-						}
-						return workload.physicalResource.(*apiv2.PhysicalContainer).Spec.Stop, nil
-					}))
+					require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, physicalStopRequested))
 					require.Positive(t, decorated.attempts.Load())
 					decorated.fail.Store(false)
 				}
@@ -132,15 +129,16 @@ func TestV2LogicalEndpointsWithdrawBeforeStopCompletes(t *testing.T) {
 				})
 				require.Equal(t, workload.service.UID, service.UID)
 				require.Equal(t, workload.service.Status.EffectiveAddresses, service.Status.EffectiveAddresses)
-				require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(context.Context) (bool, error) {
-					if failure == "lookup" {
-						return decorated.lookupAttempts.Load() > 0, nil
+				require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
+					if failure == "lookup" && decorated.lookupAttempts.Load() == 0 {
+						return false, nil
 					}
-					return decorated.stopAttempts.Load() > 0, nil
+					var endpoints apiv2.ServiceEndpointList
+					if listErr := apiClient.List(pollCtx, &endpoints, ctrl_client.InNamespace(namespace.Name)); listErr != nil {
+						return false, listErr
+					}
+					return len(endpoints.Items) == 0, nil
 				}))
-				var endpoints apiv2.ServiceEndpointList
-				require.NoError(t, apiClient.List(ctx, &endpoints, ctrl_client.InNamespace(namespace.Name)))
-				require.Empty(t, endpoints.Items)
 				if failure == "stop" || failure == "lookup" {
 					require.NoError(t, apiClient.Get(ctx, ctrl_client.ObjectKeyFromObject(workload.physicalResource), workload.physicalResource))
 					if physical, isProcess := workload.physicalResource.(*apiv2.PhysicalProcess); isProcess {
@@ -166,6 +164,7 @@ func TestV2LogicalEndpointsWithdrawBeforeStopCompletes(t *testing.T) {
 				}
 				decorated.failStop.Store(false)
 				decorated.failLookup.Store(false)
+				require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, physicalStopRequested))
 				require.NoError(t, apiClient.Delete(ctx, namespace))
 				ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, namespace)
 			})
@@ -189,8 +188,8 @@ type endpointCleanupWorkload struct {
 	service          *apiv2.LogicalService
 }
 
-// Verifies that an exited logical process withdraws endpoints without forwarding a later Stop,
-// reopening its lifecycle, or polling after terminal observation failures.
+// Verifies that an exited logical process withdraws endpoints and sets stop on its physical process
+// without reopening its lifecycle or polling after terminal observation failures.
 func TestV2LogicalProcessTerminalHandlerIgnoresLaterStop(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -226,9 +225,9 @@ func TestV2LogicalProcessTerminalHandlerIgnoresLaterStop(t *testing.T) {
 	})
 	require.Equal(t, exited.Status.PID, observed.Status.PID)
 	require.Equal(t, exited.Status.ExitCode, observed.Status.ExitCode)
-	require.Zero(t, decorated.stopAttempts.Load())
-	require.NoError(t, apiClient.Get(ctx, ctrl_client.ObjectKeyFromObject(workload.physicalResource), workload.physicalResource))
-	require.False(t, workload.physicalResource.(*apiv2.PhysicalProcess).Spec.Stop)
+	waitObjectAssumesStateEx(t, ctx, apiClient, ctrl_client.ObjectKeyFromObject(workload.physicalResource), func(current *apiv2.PhysicalProcess) (bool, error) {
+		return current.Spec.Stop, nil
+	})
 	expectedStatus := observed.DeepCopy().Status
 	decorated.failLookup.Store(true)
 	defer decorated.failLookup.Store(false)
@@ -247,8 +246,8 @@ func TestV2LogicalProcessTerminalHandlerIgnoresLaterStop(t *testing.T) {
 	ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, namespace)
 }
 
-// Verifies that terminal logical containers preserve their lifecycle after later Stop requests,
-// failed physical resource/image reads, or image identity changes, without polling except for cleanup.
+// Verifies that terminal logical containers set stop on their physical container and preserve their lifecycle after
+// later Stop requests, failed physical resource/image reads, or image identity changes, without polling except for cleanup.
 func TestV2LogicalContainerTerminalHandlerIgnoresLaterStop(t *testing.T) {
 	t.Parallel()
 	for _, terminal := range []string{"exit", "failed", "image-read", "image-identity", "preparation", "startup-lease"} {
@@ -338,10 +337,10 @@ func TestV2LogicalContainerTerminalHandlerIgnoresLaterStop(t *testing.T) {
 				waitResourceLeaseReleasedEx(t, ctx, environment.StateStore, environment.ResourceLeaseOwner, logical)
 			}
 			require.NotEqual(t, string(apiv2.LogicalContainerReasonStopped), observed.Status.Conditions[0].Reason)
-			require.Zero(t, decorated.stopAttempts.Load())
 			if workload.physicalResource != nil {
-				require.NoError(t, apiClient.Get(ctx, ctrl_client.ObjectKeyFromObject(workload.physicalResource), workload.physicalResource))
-				require.False(t, workload.physicalResource.(*apiv2.PhysicalContainer).Spec.Stop)
+				waitObjectAssumesStateEx(t, ctx, apiClient, ctrl_client.ObjectKeyFromObject(workload.physicalResource), func(current *apiv2.PhysicalContainer) (bool, error) {
+					return current.Spec.Stop, nil
+				})
 			}
 			expectedStatus := observed.DeepCopy().Status
 			switch terminal {

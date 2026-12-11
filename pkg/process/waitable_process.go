@@ -128,6 +128,12 @@ func waitForProcess(ctx context.Context, handle ProcessHandle, proc *os.Process,
 	if releaseErr != nil {
 		return releaseErr
 	}
+	return pollProcessExit(ctx, handle, pollPolicy)
+}
+
+// pollProcessExit polls the identity of a process that cannot be waited on natively until it is gone.
+// Cancellation ends polling, not the process.
+func pollProcessExit(ctx context.Context, handle ProcessHandle, pollPolicy waitPollPolicy) error {
 	_, initialPollErr := handle.findProcessInfo()
 	if IsProcessGoneErr(initialPollErr) {
 		return nil

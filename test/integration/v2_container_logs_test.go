@@ -57,20 +57,37 @@ func readV2ContainerLog[T commonapi.ObjectStruct, PT commonapi.PObjectStruct[T]]
 
 type unavailableContainerInspectionOrchestrator struct {
 	containers.ContainerOrchestrator
-	unavailable atomic.Bool
+	unavailable   atomic.Bool
+	failedCount   atomic.Int32
+	failedSignal  chan struct{}
+	recovered     atomic.Int32
+	recoverSignal chan struct{}
 }
 
 func (orchestrator *unavailableContainerInspectionOrchestrator) InspectContainers(
 	ctx context.Context, options containers.InspectContainersOptions,
 ) ([]containers.InspectedContainer, error) {
 	if orchestrator.unavailable.Load() {
+		orchestrator.failedCount.Add(1)
+		select {
+		case orchestrator.failedSignal <- struct{}{}:
+		default:
+		}
 		return nil, errors.New("transient container inspection failure")
 	}
-	return orchestrator.ContainerOrchestrator.InspectContainers(ctx, options)
+	inspected, inspectErr := orchestrator.ContainerOrchestrator.InspectContainers(ctx, options)
+	if inspectErr == nil && orchestrator.failedCount.Load() > 0 {
+		orchestrator.recovered.Add(1)
+		select {
+		case orchestrator.recoverSignal <- struct{}{}:
+		default:
+		}
+	}
+	return inspected, inspectErr
 }
 
-// Verifies that LogicalContainer preserves the physical log source during transient inspection
-// failures and the same stdout follower receives output while Unknown and after recovery.
+// Verifies that a transient runtime inspection failure keeps PhysicalContainer and LogicalContainer Running with
+// the same incomplete log source, and the same stdout follower receives output during and after the failure.
 func TestV2LogicalContainerLogFollowerSurvivesInspectionFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -79,7 +96,11 @@ func TestV2LogicalContainerLogFollowerSurvivesInspectionFailure(t *testing.T) {
 	server, _, startErr := StartTestEnvironmentWithOptions(t, ctx,
 		LogicalContainerController|PhysicalContainerController, t.Name(), t.TempDir(),
 		TestEnvironmentOptions{DecorateContainerOrchestrator: func(original containers.ContainerOrchestrator, _ *statestore.Store) containers.ContainerOrchestrator {
-			decorated = &unavailableContainerInspectionOrchestrator{ContainerOrchestrator: original}
+			decorated = &unavailableContainerInspectionOrchestrator{
+				ContainerOrchestrator: original,
+				failedSignal:          make(chan struct{}, 1),
+				recoverSignal:         make(chan struct{}, 1),
+			}
 			return decorated
 		}})
 	require.NoError(t, startErr)
@@ -117,21 +138,46 @@ func TestV2LogicalContainerLogFollowerSurvivesInspectionFailure(t *testing.T) {
 	decorated.unavailable.Store(true)
 	require.NoError(t, server.Client.Patch(ctx, physical, ctrl_client.RawPatch(types.MergePatchType,
 		[]byte(`{"metadata":{"annotations":{"inspect":"unavailable"}}}`))))
-	unknown := waitObjectAssumesStateEx(t, ctx, server.Client, logical.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalContainerPhaseUnknown, nil
-	})
+	// Waiting for a second failed inspection proves the single-flight reconciler finished processing the first failure.
+	for decorated.failedCount.Load() < 2 {
+		select {
+		case <-decorated.failedSignal:
+		case <-ctx.Done():
+			require.FailNow(t, "timed out waiting for failed container inspection reconciliation to complete")
+		}
+	}
 	require.NoError(t, server.Client.Get(ctx, physical.NamespacedName(), physical))
-	require.Equal(t, apiv2.PhysicalContainerPhaseUnknown, physical.Status.Phase)
+	require.Equal(t, apiv2.PhysicalContainerPhaseRunning, physical.Status.Phase)
 	require.False(t, physical.GetLogSource().Complete)
-	require.Equal(t, physical.GetLogSource(), unknown.Status.RuntimeLogs)
-	require.NoError(t, orchestrator.SimulateContainerLogging(runtimeID, apiv1.LogStreamSourceStdout, []byte("while-unknown\n")))
-	continued := make([]byte, len("while-unknown\n"))
+	unavailable := &apiv2.LogicalContainer{}
+	require.NoError(t, server.Client.Get(ctx, logical.NamespacedName(), unavailable))
+	require.Equal(t, apiv2.LogicalContainerPhaseRunning, unavailable.Status.Phase)
+	require.Equal(t, physical.GetLogSource(), unavailable.Status.RuntimeLogs)
+	require.NoError(t, orchestrator.SimulateContainerLogging(runtimeID, apiv1.LogStreamSourceStdout, []byte("while-unavailable\n")))
+	continued := make([]byte, len("while-unavailable\n"))
 	_, continuedErr := io.ReadFull(follower, continued)
 	require.NoError(t, continuedErr)
-	require.Equal(t, "while-unknown\n", string(continued))
+	require.Equal(t, "while-unavailable\n", string(continued))
 	decorated.unavailable.Store(false)
 	require.NoError(t, server.Client.Patch(ctx, physical, ctrl_client.RawPatch(types.MergePatchType,
 		[]byte(`{"metadata":{"annotations":{"inspect":"recovered"}}}`))))
+	for decorated.recovered.Load() < 1 {
+		select {
+		case <-decorated.recoverSignal:
+		case <-ctx.Done():
+			require.FailNow(t, "timed out waiting for container inspection recovery")
+		}
+	}
+	targetRecovered := decorated.recovered.Load() + 1
+	require.NoError(t, server.Client.Patch(ctx, physical, ctrl_client.RawPatch(types.MergePatchType,
+		[]byte(`{"metadata":{"annotations":{"inspect":"recovered-confirmed"}}}`))))
+	for decorated.recovered.Load() < targetRecovered {
+		select {
+		case <-decorated.recoverSignal:
+		case <-ctx.Done():
+			require.FailNow(t, "timed out waiting for recovered container inspection reconciliation to complete")
+		}
+	}
 	recovered := waitObjectAssumesStateEx(t, ctx, server.Client, logical.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
 		return current.Status.Phase == apiv2.LogicalContainerPhaseRunning, nil
 	})

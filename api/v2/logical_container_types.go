@@ -352,6 +352,7 @@ type LogicalContainerStatus struct {
 	ExitCode *int32 `json:"exitCode,omitempty"`
 
 	// PortMappings are the observed host bindings for runtime container ports.
+	// They are published only while the runtime container is running or paused.
 	// +listType=atomic
 	PortMappings []PhysicalContainerPortMapping `json:"portMappings,omitempty"`
 
@@ -391,6 +392,24 @@ func (c *LogicalContainer) GetResourceId() string {
 // GetLogSource describes the runtime capture observed for the physical container.
 func (c *LogicalContainer) GetLogSource() *LogSource {
 	return c.Status.RuntimeLogs
+}
+
+// GetLogStreams treats startup as complete when no inline image acquisition is owned, the container has started,
+// or the container finished without publishing an owned image capture.
+func (c *LogicalContainer) GetLogStreams() LogStreams {
+	terminal := c.Status.Phase == LogicalContainerPhaseExited || c.Status.Phase == LogicalContainerPhaseFailed
+	streams := LogStreams{
+		OutputSupported: true, StartupSupported: true,
+		Runtime: c.Status.RuntimeLogs, Startup: c.Status.StartupLogs,
+	}
+	if streams.Runtime == nil && terminal {
+		streams.Runtime = &LogSource{Complete: true}
+	}
+	if streams.Startup == nil && (c.Spec.Container == nil || c.Spec.Container.Image == nil ||
+		!c.Status.StartedAt.IsZero() || terminal) {
+		streams.Startup = &LogSource{Complete: true}
+	}
+	return streams
 }
 
 func (*LogicalContainer) GenericSubResources() []apiserver_resource.GenericSubResource {
@@ -566,6 +585,7 @@ func init() {
 }
 
 var _ apiserver_resource.Object = (*LogicalContainer)(nil)
+var _ LogStreamingResource = (*LogicalContainer)(nil)
 var _ apiserver_resource.ObjectWithGenericSubResource = (*LogicalContainer)(nil)
 var _ apiserver_resource.GenericSubResource = (*LogicalContainerLogResource)(nil)
 var _ apiserver_resource.ObjectWithStatusSubResource = (*LogicalContainer)(nil)
