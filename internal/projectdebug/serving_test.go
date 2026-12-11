@@ -367,7 +367,7 @@ func TestProjectDebugServingSetupTimeout(t *testing.T) {
 			require.NoError(t, apiClient.Create(ctx, project))
 			project.GetProjectStatus().Phase = apiv2.ProjectPhaseReady
 			project.GetProjectStatus().Conditions = []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: metav1.ConditionTrue,
-				Reason: string(apiv2.ProjectReasonPrepared), LastTransitionTime: metav1.Now()}}
+				Reason: string(apiv2.ProjectReasonPrepared), ObservedGeneration: project.Generation, LastTransitionTime: metav1.Now()}}
 			require.NoError(t, apiClient.Status().Update(ctx, project))
 			executor.unconfirmed.Store(unconfirmed)
 			defer executor.unconfirmed.Store(false)
@@ -1077,7 +1077,7 @@ func createDebugServingProject(t *testing.T, ctx context.Context, apiClient ctrl
 			Process:      apiv2.ProjectProcessTemplate{LogicalProcessConfig: apiv2.LogicalProcessConfig{ExecutablePath: "application"}},
 			DebugAdapter: &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"test-adapter", command, "{{port}}"}, Mode: mode}}}
 	require.NoError(t, apiClient.Create(ctx, project))
-	project.Status.ProjectCommonStatus = readyDebugServingStatus()
+	project.Status.ProjectCommonStatus = readyDebugServingStatus(project.Generation)
 	require.NoError(t, apiClient.Status().Update(ctx, project))
 	return project
 }
@@ -1091,7 +1091,7 @@ func createDebugServingContainerProject(t *testing.T, ctx context.Context, apiCl
 				Directory: t.TempDir(), Args: []string{"test-adapter", command, "{{port}}"}, Mode: mode,
 				Env: []commonapi.EnvVar{{Name: "ADAPTER_SETTING", Value: "kept"}, {Name: "DCP_SECURE_TOKEN", Value: "secret"}}}}}}
 	require.NoError(t, apiClient.Create(ctx, project))
-	project.Status.ProjectCommonStatus = readyDebugServingStatus()
+	project.Status.ProjectCommonStatus = readyDebugServingStatus(project.Generation)
 	project.Status.ContainerID, project.Status.ContainerRuntime = "container-id", "test-runtime"
 	require.NoError(t, apiClient.Status().Update(ctx, project))
 	return project
@@ -1106,9 +1106,9 @@ func createDebugServingNamespace(t *testing.T, ctx context.Context, apiClient ct
 	return namespace.Name
 }
 
-func readyDebugServingStatus() apiv2.ProjectCommonStatus {
+func readyDebugServingStatus(generation int64) apiv2.ProjectCommonStatus {
 	return apiv2.ProjectCommonStatus{Phase: apiv2.ProjectPhaseReady, Conditions: []metav1.Condition{{Type: string(apiv2.ConditionReady),
-		Status: metav1.ConditionTrue, Reason: string(apiv2.ProjectReasonPrepared), LastTransitionTime: metav1.Now()}}}
+		Status: metav1.ConditionTrue, Reason: string(apiv2.ProjectReasonPrepared), ObservedGeneration: generation, LastTransitionTime: metav1.Now()}}}
 }
 
 func connectDebugServing(ctx context.Context, config *clientrest.Config, project apiv2.ProjectObject) (*websocket.Conn, error) {

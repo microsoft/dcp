@@ -141,7 +141,7 @@ func TestProjectDebugMonitorUsesWatchSnapshots(t *testing.T) {
 				return
 			}
 			project.GetProjectStatus().Conditions = []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: metav1.ConditionTrue,
-				Reason: string(apiv2.ProjectReasonPrepared), LastTransitionTime: metav1.Now()}}
+				Reason: string(apiv2.ProjectReasonPrepared), ObservedGeneration: project.Generation, LastTransitionTime: metav1.Now()}}
 			require.NoError(t, apiClient.Status().Update(ctx, project))
 			namespace.Status.Phase = apiv2.NamespacePhaseActive
 			require.NoError(t, apiClient.Status().Update(ctx, namespace))
