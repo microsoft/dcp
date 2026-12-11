@@ -25,6 +25,7 @@ import (
 	apiserver_resourcestrategy "github.com/tilt-dev/tilt-apiserver/pkg/server/builder/resource/resourcestrategy"
 
 	"github.com/microsoft/dcp/pkg/commonapi"
+	"github.com/microsoft/dcp/pkg/osutil"
 )
 
 type LogicalContainerTunnelProxyPhase string
@@ -93,6 +94,16 @@ type LogicalContainerTunnelStatus struct {
 	ClientProxyAddresses []ServiceAddress `json:"clientProxyAddresses,omitempty"`
 	// Timestamp records the last tunnel status change.
 	Timestamp metav1.MicroTime `json:"timestamp"`
+}
+
+// Equal reports whether two tunnel statuses match, treating timestamps within osutil.MicroEqual tolerance as equal.
+func (ts LogicalContainerTunnelStatus) Equal(other LogicalContainerTunnelStatus) bool {
+	return ts.Name == other.Name &&
+		ts.TunnelID == other.TunnelID &&
+		ts.State == other.State &&
+		ts.ErrorMessage == other.ErrorMessage &&
+		slices.Equal(ts.ClientProxyAddresses, other.ClientProxyAddresses) &&
+		osutil.MicroEqual(ts.Timestamp, other.Timestamp)
 }
 
 // LogicalContainerTunnelProxySpec declares a proxy pair and its mutable tunnel collection.

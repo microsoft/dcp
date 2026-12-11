@@ -6,11 +6,58 @@
 package v2
 
 import (
+	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+// Verifies that LogicalContainerTunnelStatus.Equal matches a status against its serialized form,
+// and symmetrically reports a difference in any field or a timestamp beyond microsecond tolerance.
+func TestLogicalContainerTunnelStatusEqual(t *testing.T) {
+	t.Parallel()
+	original := LogicalContainerTunnelStatus{
+		Name: "http", TunnelID: 7, State: LogicalContainerTunnelStateReady,
+		ClientProxyAddresses: []ServiceAddress{{Address: "127.0.0.1", Port: 5000}},
+		// Sub-microsecond precision does not survive serialization.
+		Timestamp: metav1.NewMicroTime(time.Unix(1_700_000_000, 123_456_789)),
+	}
+	encoded, encodeErr := json.Marshal(original)
+	require.NoError(t, encodeErr)
+	var stored LogicalContainerTunnelStatus
+	require.NoError(t, json.Unmarshal(encoded, &stored))
+
+	for _, testCase := range []struct {
+		name   string
+		change func(*LogicalContainerTunnelStatus)
+		equal  bool
+	}{
+		{"serialized", func(*LogicalContainerTunnelStatus) {}, true},
+		{"timestamp within tolerance", func(status *LogicalContainerTunnelStatus) {
+			status.Timestamp = metav1.NewMicroTime(status.Timestamp.Add(time.Microsecond))
+		}, true},
+		{"timestamp beyond tolerance", func(status *LogicalContainerTunnelStatus) {
+			status.Timestamp = metav1.NewMicroTime(status.Timestamp.Add(3 * time.Microsecond))
+		}, false},
+		{"name", func(status *LogicalContainerTunnelStatus) { status.Name = "https" }, false},
+		{"tunnel ID", func(status *LogicalContainerTunnelStatus) { status.TunnelID++ }, false},
+		{"state", func(status *LogicalContainerTunnelStatus) { status.State = LogicalContainerTunnelStateNotReady }, false},
+		{"error message", func(status *LogicalContainerTunnelStatus) { status.ErrorMessage = "unavailable" }, false},
+		{"client proxy addresses", func(status *LogicalContainerTunnelStatus) {
+			status.ClientProxyAddresses = []ServiceAddress{{Address: "127.0.0.1", Port: 5001}}
+		}, false},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			changed := *stored.DeepCopy()
+			testCase.change(&changed)
+			require.Equal(t, testCase.equal, original.Equal(changed))
+			require.Equal(t, testCase.equal, changed.Equal(original))
+		})
+	}
+}
 
 // Verifies that LogicalContainerTunnelProxy validates namespace-local references and unique tunnel names.
 func TestLogicalContainerTunnelProxyValidation(t *testing.T) {
