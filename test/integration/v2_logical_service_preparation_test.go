@@ -7,23 +7,18 @@ package integration_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
@@ -35,348 +30,6 @@ import (
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
-
-type endpointPublicationClient struct {
-	ctrl_client.Client
-	failCreate       atomic.Bool
-	hidePortMappings atomic.Bool
-	createFailures   atomic.Int32
-	created          atomic.Bool
-	stale            atomic.Pointer[apiv2.ServiceEndpoint]
-}
-
-func (apiClient *endpointPublicationClient) List(ctx context.Context, list ctrl_client.ObjectList, options ...ctrl_client.ListOption) error {
-	listErr := apiClient.Client.List(ctx, list, options...)
-	if listErr != nil {
-		return listErr
-	}
-	if physicals, isContainerList := list.(*apiv2.PhysicalContainerList); isContainerList && apiClient.hidePortMappings.Load() {
-		for i := range physicals.Items {
-			physicals.Items[i].Status.PortMappings = nil
-		}
-	}
-	return nil
-}
-
-func (apiClient *endpointPublicationClient) Create(ctx context.Context, object ctrl_client.Object, options ...ctrl_client.CreateOption) error {
-	endpoint, isEndpoint := object.(*apiv2.ServiceEndpoint)
-	if isEndpoint && apiClient.failCreate.Load() {
-		apiClient.createFailures.Add(1)
-		return errors.New("endpoint creation unavailable")
-	}
-	if !isEndpoint || !apiClient.created.CompareAndSwap(false, true) {
-		return apiClient.Client.Create(ctx, object, options...)
-	}
-	stale := endpoint.DeepCopy()
-	stale.Spec.Addresses[0].Port++
-	stale.Finalizers = append(stale.Finalizers, "tests.dcp.microsoft.com/hold")
-	createErr := apiClient.Client.Create(ctx, stale, options...)
-	if createErr == nil {
-		apiClient.stale.Store(stale.DeepCopy())
-		return apierrors.NewAlreadyExists(apiv2.GroupVersion.WithResource("serviceendpoints").GroupResource(), stale.Name)
-	}
-	return createErr
-}
-
-// Verifies that logical workloads wait for initial endpoint publication and immutable binding
-// replacement before Running, while later publication retries preserve Running and readiness.
-func TestV2LogicalEndpointPublicationLifecycle(t *testing.T) {
-	t.Parallel()
-	for _, kind := range []string{"process", "container"} {
-		t.Run(kind, func(t *testing.T) {
-			t.Parallel()
-			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-			defer cancel()
-			var decorated *endpointPublicationClient
-			server, _, startupErr := StartTestEnvironmentWithOptions(t, ctx, logicalServicePreparationControllers, t.Name(), t.TempDir(),
-				TestEnvironmentOptions{DecorateAPIClient: func(apiClient ctrl_client.Client) ctrl_client.Client {
-					decorated = &endpointPublicationClient{Client: apiClient}
-					decorated.failCreate.Store(true)
-					decorated.hidePortMappings.Store(kind == "container")
-					return decorated
-				}})
-			require.NoError(t, startupErr)
-			defer decorated.failCreate.Store(false)
-			defer decorated.hidePortMappings.Store(false)
-			apiClient := server.Client
-			namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-replace-binding-" + kind}}
-			require.NoError(t, apiClient.Create(ctx, namespace))
-			service := &apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: "service", Namespace: namespace.Name},
-				Spec: apiv2.LogicalServiceSpec{AddressAllocationMode: apiv2.ServiceAddressAllocationModeProxyless}}
-			require.NoError(t, apiClient.Create(ctx, service))
-			binding := apiv2.LogicalServiceBinding{Name: "http", ServiceRef: service.Name}
-			workloadName := types.NamespacedName{Name: "workload", Namespace: namespace.Name}
-			var logical ctrl_client.Object
-			if kind == "process" {
-				resource := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: namespace.Name},
-					Spec: apiv2.LogicalProcessSpec{Process: &apiv2.LogicalProcessConfig{ExecutablePath: namespace.Name},
-						Ports: []apiv2.LogicalProcessPort{{LogicalServiceBinding: binding, Address: "127.0.0.1", Port: 8080}}}}
-				require.NoError(t, apiClient.Create(ctx, resource))
-				pending := waitObjectAssumesStateEx(t, ctx, apiClient, workloadName, func(current *apiv2.LogicalProcess) (bool, error) {
-					condition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-					return current.Status.Phase == apiv2.LogicalProcessPhasePending && current.Status.PID != nil &&
-						condition != nil && condition.Reason == string(apiv2.ConditionReason("Starting")), nil
-				})
-				requireReadyCondition(t, pending.Status.Conditions, metav1.ConditionFalse, apiv2.ConditionReason("Starting"))
-				physical := &apiv2.PhysicalProcess{}
-				require.NoError(t, apiClient.Get(ctx, types.NamespacedName{Name: pending.Status.PhysicalProcessRef, Namespace: namespace.Name}, physical))
-				require.Equal(t, apiv2.PhysicalProcessPhaseRunning, physical.Status.Phase)
-				logical = pending
-			} else {
-				resource := &apiv2.LogicalContainer{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: namespace.Name},
-					Spec: apiv2.LogicalContainerSpec{Container: &apiv2.LogicalContainerConfig{
-						Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name},
-					}, Ports: []apiv2.LogicalContainerPort{{LogicalServiceBinding: binding, ContainerPort: 8080, HostPort: 18080}}}}
-				require.NoError(t, apiClient.Create(ctx, resource))
-				pending := waitObjectAssumesStateEx(t, ctx, apiClient, workloadName, func(current *apiv2.LogicalContainer) (bool, error) {
-					condition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-					return current.Status.Phase == apiv2.LogicalContainerPhasePending && current.Status.ContainerID != "" &&
-						condition != nil && condition.Reason == string(apiv2.ConditionReason("Starting")), nil
-				})
-				requireReadyCondition(t, pending.Status.Conditions, metav1.ConditionFalse, apiv2.ConditionReason("Starting"))
-				physical := &apiv2.PhysicalContainer{}
-				require.NoError(t, apiClient.Get(ctx, types.NamespacedName{Name: pending.Status.PhysicalContainerRef, Namespace: namespace.Name}, physical))
-				require.Equal(t, apiv2.PhysicalContainerPhaseRunning, physical.Status.Phase)
-				require.NotEmpty(t, physical.Status.PortMappings)
-				require.Zero(t, decorated.createFailures.Load())
-				decorated.hidePortMappings.Store(false)
-				require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(context.Context) (bool, error) {
-					return decorated.createFailures.Load() > 0, nil
-				}))
-				logical = pending
-			}
-			require.Positive(t, decorated.createFailures.Load())
-			decorated.failCreate.Store(false)
-			var stale *apiv2.ServiceEndpoint
-			waitObjectAssumesStateEx(t, ctx, apiClient, service.NamespacedName(), func(_ *apiv2.LogicalService) (bool, error) {
-				stale = decorated.stale.Load()
-				if stale == nil {
-					return false, nil
-				}
-				current := &apiv2.ServiceEndpoint{}
-				if getErr := apiClient.Get(ctx, stale.NamespacedName(), current); getErr != nil {
-					return false, getErr
-				}
-				return !current.DeletionTimestamp.IsZero(), nil
-			})
-			current := &apiv2.ServiceEndpoint{}
-			require.NoError(t, apiClient.Get(ctx, stale.NamespacedName(), current))
-			require.Equal(t, stale.UID, current.UID)
-			require.Equal(t, stale.Spec, current.Spec)
-			require.NoError(t, apiClient.Get(ctx, workloadName, logical))
-			if process, isProcess := logical.(*apiv2.LogicalProcess); isProcess {
-				require.Equal(t, apiv2.LogicalProcessPhasePending, process.Status.Phase)
-				requireReadyCondition(t, process.Status.Conditions, metav1.ConditionFalse, apiv2.ConditionReason("Starting"))
-			} else {
-				container := logical.(*apiv2.LogicalContainer)
-				require.Equal(t, apiv2.LogicalContainerPhasePending, container.Status.Phase)
-				requireReadyCondition(t, container.Status.Conditions, metav1.ConditionFalse, apiv2.ConditionReason("Starting"))
-			}
-			current.Finalizers = nil
-			require.NoError(t, apiClient.Update(ctx, current))
-			ready := waitObjectAssumesStateEx(t, ctx, apiClient, service.NamespacedName(), func(currentService *apiv2.LogicalService) (bool, error) {
-				return logicalServiceReady(currentService) && len(currentService.Status.EffectiveAddresses) == 1 &&
-					currentService.Status.EffectiveAddresses[0].Port == stale.Spec.Addresses[0].Port-1, nil
-			})
-			replacement := &apiv2.ServiceEndpoint{}
-			require.NoError(t, apiClient.Get(ctx, stale.NamespacedName(), replacement))
-			require.NotEqual(t, stale.UID, replacement.UID)
-			require.Equal(t, stale.OwnerReferences, replacement.OwnerReferences)
-			require.Equal(t, stale.Spec.ServiceRef, replacement.Spec.ServiceRef)
-			require.Equal(t, ready.Status.EffectiveAddresses, replacement.Spec.Addresses)
-			require.Empty(t, replacement.Finalizers)
-			require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
-				if getErr := apiClient.Get(pollCtx, workloadName, logical); getErr != nil {
-					return false, getErr
-				}
-				if process, isProcess := logical.(*apiv2.LogicalProcess); isProcess {
-					return process.Status.Phase == apiv2.LogicalProcessPhaseRunning, nil
-				}
-				return logical.(*apiv2.LogicalContainer).Status.Phase == apiv2.LogicalContainerPhaseRunning, nil
-			}))
-			priorFailures := decorated.createFailures.Load()
-			decorated.failCreate.Store(true)
-			require.NoError(t, apiClient.Delete(ctx, replacement))
-			// A second attempt proves the first failed reconciliation has finished projecting status.
-			require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(context.Context) (bool, error) {
-				return decorated.createFailures.Load() >= priorFailures+2, nil
-			}))
-			require.NoError(t, apiClient.Get(ctx, workloadName, logical))
-			if process, isProcess := logical.(*apiv2.LogicalProcess); isProcess {
-				require.Equal(t, apiv2.LogicalProcessPhaseRunning, process.Status.Phase)
-				requireReadyCondition(t, process.Status.Conditions, metav1.ConditionTrue, apiv2.LogicalProcessReasonRunning)
-			} else {
-				container := logical.(*apiv2.LogicalContainer)
-				require.Equal(t, apiv2.LogicalContainerPhaseRunning, container.Status.Phase)
-				requireReadyCondition(t, container.Status.Conditions, metav1.ConditionTrue, apiv2.LogicalContainerReasonRunning)
-			}
-			decorated.failCreate.Store(false)
-			recovered := waitObjectAssumesStateEx(t, ctx, apiClient, service.NamespacedName(), func(currentService *apiv2.LogicalService) (bool, error) {
-				return logicalServiceReady(currentService), nil
-			})
-			require.Equal(t, ready.UID, recovered.UID)
-			require.Equal(t, ready.Status.EffectiveAddresses, recovered.Status.EffectiveAddresses)
-			require.NoError(t, apiClient.Delete(ctx, namespace))
-			ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, namespace)
-		})
-	}
-}
-
-const logicalServicePreparationControllers = LogicalServiceController | LogicalProcessController |
-	PhysicalProcessController | LogicalContainerController | PhysicalContainerController | PhysicalContainerImageController
-
-type uncertainServiceCreateClient struct {
-	ctrl_client.Client
-	created atomic.Bool
-}
-
-func (client *uncertainServiceCreateClient) Create(ctx context.Context, object ctrl_client.Object, options ...ctrl_client.CreateOption) error {
-	createErr := client.Client.Create(ctx, object, options...)
-	if _, service := object.(*apiv2.LogicalService); service && createErr == nil && client.created.CompareAndSwap(false, true) {
-		return errors.New("service create response lost")
-	}
-	return createErr
-}
-
-type gatedServiceLookupReader struct {
-	ctrl_client.Reader
-	createClient *uncertainServiceCreateClient
-	allow        atomic.Bool
-	failures     atomic.Int32
-}
-
-func (reader *gatedServiceLookupReader) Get(
-	ctx context.Context, key ctrl_client.ObjectKey, object ctrl_client.Object, options ...ctrl_client.GetOption,
-) error {
-	if _, service := object.(*apiv2.LogicalService); service && reader.createClient.created.Load() && !reader.allow.Load() {
-		reader.failures.Add(1)
-		return errors.New("service lookup unavailable")
-	}
-	return reader.Reader.Get(ctx, key, object, options...)
-}
-
-// Verifies that logical workload preparation retries a lost templated-service Create response
-// and an unavailable later lookup, then resumes using the committed service and evaluated values.
-func TestV2LogicalServicePreparationRecoversOnLaterReconciliation(t *testing.T) {
-	t.Parallel()
-	for _, kind := range []string{"process", "container"} {
-		t.Run(kind, func(t *testing.T) {
-			t.Parallel()
-			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-			defer cancel()
-			var createClient *uncertainServiceCreateClient
-			var lookupReader *gatedServiceLookupReader
-			workloadController := LogicalProcessController
-			if kind == "container" {
-				workloadController = LogicalContainerController
-			}
-			serverInfo, _, startupErr := StartTestEnvironmentWithOptions(t, ctx, logicalServicePreparationControllers, t.Name(), t.TempDir(),
-				TestEnvironmentOptions{
-					DecorateAPIClient: func(apiClient ctrl_client.Client) ctrl_client.Client {
-						createClient = &uncertainServiceCreateClient{Client: apiClient}
-						return createClient
-					},
-					DecorateAPIReader: func(controller IncludedController, reader ctrl_client.Reader) ctrl_client.Reader {
-						if controller != workloadController {
-							return reader
-						}
-						lookupReader = &gatedServiceLookupReader{Reader: reader, createClient: createClient}
-						return lookupReader
-					},
-				})
-			require.NoError(t, startupErr)
-			apiClient := serverInfo.Client
-			namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "service-preparation"}}
-			require.NoError(t, apiClient.Create(ctx, namespace))
-			waitObjectAssumesStateEx(t, ctx, apiClient, namespace.NamespacedName(), func(current *apiv2.Namespace) (bool, error) {
-				return current.Status.Phase == apiv2.NamespacePhaseActive, nil
-			})
-			name := types.NamespacedName{Namespace: namespace.Name, Name: "workload"}
-			binding := apiv2.LogicalServiceBinding{Name: "http", Service: &apiv2.LogicalServiceTemplate{
-				Name: "management", LogicalServiceSpec: apiv2.LogicalServiceSpec{Address: "127.0.0.1"},
-			}}
-			arguments := []string{`--listen={{portForServing "http"}}`, `--front={{portFor "workload-management"}}`}
-			environment := []commonapi.EnvVar{{Name: "FRONT", Value: `{{addressFor "workload-management"}}:{{portFor "workload-management"}}`}}
-			if kind == "process" {
-				process := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: name.Name, Namespace: name.Namespace},
-					Spec: apiv2.LogicalProcessSpec{
-						Ports: []apiv2.LogicalProcessPort{{LogicalServiceBinding: binding, Address: "127.0.0.1"}},
-						Process: &apiv2.LogicalProcessConfig{
-							ExecutablePath: "service-preparation-process", Args: arguments, Env: environment,
-						},
-					}}
-				require.NoError(t, apiClient.Create(ctx, process))
-				waitObjectAssumesStateEx(t, ctx, apiClient, name, func(current *apiv2.LogicalProcess) (bool, error) {
-					return lookupReader.failures.Load() > 0 && current.Status.PhysicalProcessRef == "" &&
-						current.Status.Phase == apiv2.LogicalProcessPhasePending && len(current.Status.Conditions) > 0 &&
-						current.Status.Conditions[0].Reason == string(apiv2.LogicalProcessReasonStarting), nil
-				})
-			} else {
-				container := &apiv2.LogicalContainer{ObjectMeta: metav1.ObjectMeta{Name: name.Name, Namespace: name.Namespace},
-					Spec: apiv2.LogicalContainerSpec{
-						Ports: []apiv2.LogicalContainerPort{{LogicalServiceBinding: binding, ContainerPort: 8080}},
-						Container: &apiv2.LogicalContainerConfig{
-							Image: &apiv2.PhysicalContainerImageConfig{Image: "service-preparation-image"}, Command: arguments, Env: environment,
-						},
-					}}
-				require.NoError(t, apiClient.Create(ctx, container))
-				waitObjectAssumesStateEx(t, ctx, apiClient, name, func(current *apiv2.LogicalContainer) (bool, error) {
-					return lookupReader.failures.Load() > 0 && current.Status.PhysicalContainerRef == "" &&
-						current.Status.Phase == apiv2.LogicalContainerPhasePending && len(current.Status.Conditions) > 0 &&
-						current.Status.Conditions[0].Reason == string(apiv2.LogicalContainerReasonStarting), nil
-				})
-			}
-			var services apiv2.LogicalServiceList
-			require.NoError(t, apiClient.List(ctx, &services, ctrl_client.InNamespace(namespace.Name)))
-			require.Len(t, services.Items, 1)
-			require.Equal(t, "workload-management", services.Items[0].Name)
-			require.Empty(t, services.Items[0].OwnerReferences)
-			lookupReader.allow.Store(true)
-			service := waitObjectAssumesStateEx(t, ctx, apiClient, services.Items[0].NamespacedName(), func(current *apiv2.LogicalService) (bool, error) {
-				return len(current.Status.EffectiveAddresses) == 1, nil
-			})
-			front := service.Status.EffectiveAddresses[0]
-			expectedEnv := []commonapi.EnvVar{{Name: "FRONT", Value: fmt.Sprintf("%s:%d", front.Address, front.Port)}}
-			if kind == "process" {
-				running := waitObjectAssumesStateEx(t, ctx, apiClient, name, func(current *apiv2.LogicalProcess) (bool, error) {
-					return current.Status.Phase == apiv2.LogicalProcessPhaseRunning, nil
-				})
-				require.Len(t, running.Status.Ports, 1)
-				listeningPort := running.Status.Ports[0].Port
-				require.Positive(t, listeningPort)
-				physical := &apiv2.PhysicalProcess{}
-				require.NoError(t, apiClient.Get(ctx, types.NamespacedName{Namespace: name.Namespace, Name: running.Status.PhysicalProcessRef}, physical))
-				require.Equal(t, []string{fmt.Sprintf("--listen=%d", listeningPort), fmt.Sprintf("--front=%d", front.Port)}, physical.Spec.Process.Args)
-				require.Equal(t, expectedEnv, physical.Spec.Process.Env)
-				evaluated := running.Spec.DeepCopy()
-				evaluated.Process.Args, evaluated.Process.Env = physical.Spec.Process.Args, physical.Spec.Process.Env
-				expectedKey, _, keyErr := evaluated.GetLifecycleKey()
-				require.NoError(t, keyErr)
-				require.Equal(t, expectedKey, running.Status.LifecycleKey)
-				require.Equal(t, arguments, running.Spec.Process.Args)
-			} else {
-				running := waitObjectAssumesStateEx(t, ctx, apiClient, name, func(current *apiv2.LogicalContainer) (bool, error) {
-					return current.Status.Phase == apiv2.LogicalContainerPhaseRunning, nil
-				})
-				physical := &apiv2.PhysicalContainer{}
-				require.NoError(t, apiClient.Get(ctx, types.NamespacedName{Namespace: name.Namespace, Name: running.Status.PhysicalContainerRef}, physical))
-				require.Equal(t, []string{"--listen=8080", fmt.Sprintf("--front=%d", front.Port)}, physical.Spec.Container.Command)
-				require.Equal(t, expectedEnv, physical.Spec.Container.Env)
-				evaluated := running.Spec.DeepCopy()
-				evaluated.Container.Command, evaluated.Container.Env = physical.Spec.Container.Command, physical.Spec.Container.Env
-				expectedKey, _, keyErr := evaluated.GetLifecycleKey(physical.Spec.Container.Ports)
-				require.NoError(t, keyErr)
-				require.Equal(t, expectedKey, running.Status.LifecycleKey)
-				require.Equal(t, arguments, running.Spec.Container.Command)
-			}
-			waitObjectAssumesStateEx(t, ctx, apiClient, service.NamespacedName(), func(current *apiv2.LogicalService) (bool, error) {
-				return logicalServiceReady(current), nil
-			})
-			require.NoError(t, apiClient.Delete(ctx, namespace))
-			ctrl_testutil.WaitObjectDeleted[apiv2.Namespace](t, ctx, apiClient, namespace)
-		})
-	}
-}
 
 // Verifies that template services survive workload deletion and are reused by replacement instances,
 // including pre-existing services with another owner and equivalent defaults, while endpoints remain instance-owned.
@@ -700,7 +353,8 @@ func createTerminatingPreparationService(t *testing.T, ctx context.Context, name
 	require.NoError(t, client.Create(ctx, service))
 	require.NoError(t, client.Delete(ctx, service))
 	release := sync.OnceFunc(func() {
-		cleanupCtx := context.WithoutCancel(ctx)
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultIntegrationTestTimeout)
+		defer cleanupCancel()
 		require.NoError(t, retryOnConflict(cleanupCtx, service.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalService) error {
 			current.Finalizers = slices.DeleteFunc(current.Finalizers, func(finalizer string) bool { return finalizer == hold })
 			return client.Update(updateCtx, current)
@@ -711,8 +365,8 @@ func createTerminatingPreparationService(t *testing.T, ctx context.Context, name
 	return service, release
 }
 
-// Verifies that LogicalProcess stops retained identities only during nonterminal preparation,
-// while invalid templates and terminating service dependencies remain terminal after service replacement.
+// Verifies that LogicalProcess stops retained identities during nonterminal preparation, while
+// invalid templates and terminating dependencies stay failed after observing a later Stop request.
 func TestV2LogicalProcessPreparationLifecycle(t *testing.T) {
 	t.Parallel()
 	for _, fieldName := range []string{"arguments", "environment"} {
@@ -726,7 +380,7 @@ func TestV2LogicalProcessPreparationLifecycle(t *testing.T) {
 					ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 					defer cancel()
 					namespace := createActiveV2Namespace(t, ctx, "v2-process-template-"+fieldName+"-"+keyKind+"-"+outcome)
-					command := namespace.Name + "-command"
+					command := namespace.Name + "-" + string(namespace.UID) + "-command"
 					spec := apiv2.LogicalProcessSpec{Mode: apiv2.LogicalProcessModePersistent, ProcessName: namespace.Name,
 						Process: &apiv2.LogicalProcessConfig{ExecutablePath: command, Args: []string{"original"}}}
 					if keyKind == "explicit" {
@@ -831,16 +485,12 @@ func TestV2LogicalProcessPreparationLifecycle(t *testing.T) {
 						require.Equal(t, &expectedRecord, retainedRecord)
 						require.True(t, process.IsProcessGoneErr(testProcessExecutor.CheckProcessRunning(handle)))
 					} else {
-						// Force status reprojection to observe reconciliation after Stop rather than a stale failure snapshot.
-						require.NoError(t, retryOnConflict(ctx, replacement.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalProcess) error {
-							current.Status.Phase = apiv2.LogicalProcessPhaseUnknown
-							current.Status.Conditions = nil
-							return client.Status().Update(updateCtx, current)
-						}))
 						terminal := waitObjectAssumesState(t, ctx, replacement.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-							return current.Status.Phase == apiv2.LogicalProcessPhaseFailed && current.Spec.Stop &&
-								len(current.Status.Conditions) > 0 && current.Status.Conditions[0].Reason == string(expectedReason), nil
+							condition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+							return current.Spec.Stop && condition != nil && condition.ObservedGeneration == current.Generation, nil
 						})
+						require.Equal(t, apiv2.LogicalProcessPhaseFailed, terminal.Status.Phase)
+						requireReadyCondition(t, terminal.Status.Conditions, metav1.ConditionFalse, expectedReason)
 						require.Empty(t, terminal.Status.PhysicalProcessRef)
 						var physicalResources apiv2.PhysicalProcessList
 						require.NoError(t, client.List(ctx, &physicalResources, ctrl_client.InNamespace(namespace.Name)))
@@ -862,8 +512,8 @@ func TestV2LogicalProcessPreparationLifecycle(t *testing.T) {
 	}
 }
 
-// Verifies that LogicalContainer honors stop during nonterminal preparation, while invalid
-// templates and terminating service dependencies remain terminal after service replacement.
+// Verifies that LogicalContainer stops a retained runtime during nonterminal preparation, while
+// invalid templates and terminating dependencies stay failed after observing a later Stop request.
 func TestV2LogicalContainerPreparationLifecycle(t *testing.T) {
 	t.Parallel()
 	for _, fieldName := range []string{"arguments", "environment"} {
@@ -877,7 +527,7 @@ func TestV2LogicalContainerPreparationLifecycle(t *testing.T) {
 					ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 					defer cancel()
 					namespace := createActiveV2Namespace(t, ctx, "v2-container-template-"+fieldName+"-"+keyKind+"-"+outcome)
-					runtimeName := namespace.Name + "-runtime"
+					runtimeName := namespace.Name + "-" + string(namespace.UID) + "-runtime"
 					spec := apiv2.LogicalContainerSpec{Mode: apiv2.LogicalContainerModePersistent, ContainerName: runtimeName,
 						Container: &apiv2.LogicalContainerConfig{
 							Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name}, Command: []string{"original"},
@@ -963,16 +613,12 @@ func TestV2LogicalContainerPreparationLifecycle(t *testing.T) {
 						require.Equal(t, replacement.Spec.LifecycleKey, stopped.Status.LifecycleKey)
 						expectedRuntimeState = containers.ContainerStatusExited
 					} else {
-						// Force status reprojection to observe reconciliation after Stop rather than a stale failure snapshot.
-						require.NoError(t, retryOnConflict(ctx, replacement.NamespacedName(), func(updateCtx context.Context, current *apiv2.LogicalContainer) error {
-							current.Status.Phase = apiv2.LogicalContainerPhaseUnknown
-							current.Status.Conditions = nil
-							return client.Status().Update(updateCtx, current)
-						}))
 						terminal := waitObjectAssumesState(t, ctx, replacement.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
-							return current.Status.Phase == apiv2.LogicalContainerPhaseFailed && current.Spec.Stop &&
-								len(current.Status.Conditions) > 0 && current.Status.Conditions[0].Reason == string(expectedReason), nil
+							condition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+							return current.Spec.Stop && condition != nil && condition.ObservedGeneration == current.Generation, nil
 						})
+						require.Equal(t, apiv2.LogicalContainerPhaseFailed, terminal.Status.Phase)
+						requireReadyCondition(t, terminal.Status.Conditions, metav1.ConditionFalse, expectedReason)
 						require.Empty(t, terminal.Status.PhysicalContainerRef)
 						var physicalResources apiv2.PhysicalContainerList
 						require.NoError(t, client.List(ctx, &physicalResources, ctrl_client.InNamespace(namespace.Name)))

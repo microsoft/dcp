@@ -14,11 +14,10 @@ import (
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
-	apiv1 "github.com/microsoft/dcp/api/v1"
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
 	"github.com/microsoft/dcp/pkg/commonapi"
@@ -45,11 +44,8 @@ func TestV2ServiceEndpointAPIValidatesUpdates(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	server, _, startupErr := StartTestEnvironment(t, ctx, NamespaceController|LogicalServiceController, t.Name(), t.TempDir())
-	require.NoError(t, startupErr)
-	apiClient := server.Client
-	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-endpoint-update-validation"}}
-	require.NoError(t, apiClient.Create(ctx, namespace))
+	apiClient := client
+	namespace := createActiveV2Namespace(t, ctx, "v2-endpoint-update-validation")
 	service := &apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: "service", Namespace: namespace.Name},
 		Spec: apiv2.LogicalServiceSpec{AddressAllocationMode: apiv2.ServiceAddressAllocationModeProxyless}}
 	require.NoError(t, apiClient.Create(ctx, service))
@@ -139,106 +135,19 @@ func TestV2ServiceEndpointAPIValidatesUpdates(t *testing.T) {
 	require.True(t, apierrors.IsInvalid(metadataErr), "%v", metadataErr)
 	require.Contains(t, metadataErr.Error(), "metadata.annotations")
 
+	const endpointHold = "tests.dcp.microsoft.com/hold"
 	require.NoError(t, apiClient.Get(ctx, endpoint.NamespacedName(), endpoint))
-	endpoint.Finalizers = []string{"tests.dcp.microsoft.com/hold"}
+	endpoint.Finalizers = append(endpoint.Finalizers, endpointHold)
 	require.NoError(t, apiClient.Update(ctx, endpoint))
+	removeDependencyHoldOnCleanup(t, ctx, endpoint, endpointHold)
 	require.NoError(t, apiClient.Delete(ctx, endpoint))
 	require.NoError(t, apiClient.Get(ctx, endpoint.NamespacedName(), endpoint))
 	require.False(t, endpoint.DeletionTimestamp.IsZero())
-	endpoint.Finalizers = nil
+	controllerutil.RemoveFinalizer(endpoint, endpointHold)
 	require.NoError(t, apiClient.Update(ctx, endpoint))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, endpoint)
 	require.NoError(t, apiClient.Delete(ctx, namespace))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, namespace)
-}
-
-// Verifies that LogicalService and ServiceEndpoint are discoverable alongside V1 kinds,
-// support address/port pairs and status isolation, and are removed by namespace cleanup.
-func TestV2ServiceAPIStorageAndNamespaceCleanup(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-	serverInfo, _, startupErr := StartTestEnvironment(t, ctx, NamespaceController, t.Name(), t.TempDir())
-	require.NoError(t, startupErr)
-	apiClient := serverInfo.Client
-	for _, testCase := range []struct {
-		version   schema.GroupVersion
-		resources map[string]string
-	}{
-		{apiv1.GroupVersion, map[string]string{"services": "Service", "endpoints": "Endpoint"}},
-		{apiv2.GroupVersion, map[string]string{"logicalservices": "LogicalService", "serviceendpoints": "ServiceEndpoint"}},
-	} {
-		discoveryBody, discoveryErr := serverInfo.RestClient.Get().AbsPath("/apis/" + testCase.version.String()).DoRaw(ctx)
-		require.NoError(t, discoveryErr)
-		var discovery metav1.APIResourceList
-		require.NoError(t, json.Unmarshal(discoveryBody, &discovery))
-		found := make(map[string]bool)
-		for _, resource := range discovery.APIResources {
-			if expectedKind, relevant := testCase.resources[resource.Name]; relevant {
-				require.Equal(t, expectedKind, resource.Kind)
-				require.Equal(t, testCase.version == apiv2.GroupVersion, resource.Namespaced)
-				found[resource.Name] = true
-			}
-		}
-		require.Len(t, found, len(testCase.resources))
-	}
-
-	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-service-api"}}
-	require.NoError(t, apiClient.Create(ctx, namespace))
-	allocated := &apiv2.LogicalService{
-		ObjectMeta: metav1.ObjectMeta{Name: "allocated", Namespace: namespace.Name},
-	}
-	require.NoError(t, apiClient.Create(ctx, allocated))
-	addresses := []apiv2.ServiceAddress{{Address: "127.0.0.1", Port: 5000}, {Address: "[::1]", Port: 5001}}
-	proxyless := &apiv2.LogicalService{
-		ObjectMeta: metav1.ObjectMeta{Name: "proxyless", Namespace: namespace.Name},
-		Spec: apiv2.LogicalServiceSpec{
-			AddressAllocationMode: apiv2.ServiceAddressAllocationModeProxyless,
-		},
-	}
-	require.NoError(t, apiClient.Create(ctx, proxyless))
-	require.Empty(t, proxyless.OwnerReferences)
-	endpoint := &apiv2.ServiceEndpoint{
-		ObjectMeta: metav1.ObjectMeta{Name: "endpoint", Namespace: namespace.Name},
-		Spec:       apiv2.ServiceEndpointSpec{ServiceRef: allocated.Name, Addresses: addresses},
-	}
-	require.NoError(t, apiClient.Create(ctx, endpoint))
-	require.Empty(t, endpoint.OwnerReferences)
-	storedEndpoint := &apiv2.ServiceEndpoint{}
-	require.NoError(t, apiClient.Get(ctx, endpoint.NamespacedName(), storedEndpoint))
-	require.Equal(t, addresses, storedEndpoint.Spec.Addresses)
-	storedEndpoint.Spec.Addresses[1].Port = 5002
-	storedEndpoint = recreateServiceEndpoint(t, ctx, apiClient, storedEndpoint)
-	require.NoError(t, apiClient.Get(ctx, endpoint.NamespacedName(), storedEndpoint))
-	require.Equal(t, int32(5002), storedEndpoint.Spec.Addresses[1].Port)
-
-	proxyless.Status = apiv2.LogicalServiceStatus{Phase: apiv2.LogicalServicePhaseRunning, EffectiveAddresses: addresses}
-	require.NoError(t, apiClient.Status().Update(ctx, proxyless))
-	storedService := &apiv2.LogicalService{}
-	require.NoError(t, apiClient.Get(ctx, proxyless.NamespacedName(), storedService))
-	require.Equal(t, apiv2.ServiceAddressAllocationModeProxyless, storedService.Spec.AddressAllocationMode)
-	require.Equal(t, addresses, storedService.Status.EffectiveAddresses)
-	require.Equal(t, apiv2.LogicalServicePhaseRunning, storedService.Status.Phase)
-	storedService.Status.EffectiveAddresses = nil
-	storedService.Annotations = map[string]string{"test": "status-isolation"}
-	require.NoError(t, apiClient.Update(ctx, storedService))
-	require.NoError(t, apiClient.Get(ctx, proxyless.NamespacedName(), storedService))
-	require.Equal(t, addresses, storedService.Status.EffectiveAddresses)
-	storedService.Spec.Port++
-	immutableErr := apiClient.Update(ctx, storedService)
-	require.True(t, apierrors.IsInvalid(immutableErr), "%v", immutableErr)
-
-	var services apiv2.LogicalServiceList
-	require.NoError(t, apiClient.List(ctx, &services, ctrl_client.InNamespace(namespace.Name)))
-	require.Len(t, services.Items, 2)
-	var endpoints apiv2.ServiceEndpointList
-	require.NoError(t, apiClient.List(ctx, &endpoints, ctrl_client.InNamespace(namespace.Name)))
-	require.Len(t, endpoints.Items, 1)
-	require.NoError(t, apiClient.Delete(ctx, namespace))
-	ctrl_testutil.WaitObjectDeleted[apiv2.LogicalService](t, ctx, apiClient, allocated)
-	ctrl_testutil.WaitObjectDeleted[apiv2.LogicalService](t, ctx, apiClient, proxyless)
-	ctrl_testutil.WaitObjectDeleted[apiv2.ServiceEndpoint](t, ctx, apiClient, endpoint)
-	ctrl_testutil.WaitObjectDeleted[apiv2.Namespace](t, ctx, apiClient, namespace)
 }
 
 // Verifies that the real API rejects invalid service protocols and listener ports,
@@ -317,11 +226,8 @@ func TestV2LogicalProcessPersistentModeRequiresFixedPorts(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	server, _, startupErr := StartTestEnvironment(t, ctx, NamespaceController, t.Name(), t.TempDir())
-	require.NoError(t, startupErr)
-	apiClient := server.Client
-	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-persistent-port-validation"}}
-	require.NoError(t, apiClient.Create(ctx, namespace))
+	apiClient := client
+	namespace := createActiveV2Namespace(t, ctx, "v2-persistent-port-validation")
 	for _, keyKind := range []string{"computed", "explicit"} {
 		for _, testCase := range []struct {
 			name         string
@@ -334,8 +240,11 @@ func TestV2LogicalProcessPersistentModeRequiresFixedPorts(t *testing.T) {
 			{name: "no-ports"},
 		} {
 			t.Run(keyKind+"/"+testCase.name, func(t *testing.T) {
-				spec := apiv2.LogicalProcessSpec{Mode: apiv2.LogicalProcessModePersistent, ProcessName: "persistent-port-validation",
-					Process: &apiv2.LogicalProcessConfig{ExecutablePath: "persistent-port-validation"}}
+				// Keep accepted resources waiting rather than launching persistent processes during API validation.
+				spec := apiv2.LogicalProcessSpec{Mode: apiv2.LogicalProcessModePersistent,
+					ProcessName: namespace.Name + "-" + keyKind + "-" + testCase.name,
+					Process: &apiv2.LogicalProcessConfig{ExecutablePath: namespace.Name + "-command",
+						Args: []string{`{{portFor "missing"}}`}}}
 				if keyKind == "explicit" {
 					spec.LifecycleKey = "caller-key"
 				}

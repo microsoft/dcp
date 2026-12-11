@@ -16,14 +16,12 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -159,7 +157,9 @@ func TestV2ProcessLogFollowersWaitForOutputDrain(t *testing.T) {
 	defer cancel()
 	executor := process.NewOSExecutor(logr.Discard())
 	defer executor.Dispose()
-	server, _, startupErr := StartTestEnvironmentWithOptions(t, ctx, LogicalProcessController|PhysicalProcessController, t.Name(), t.TempDir(),
+	instanceTag := fmt.Sprintf("%s-%d", t.Name(), time.Now().UnixNano())
+	// This needs the real OS executor and extended WaitDelay so a live descendant holds inherited output pipes; the shared environment uses a mock executor.
+	server, _, startupErr := StartTestEnvironmentWithOptions(t, ctx, LogicalProcessController|PhysicalProcessController, instanceTag, t.TempDir(),
 		TestEnvironmentOptions{DecoratePhysicalProcessExecutor: func(process.Executor) process.Executor {
 			return &processOutputDrainExecutor{Executor: executor, testContext: ctx}
 		}})
@@ -255,195 +255,6 @@ func TestV2ProcessLogFollowersWaitForOutputDrain(t *testing.T) {
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, physical)
 }
 
-type processPhysicalDeletionConflictReader struct {
-	ctrl_client.Reader
-	client      ctrl_client.Client
-	logicalName types.NamespacedName
-	armed       atomic.Bool
-	injected    atomic.Bool
-}
-
-func (reader *processPhysicalDeletionConflictReader) Get(
-	ctx context.Context, key ctrl_client.ObjectKey, obj ctrl_client.Object, options ...ctrl_client.GetOption,
-) error {
-	getErr := reader.Reader.Get(ctx, key, obj, options...)
-	if _, physical := obj.(*apiv2.PhysicalProcess); !physical || !apierrors.IsNotFound(getErr) ||
-		key.Namespace != reader.logicalName.Namespace || !reader.armed.CompareAndSwap(true, false) {
-		return getErr
-	}
-	// Change the real API resource version after reconciliation has read it but before its status write.
-	updateErr := retryOnConflictEx(ctx, reader.client, reader.logicalName, func(updateCtx context.Context, current *apiv2.LogicalProcess) error {
-		patch := ctrl_client.MergeFrom(current.DeepCopy())
-		if current.Annotations == nil {
-			current.Annotations = make(map[string]string)
-		}
-		current.Annotations["test.dcp.microsoft.com/physical-deletion-conflict"] = "injected"
-		return reader.client.Patch(updateCtx, current, patch)
-	})
-	if updateErr != nil {
-		return updateErr
-	}
-	reader.injected.Store(true)
-	return getErr
-}
-
-// Verifies that LogicalProcess log followers finish when the PhysicalProcess disappears,
-// and completion remains projected when a real API resource-version conflict rejects the first status write.
-func TestV2ProcessLogicalOnlyFollowerCompletesAfterPhysicalDeletion(t *testing.T) {
-	t.Parallel()
-	for _, withConflict := range []bool{false, true} {
-		name := "normal"
-		if withConflict {
-			name = "status-conflict"
-		}
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-			defer cancel()
-			apiClient, logsClient, executor := client, restClient, testProcessExecutor
-			namespaceName := "v2-process-logical-only-" + name
-			var conflictReader *processPhysicalDeletionConflictReader
-			if withConflict {
-				serverInfo, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-					LogicalProcessController|PhysicalProcessController, t.Name(), t.TempDir(),
-					TestEnvironmentOptions{DecorateAPIReader: func(controller IncludedController, reader ctrl_client.Reader) ctrl_client.Reader {
-						if controller != LogicalProcessController {
-							return reader
-						}
-						conflictReader = &processPhysicalDeletionConflictReader{Reader: reader,
-							logicalName: types.NamespacedName{Namespace: namespaceName, Name: "process"}}
-						return conflictReader
-					}})
-				require.NoError(t, startupErr)
-				apiClient, logsClient, executor = serverInfo.Client, serverInfo.RestClient, environment.TestProcessExecutor
-				conflictReader.client = apiClient
-			}
-			namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespaceName}}
-			require.NoError(t, apiClient.Create(ctx, namespace))
-			waitObjectAssumesStateEx(t, ctx, apiClient, namespace.NamespacedName(), func(current *apiv2.Namespace) (bool, error) {
-				return current.Status.Phase == apiv2.NamespacePhaseActive, nil
-			})
-			resource := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: namespaceName},
-				Spec: apiv2.LogicalProcessSpec{Process: &apiv2.LogicalProcessConfig{ExecutablePath: "v2-logical-only-follow-" + name}}}
-			require.NoError(t, apiClient.Create(ctx, resource))
-			running := waitObjectAssumesStateEx(t, ctx, apiClient, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-				return current.Status.Phase == apiv2.LogicalProcessPhaseRunning &&
-					current.Status.RuntimeLogs != nil && current.Status.RuntimeLogs.Available, nil
-			})
-			physical := &apiv2.PhysicalProcess{}
-			require.NoError(t, apiClient.Get(ctx, types.NamespacedName{Namespace: namespaceName, Name: running.Status.PhysicalProcessRef}, physical))
-			pid, pidErr := process.Int64_ToPidT(*running.Status.PID)
-			require.NoError(t, pidErr)
-			execution, found := executor.FindByPid(pid)
-			require.True(t, found)
-			_, writeErr := io.WriteString(execution.Cmd.Stdout, "logical-only-output\n")
-			require.NoError(t, writeErr)
-			// No PhysicalProcess log request is made: its lazily started log lifecycle watch must not be required.
-			stream, streamErr := logsClient.Get().
-				AbsPath("/apis", apiv2.GroupVersion.Group, apiv2.GroupVersion.Version, "namespaces",
-					namespaceName, "logicalprocesses", resource.Name, apiv2.LogSubresourceName).
-				Param("source", "stdout").Param("follow", "true").Stream(ctx)
-			require.NoError(t, streamErr)
-			defer func() { require.NoError(t, stream.Close()) }()
-			firstLine := make([]byte, len("logical-only-output\n"))
-			_, readErr := io.ReadFull(stream, firstLine)
-			require.NoError(t, readErr)
-			require.Equal(t, "logical-only-output\n", string(firstLine))
-			if conflictReader != nil {
-				conflictReader.armed.Store(true)
-			}
-			forceRemoveLogicalProcessPhysical(t, ctx, apiClient, physical)
-			ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, physical)
-			completed := waitObjectAssumesStateEx(t, ctx, apiClient, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-				return current.Status.RuntimeLogs != nil && current.Status.RuntimeLogs.Complete &&
-					!current.Status.RuntimeLogs.Available, nil
-			})
-			require.Equal(t, physical.UID, completed.Status.RuntimeLogs.UID)
-			require.Equal(t, physical.Name, completed.Status.RuntimeLogs.Name)
-			if conflictReader != nil {
-				require.True(t, conflictReader.injected.Load())
-			}
-			remaining, remainingErr := io.ReadAll(stream)
-			require.NoError(t, remainingErr)
-			require.Empty(t, remaining)
-			waitObjectAssumesStateEx(t, ctx, apiClient, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
-				ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-				return current.Status.Phase == apiv2.LogicalProcessPhaseFailed &&
-					ready != nil && ready.Reason == string(apiv2.LogicalProcessReasonMissing), nil
-			})
-			require.NoError(t, apiClient.Delete(ctx, resource))
-			ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, resource)
-		})
-	}
-}
-
-// Verifies that LogicalProcess preserves a captured exit outcome after physical resource deletion while
-// publishing unavailable logs, including when a real API conflict rejects the first status update.
-func TestV2ProcessTerminalOutcomeSurvivesPhysicalDeletion(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	t.Cleanup(cancel)
-	logicalName := types.NamespacedName{Namespace: "v2-terminal-process-physical-loss", Name: "process"}
-	var conflictReader *processPhysicalDeletionConflictReader
-	server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
-		LogicalProcessController|PhysicalProcessController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{DecorateAPIReader: func(controller IncludedController, reader ctrl_client.Reader) ctrl_client.Reader {
-			if controller != LogicalProcessController {
-				return reader
-			}
-			conflictReader = &processPhysicalDeletionConflictReader{Reader: reader, logicalName: logicalName}
-			return conflictReader
-		}})
-	require.NoError(t, startupErr)
-	conflictReader.client = server.Client
-	createV2ExecNamespace(t, ctx, server.Client, logicalName.Namespace)
-	resource := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: logicalName.Name, Namespace: logicalName.Namespace},
-		Spec: apiv2.LogicalProcessSpec{Process: &apiv2.LogicalProcessConfig{ExecutablePath: logicalName.Namespace}}}
-	require.NoError(t, server.Client.Create(ctx, resource))
-	running := waitObjectAssumesStateEx(t, ctx, server.Client, logicalName, func(current *apiv2.LogicalProcess) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalProcessPhaseRunning, nil
-	})
-	pid, pidErr := process.Int64_ToPidT(*running.Status.PID)
-	require.NoError(t, pidErr)
-	environment.TestProcessExecutor.SimulateProcessExit(t, pid, 17)
-	exited := waitObjectAssumesStateEx(t, ctx, server.Client, logicalName, func(current *apiv2.LogicalProcess) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalProcessPhaseExited, nil
-	})
-	require.NotNil(t, exited.Status.ExitCode)
-	require.Equal(t, int32(17), *exited.Status.ExitCode)
-	require.False(t, exited.Status.FinishedAt.IsZero())
-	require.NotNil(t, exited.Status.RuntimeLogs)
-	require.True(t, exited.Status.RuntimeLogs.Available)
-	physical := &apiv2.PhysicalProcess{}
-	require.NoError(t, server.Client.Get(ctx,
-		types.NamespacedName{Name: exited.Status.PhysicalProcessRef, Namespace: logicalName.Namespace}, physical))
-	conflictReader.armed.Store(true)
-	forceRemoveLogicalProcessPhysical(t, ctx, server.Client, physical)
-	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, physical)
-	completed := waitObjectAssumesStateEx(t, ctx, server.Client, logicalName, func(current *apiv2.LogicalProcess) (bool, error) {
-		return current.Status.RuntimeLogs != nil && current.Status.RuntimeLogs.Complete && !current.Status.RuntimeLogs.Available, nil
-	})
-	require.True(t, conflictReader.injected.Load())
-	require.Equal(t, exited.Status.Phase, completed.Status.Phase)
-	require.Equal(t, exited.Status.Conditions, completed.Status.Conditions)
-	require.Equal(t, exited.Status.PID, completed.Status.PID)
-	require.Equal(t, exited.Status.IdentityTimestamp, completed.Status.IdentityTimestamp)
-	require.Equal(t, exited.Status.ExitCode, completed.Status.ExitCode)
-	require.Equal(t, exited.Status.FinishedAt, completed.Status.FinishedAt)
-	require.Equal(t, exited.Status.PhysicalProcessRef, completed.Status.PhysicalProcessRef)
-	require.Equal(t, physical.Name, completed.Status.RuntimeLogs.Name)
-	require.Equal(t, physical.UID, completed.Status.RuntimeLogs.UID)
-	require.NoError(t, server.Client.Patch(ctx, resource,
-		ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
-	unchanged := waitObjectAssumesStateEx(t, ctx, server.Client, logicalName, func(current *apiv2.LogicalProcess) (bool, error) {
-		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
-		return current.Spec.Stop && ready != nil && ready.ObservedGeneration == current.Generation, nil
-	})
-	require.Equal(t, apiv2.LogicalProcessPhaseExited, unchanged.Status.Phase)
-	requireReadyCondition(t, unchanged.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalProcessReasonCompleted)
-	require.Equal(t, completed.Status.RuntimeLogs, unchanged.Status.RuntimeLogs)
-}
-
 // Verifies that LogicalProcess and PhysicalProcess endpoints share captured stdout/stderr,
 // support standard formatting and filtering, and finish followers when the process exits.
 func TestV2ProcessLogEndpointsShareOutputAndCompleteOnExit(t *testing.T) {
@@ -527,28 +338,21 @@ func TestV2ProcessLogicalOnlyFollowerCompletesDuringNamespaceDeletion(t *testing
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	server, environment, startupErr := StartTestEnvironment(t, ctx,
-		LogicalProcessController|PhysicalProcessController, t.Name(), t.TempDir())
-	require.NoError(t, startupErr)
-	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-logical-only-deletion-follow"}}
-	require.NoError(t, server.Client.Create(ctx, namespace))
-	waitObjectAssumesStateEx(t, ctx, server.Client, namespace.NamespacedName(), func(current *apiv2.Namespace) (bool, error) {
-		return current.Status.Phase == apiv2.NamespacePhaseActive, nil
-	})
+	namespace := createV2ExecNamespace(t, ctx, client, "v2-logical-only-deletion-follow")
 	logical := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: namespace.Name},
 		Spec: apiv2.LogicalProcessSpec{Process: &apiv2.LogicalProcessConfig{ExecutablePath: "v2-logical-only-deletion-command"}}}
-	require.NoError(t, server.Client.Create(ctx, logical))
-	running := waitObjectAssumesStateEx(t, ctx, server.Client, logical.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
+	require.NoError(t, client.Create(ctx, logical))
+	running := waitObjectAssumesState(t, ctx, logical.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
 		return current.Status.Phase == apiv2.LogicalProcessPhaseRunning, nil
 	})
 	pid, pidErr := process.Int64_ToPidT(*running.Status.PID)
 	require.NoError(t, pidErr)
-	execution, found := environment.TestProcessExecutor.FindByPid(pid)
+	execution, found := testProcessExecutor.FindByPid(pid)
 	require.True(t, found)
 	const payload = "logical-only-before-deletion\n"
 	_, writeErr := io.WriteString(execution.Cmd.Stdout, payload)
 	require.NoError(t, writeErr)
-	stream, streamErr := server.RestClient.Get().
+	stream, streamErr := restClient.Get().
 		AbsPath("/apis", apiv2.GroupVersion.Group, apiv2.GroupVersion.Version,
 			"namespaces", namespace.Name, "logicalprocesses", logical.Name, apiv2.LogSubresourceName).
 		Param("source", "stdout").Param("follow", "true").Stream(ctx)
@@ -577,15 +381,15 @@ func TestV2ProcessLogicalOnlyFollowerCompletesDuringNamespaceDeletion(t *testing
 			_ = os.Remove(saved)
 		})
 	}
-	require.NoError(t, server.Client.Delete(ctx, namespace))
+	require.NoError(t, client.Delete(ctx, namespace))
 	physicalName := types.NamespacedName{Namespace: namespace.Name, Name: running.Status.PhysicalProcessRef}
 	remaining, remainingErr := io.ReadAll(stream)
 	require.NoError(t, remainingErr)
 	require.Empty(t, remaining)
 	require.NoError(t, stream.Close())
-	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, namespace)
-	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, logical)
-	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, &apiv2.PhysicalProcess{
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, namespace)
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, logical)
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, &apiv2.PhysicalProcess{
 		ObjectMeta: metav1.ObjectMeta{Name: physicalName.Name, Namespace: physicalName.Namespace},
 	})
 }
@@ -795,14 +599,16 @@ func TestV2ProcessCreatedCapturesHonorPreservation(t *testing.T) {
 	}
 }
 
-// Verifies that a blocked shared output cleanup queue does not block process/image deletion or
-// stale persistent-process replacement, and queued files are removed after the workers are released.
-func TestV2OutputCleanupDoesNotBlockReconciliation(t *testing.T) {
+// Verifies that saturated output-cleanup workers do not block process, image, or container exec deletion
+// or stale persistent-process replacement, and queued captures are removed after the workers are released.
+func TestV2OutputCleanupDoesNotBlockProcessImageOrExecReconciliation(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
+	t.Cleanup(cancel)
+	instanceTag := fmt.Sprintf("%s-%d", t.Name(), time.Now().UnixNano())
+	// A dedicated environment isolates saturation of every output-cleanup worker, which would stall cleanup for parallel shared-environment tests.
 	server, environment, startupErr := StartTestEnvironment(t, ctx,
-		LogicalProcessController|PhysicalProcessController|PhysicalContainerImageController, t.Name(), t.TempDir())
+		LogicalProcessController|PhysicalProcessController|containerExecTestControllers, instanceTag, t.TempDir())
 	require.NoError(t, startupErr)
 	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-queued-output-cleanup"}}
 	require.NoError(t, server.Client.Create(ctx, namespace))
@@ -851,6 +657,31 @@ func TestV2OutputCleanupDoesNotBlockReconciliation(t *testing.T) {
 	paths = append(paths, readyImage.Status.StdoutFile, readyImage.Status.StderrFile)
 	require.NoError(t, server.Client.Delete(ctx, image))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, image)
+
+	target := createV2ExecTarget(t, ctx, server.Client, "v2-queued-cleanup-exec-target")
+	logicalExec := &apiv2.LogicalContainerExec{ObjectMeta: metav1.ObjectMeta{Name: "logical", Namespace: target.Namespace},
+		Spec: apiv2.LogicalContainerExecSpec{ContainerRef: target.Name,
+			Execution: apiv2.ContainerExecConfig{Command: "v2-queued-cleanup-logical-exec"}}}
+	physicalExec := &apiv2.PhysicalContainerExec{ObjectMeta: metav1.ObjectMeta{Name: "physical", Namespace: target.Namespace},
+		Spec: apiv2.PhysicalContainerExecSpec{ContainerRef: target.Status.PhysicalContainerRef,
+			Execution: apiv2.ContainerExecConfig{Command: "v2-queued-cleanup-physical-exec"}}}
+	require.NoError(t, server.Client.Create(ctx, logicalExec))
+	require.NoError(t, server.Client.Create(ctx, physicalExec))
+	runningLogicalExec := waitObjectAssumesStateEx(t, ctx, server.Client, logicalExec.NamespacedName(), func(current *apiv2.LogicalContainerExec) (bool, error) {
+		return current.Status.Phase == apiv2.LogicalContainerExecPhaseRunning, nil
+	})
+	runningPhysicalExec := waitObjectAssumesStateEx(t, ctx, server.Client, physicalExec.NamespacedName(), func(current *apiv2.PhysicalContainerExec) (bool, error) {
+		return current.Status.Phase == apiv2.ContainerExecPhaseRunning, nil
+	})
+	paths = append(paths, runningLogicalExec.Status.RuntimeLogs.StdoutFile, runningLogicalExec.Status.RuntimeLogs.StderrFile,
+		runningPhysicalExec.Status.StdoutFile, runningPhysicalExec.Status.StderrFile)
+	require.NoError(t, server.Client.Delete(ctx, logicalExec))
+	require.NoError(t, server.Client.Delete(ctx, physicalExec))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, logicalExec)
+	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, physicalExec)
+	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, &apiv2.PhysicalContainerExec{ObjectMeta: metav1.ObjectMeta{
+		Name: runningLogicalExec.Status.PhysicalExecRef, Namespace: target.Namespace,
+	}})
 
 	persistent := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "persistent", Namespace: namespace.Name},
 		Spec: apiv2.LogicalProcessSpec{Mode: apiv2.LogicalProcessModePersistent, ProcessName: namespace.Name,

@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"google.golang.org/grpc"
 	clientgorest "k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrl_cache "sigs.k8s.io/controller-runtime/pkg/cache"
@@ -24,7 +23,6 @@ import (
 	"github.com/microsoft/dcp/controllers"
 	"github.com/microsoft/dcp/internal/containers"
 	"github.com/microsoft/dcp/internal/dcpproc"
-	dcptunproto "github.com/microsoft/dcp/internal/dcptun/proto"
 	"github.com/microsoft/dcp/internal/health"
 	"github.com/microsoft/dcp/internal/proxy"
 	"github.com/microsoft/dcp/internal/statestore"
@@ -51,13 +49,13 @@ type TestEnvironmentInfo struct {
 	OutputCleanupQueue               *resiliency.WorkQueue
 	Log                              logr.Logger
 	SessionFolder                    string
-	afterShutdownLock                sync.Mutex
-	afterShutdown                    []func()
+	// Cache exposes the manager's cache for registering informer event handlers.
+	Cache             ctrl_cache.Cache
+	afterShutdownLock sync.Mutex
+	afterShutdown     []func()
 }
 
 type TestEnvironmentOptions struct {
-	// ReconciliationTiming overrides the default fast V2 controller timing for timing-sensitive tests.
-	ReconciliationTiming            *controllers.ReconciliationTiming
 	DecoratePhysicalProcessExecutor func(process.Executor) process.Executor
 	ConfigureTunnelProxy            func(*controllers.ContainerNetworkTunnelProxyReconcilerConfig)
 	ConfigureLogicalTunnelProxy     func(*controllers.LogicalContainerTunnelProxyReconcilerConfig)
@@ -67,16 +65,7 @@ type TestEnvironmentOptions struct {
 	DecorateLogger                  func(logr.Logger) logr.Logger
 	WorkloadID                      commonapi.WorkloadID
 	DecorateContainerOrchestrator   func(containers.ContainerOrchestrator, *statestore.Store) containers.ContainerOrchestrator
-	// DecorateAPIReader wraps the uncached API reader of one controller. It is called once for each included controller
-	// among LogicalContainer, LogicalContainerNetwork, LogicalProcess, PhysicalContainerImage, PhysicalContainer,
-	// PhysicalContainerExec, LogicalContainerExec, and LogicalContainerTunnelProxy. Return the reader unchanged to leave
-	// a controller undecorated, and return the same decorator instance for controllers that must share decorator state.
-	// Returning nil fails the environment startup.
-	DecorateAPIReader           func(IncludedController, ctrl_client.Reader) ctrl_client.Reader
-	CreateLogicalServiceProxy   proxy.ProxyFactory
-	DecorateTunnelControlClient func(dcptunproto.TunnelControlClient) dcptunproto.TunnelControlClient
-	// ConfigureCacheInformers registers handlers before the manager starts.
-	ConfigureCacheInformers func(context.Context, ctrl_cache.Informers) error
+	CreateLogicalServiceProxy       proxy.ProxyFactory
 }
 
 func (tei *TestEnvironmentInfo) addAfterShutdown(callback func()) {
@@ -125,9 +114,6 @@ func StartTestEnvironmentWithOptions(
 ) {
 	ctx := parentCtx
 	timing := testReconciliationTiming
-	if options.ReconciliationTiming != nil {
-		timing = *options.ReconciliationTiming
-	}
 	var serverInfo *ctrl_testutil.ApiServerInfo
 	var testEnvironmentInfo *TestEnvironmentInfo
 	if t != nil {
@@ -249,13 +235,6 @@ func StartTestEnvironmentWithOptions(
 		return nil, nil, fmt.Errorf("failed to initialize controller manager: %w", err)
 	}
 
-	if options.ConfigureCacheInformers != nil {
-		configureErr := options.ConfigureCacheInformers(ctx, mgr.GetCache())
-		if configureErr != nil {
-			return nil, nil, fmt.Errorf("failed to configure cache informers: %w", configureErr)
-		}
-	}
-
 	hpSet := health.NewHealthProbeSet(
 		ctx,
 		log.WithName("HealthProbeSet"),
@@ -361,29 +340,12 @@ func StartTestEnvironmentWithOptions(
 	}
 
 	outputCleanupQueue := resiliency.NewWorkQueue(ctx, controllers.MaxConcurrentReconciles)
-	controllerAPIReaders := make(map[IncludedController]ctrl_client.Reader)
-	for _, controller := range []IncludedController{
-		LogicalContainerController, LogicalContainerNetworkController, LogicalProcessController, PhysicalContainerImageController,
-		PhysicalContainerController, PhysicalContainerExecController, LogicalContainerExecController, ProjectController,
-		LogicalContainerTunnelProxyController,
-	} {
-		if inclCtrl&controller == 0 {
-			continue
-		}
-		controllerAPIReader := mgr.GetAPIReader()
-		if options.DecorateAPIReader != nil {
-			controllerAPIReader = options.DecorateAPIReader(controller, controllerAPIReader)
-			if controllerAPIReader == nil {
-				return nil, nil, fmt.Errorf("api reader decorator returned nil")
-			}
-		}
-		controllerAPIReaders[controller] = controllerAPIReader
-	}
+	apiReader := mgr.GetAPIReader()
 	if inclCtrl&LogicalContainerController != 0 {
 		logicalContainerR := controllers.NewLogicalContainerReconciler(
 			ctx,
 			mgr.GetClient(),
-			controllerAPIReaders[LogicalContainerController],
+			apiReader,
 			log.WithName("LogicalContainerReconciler"),
 			serverInfo.ContainerOrchestrator,
 			controllers.LogicalContainerReconcilerConfig{
@@ -400,7 +362,7 @@ func StartTestEnvironmentWithOptions(
 
 	if inclCtrl&LogicalContainerNetworkController != 0 {
 		logicalNetworkR := controllers.NewLogicalContainerNetworkReconciler(
-			ctx, mgr.GetClient(), controllerAPIReaders[LogicalContainerNetworkController], log.WithName("LogicalContainerNetworkReconciler"),
+			ctx, mgr.GetClient(), apiReader, log.WithName("LogicalContainerNetworkReconciler"),
 			serverInfo.ContainerOrchestrator, harvester,
 			controllers.LogicalContainerNetworkReconcilerConfig{
 				StateStore: stateStore, ResourceLeaseOwner: leaseOwner, WorkloadID: options.WorkloadID,
@@ -416,7 +378,7 @@ func StartTestEnvironmentWithOptions(
 
 	if inclCtrl&LogicalProcessController != 0 {
 		logicalProcessR := controllers.NewLogicalProcessReconciler(
-			ctx, mgr.GetClient(), controllerAPIReaders[LogicalProcessController], log.WithName("LogicalProcessReconciler"), pex,
+			ctx, mgr.GetClient(), apiReader, log.WithName("LogicalProcessReconciler"), pex,
 			outputCleanupQueue,
 			controllers.LogicalProcessReconcilerConfig{
 				StateStore: stateStore, ResourceLeaseOwner: leaseOwner, WorkloadID: options.WorkloadID,
@@ -433,14 +395,14 @@ func StartTestEnvironmentWithOptions(
 	if inclCtrl&ProjectController != 0 {
 		projectExecutor := process.NewOSExecutor(log.WithName("ProjectProcessExecutor"))
 		_ = context.AfterFunc(ctx, projectExecutor.Dispose)
-		projectProcessR := controllers.NewProjectProcessReconciler(ctx, mgr.GetClient(), controllerAPIReaders[ProjectController], log.WithName("ProjectProcessReconciler"), projectExecutor)
+		projectProcessR := controllers.NewProjectProcessReconciler(ctx, mgr.GetClient(), apiReader, log.WithName("ProjectProcessReconciler"), projectExecutor)
 		if timingErr := projectProcessR.ConfigureReconciliationTiming(timing); timingErr != nil {
 			return nil, nil, fmt.Errorf("failed to configure ProjectProcess reconciliation timing: %w", timingErr)
 		}
 		if setupErr := projectProcessR.SetupWithManager(mgr, instanceTag+"-ProjectProcessReconciler"); setupErr != nil {
 			return nil, nil, fmt.Errorf("failed to initialize ProjectProcess reconciler: %w", setupErr)
 		}
-		projectContainerR := controllers.NewProjectContainerReconciler(ctx, mgr.GetClient(), controllerAPIReaders[ProjectController], log.WithName("ProjectContainerReconciler"), serverInfo.ContainerOrchestrator.Name())
+		projectContainerR := controllers.NewProjectContainerReconciler(ctx, mgr.GetClient(), apiReader, log.WithName("ProjectContainerReconciler"), serverInfo.ContainerOrchestrator.Name())
 		if timingErr := projectContainerR.ConfigureReconciliationTiming(timing); timingErr != nil {
 			return nil, nil, fmt.Errorf("failed to configure ProjectContainer reconciliation timing: %w", timingErr)
 		}
@@ -453,7 +415,7 @@ func StartTestEnvironmentWithOptions(
 		physicalContainerImageR := controllers.NewPhysicalContainerImageReconciler(
 			ctx,
 			mgr.GetClient(),
-			controllerAPIReaders[PhysicalContainerImageController],
+			apiReader,
 			log.WithName("PhysicalContainerImageReconciler"),
 			serverInfo.ContainerOrchestrator,
 			outputCleanupQueue,
@@ -471,7 +433,7 @@ func StartTestEnvironmentWithOptions(
 		physicalContainerR := controllers.NewPhysicalContainerReconciler(
 			ctx,
 			mgr.GetClient(),
-			controllerAPIReaders[PhysicalContainerController],
+			apiReader,
 			log.WithName("PhysicalContainerReconciler"),
 			serverInfo.ContainerOrchestrator,
 			pex,
@@ -539,7 +501,7 @@ func StartTestEnvironmentWithOptions(
 
 	if inclCtrl&PhysicalContainerExecController != 0 {
 		physicalExecR := controllers.NewPhysicalContainerExecReconciler(
-			ctx, mgr.GetClient(), controllerAPIReaders[PhysicalContainerExecController], log.WithName("PhysicalContainerExecReconciler"), serverInfo.ContainerOrchestrator,
+			ctx, mgr.GetClient(), apiReader, log.WithName("PhysicalContainerExecReconciler"), serverInfo.ContainerOrchestrator,
 			outputCleanupQueue,
 		)
 		if timingErr := physicalExecR.ConfigureReconciliationTiming(timing); timingErr != nil {
@@ -551,7 +513,7 @@ func StartTestEnvironmentWithOptions(
 	}
 	if inclCtrl&LogicalContainerExecController != 0 {
 		logicalExecR := controllers.NewLogicalContainerExecReconciler(
-			ctx, mgr.GetClient(), controllerAPIReaders[LogicalContainerExecController], log.WithName("LogicalContainerExecReconciler"),
+			ctx, mgr.GetClient(), apiReader, log.WithName("LogicalContainerExecReconciler"),
 		)
 		if timingErr := logicalExecR.ConfigureReconciliationTiming(timing); timingErr != nil {
 			return nil, nil, fmt.Errorf("failed to configure LogicalContainerExec reconciliation timing: %w", timingErr)
@@ -623,16 +585,8 @@ func StartTestEnvironmentWithOptions(
 	}
 
 	var tcc *ctrl_testutil.TestTunnelControlClient
-	var tunnelControlClient dcptunproto.TunnelControlClient
 	if inclCtrl&(ContainerNetworkTunnelProxyController|LogicalContainerTunnelProxyController) != 0 {
 		tcc = ctrl_testutil.NewTestTunnelControlClient()
-		tunnelControlClient = tcc
-		if options.DecorateTunnelControlClient != nil {
-			tunnelControlClient = options.DecorateTunnelControlClient(tunnelControlClient)
-			if tunnelControlClient == nil {
-				return nil, nil, fmt.Errorf("tunnel control client decorator returned nil")
-			}
-		}
 	}
 
 	if inclCtrl&ContainerNetworkTunnelProxyController != 0 {
@@ -646,7 +600,7 @@ func StartTestEnvironmentWithOptions(
 		tprOpts := controllers.ContainerNetworkTunnelProxyReconcilerConfig{
 			ProcessExecutor:              pex,
 			BuildContextDir:              sessionFolder,
-			MakeTunnelControlClient:      func(_ grpc.ClientConnInterface) dcptunproto.TunnelControlClient { return tunnelControlClient },
+			MakeTunnelControlClient:      tcc.ForConnection,
 			MaxTunnelPreparationAttempts: 2,
 			// Keeps the shutdown drain well within the time shutdownTestEnvironment waits for test environment shutdown.
 			WorkQueueDrainTimeout: 5 * time.Second,
@@ -676,13 +630,13 @@ func StartTestEnvironmentWithOptions(
 	if inclCtrl&LogicalContainerTunnelProxyController != 0 {
 		logicalTunnelConfig := controllers.LogicalContainerTunnelProxyReconcilerConfig{
 			ProcessExecutor: pex, BuildContextDir: sessionFolder, MaxTunnelPreparationAttempts: 2,
-			MakeTunnelControlClient: func(_ grpc.ClientConnInterface) dcptunproto.TunnelControlClient { return tunnelControlClient },
+			MakeTunnelControlClient: tcc.ForConnection,
 		}
 		if options.ConfigureLogicalTunnelProxy != nil {
 			options.ConfigureLogicalTunnelProxy(&logicalTunnelConfig)
 		}
 		logicalTunnelR := controllers.NewLogicalContainerTunnelProxyReconciler(
-			ctx, mgr.GetClient(), controllerAPIReaders[LogicalContainerTunnelProxyController], log.WithName("LogicalContainerTunnelProxyReconciler"), logicalTunnelConfig)
+			ctx, mgr.GetClient(), apiReader, log.WithName("LogicalContainerTunnelProxyReconciler"), logicalTunnelConfig)
 		if timingErr := logicalTunnelR.ConfigureReconciliationTiming(timing); timingErr != nil {
 			return nil, nil, fmt.Errorf("failed to configure LogicalContainerTunnelProxy reconciliation timing: %w", timingErr)
 		}
@@ -716,6 +670,7 @@ func StartTestEnvironmentWithOptions(
 		OutputCleanupQueue:               outputCleanupQueue,
 		Log:                              log,
 		SessionFolder:                    sessionFolder,
+		Cache:                            mgr.GetCache(),
 	}
 	return serverInfo, testEnvironmentInfo, nil
 }

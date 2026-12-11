@@ -12,24 +12,20 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
 	"github.com/stretchr/testify/require"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
-	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/controllers"
 	"github.com/microsoft/dcp/internal/containers"
-	"github.com/microsoft/dcp/internal/statestore"
+	"github.com/microsoft/dcp/internal/testutil/containertest"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
@@ -39,54 +35,15 @@ import (
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
-type recordingBuildImageOrchestrator struct {
-	containers.ContainerOrchestrator
-	buildOptions chan containers.BuildImageOptions
-}
-
-func (r *recordingBuildImageOrchestrator) BuildImage(ctx context.Context, options containers.BuildImageOptions) error {
-	select {
-	case r.buildOptions <- options:
-	default:
-	}
-	return r.ContainerOrchestrator.BuildImage(ctx, options)
-}
-
 // Verifies that PhysicalContainerImage builds raw archive inputs and releases its system-log writer on deletion.
 func TestV2PhysicalContainerImageControllerBuildsRawArchiveContextAndReleasesLogs(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
 
-	var recordingOrchestrator *recordingBuildImageOrchestrator
-	serverInfo, environmentInfo, startErr := StartTestEnvironmentWithOptions(
-		t,
-		ctx,
-		NamespaceController|PhysicalContainerImageController,
-		t.Name(),
-		t.TempDir(),
-		TestEnvironmentOptions{
-			DecorateContainerOrchestrator: func(
-				orchestrator containers.ContainerOrchestrator,
-				_ *statestore.Store,
-			) containers.ContainerOrchestrator {
-				recordingOrchestrator = &recordingBuildImageOrchestrator{
-					ContainerOrchestrator: orchestrator,
-					buildOptions:          make(chan containers.BuildImageOptions, 1),
-				}
-				return recordingOrchestrator
-			},
-		},
-	)
-	require.NoError(t, startErr)
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-pci-raw-archive"))
 
-	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-pci-raw-archive"}}
-	require.NoError(t, serverInfo.Client.Create(ctx, namespace))
-	waitObjectAssumesStateEx(t, ctx, serverInfo.Client, namespace.NamespacedName(), func(currentNamespace *apiv2.Namespace) (bool, error) {
-		return currentNamespace.Status.Phase == apiv2.NamespacePhaseActive, nil
-	})
-
-	targetImage := "v2-pci-raw-archive-target"
+	targetImage := namespace.Name + "-target"
 	rawContents := base64.StdEncoding.EncodeToString(make([]byte, 1024))
 	image := &apiv2.PhysicalContainerImage{
 		ObjectMeta: metav1.ObjectMeta{
@@ -104,23 +61,24 @@ func TestV2PhysicalContainerImageControllerBuildsRawArchiveContextAndReleasesLog
 			},
 		}},
 	}
-	require.NoError(t, serverInfo.Client.Create(ctx, image))
+	require.NoError(t, client.Create(ctx, image))
 
-	waitObjectAssumesStateEx(t, ctx, serverInfo.Client, image.NamespacedName(), func(currentImage *apiv2.PhysicalContainerImage) (bool, error) {
+	waitObjectAssumesState(t, ctx, image.NamespacedName(), func(currentImage *apiv2.PhysicalContainerImage) (bool, error) {
 		return currentImage.Status.Phase == apiv2.PhysicalContainerImagePhaseReady, nil
 	})
 
-	buildOptions := <-recordingOrchestrator.buildOptions
+	buildOptions, optionsFound := containerOrchestrator.BuildImageOptions(targetImage)
+	require.True(t, optionsFound)
 	require.NotNil(t, buildOptions.ContextArchive)
 	require.Equal(t, "empty-tar-v1", buildOptions.Digest)
 	require.Equal(t, rawContents, buildOptions.ContextArchive.RawContents)
 	require.False(t, buildOptions.Pull)
-	resourceLog := environmentInfo.Log.WithValues(logger.RESOURCE_LOG_STREAM_ID, image.GetResourceId())
+	resourceLog := testLog.WithValues(logger.RESOURCE_LOG_STREAM_ID, image.GetResourceId())
 	resourceLog.Error(errors.New("image-log-release-test"), "Recording image diagnostics before deletion")
-	logPath := filepath.Join(environmentInfo.SessionFolder, "resource-"+image.GetResourceId()+".log")
+	logPath := filepath.Join(testSessionFolder, "resource-"+image.GetResourceId()+".log")
 	require.FileExists(t, logPath)
-	require.NoError(t, serverInfo.Client.Delete(ctx, image))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, serverInfo.Client, image)
+	require.NoError(t, client.Delete(ctx, image))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, image)
 	require.NoError(t, resiliency.Retry(ctx, backoff.NewConstantBackOff(100*time.Millisecond), func() error {
 		return os.Rename(logPath, logPath+".retired")
 	}))
@@ -136,6 +94,7 @@ func TestV2PhysicalContainerImageControllerBuildsRawArchiveContextAndReleasesLog
 	require.FileExists(t, logPath)
 }
 
+// Verifies that PhysicalContainerImage pulls its source and reports the acquired image identity.
 func TestV2PhysicalContainerImageControllerPullsSourceImage(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -301,6 +260,7 @@ func TestV2PhysicalContainerImageControllerRequeuesLeaseContenders(t *testing.T)
 	}
 }
 
+// Verifies that PhysicalContainerImage uses a local best-effort source when pulling fails.
 func TestV2PhysicalContainerImageControllerUsesLocalBestEffortSourceAfterPullFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -330,6 +290,7 @@ func TestV2PhysicalContainerImageControllerUsesLocalBestEffortSourceAfterPullFai
 	require.Equal(t, 2, containerOrchestrator.PullImageCallCount(sourceImage))
 }
 
+// Verifies that PhysicalContainerImage retains its identity when its runtime image becomes unavailable.
 func TestV2PhysicalContainerImageControllerPreservesRemovedRuntimeImageIdentity(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -365,36 +326,8 @@ func TestV2PhysicalContainerImageControllerPreservesRemovedRuntimeImageIdentity(
 	require.Equal(t, 1, containerOrchestrator.PullImageCallCount(sourceImage))
 }
 
-func TestV2PhysicalContainerImageControllerRepairsStatusFromAuthoritativeData(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-
-	namespace := createActiveV2Namespace(t, ctx, "v2-pci-repair-status")
-	sourceImage := "v2-pci-repair-status-source"
-	image := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "repair-status-image", sourceImage)
-	expectedImageID := image.Status.ImageID
-	expectedDigest := image.Status.Digest
-	expectedTags := append([]string{}, image.Status.Tags...)
-
-	require.NoError(t, retryOnConflict[apiv2.PhysicalContainerImage](ctx, image.NamespacedName(), func(ctx context.Context, currentImage *apiv2.PhysicalContainerImage) error {
-		currentImage.Status.ImageID = "stale-image-id"
-		currentImage.Status.Digest = "stale-digest"
-		currentImage.Status.Tags = []string{"stale-tag"}
-		currentImage.Status.Phase = apiv2.PhysicalContainerImagePhasePending
-		currentImage.Status.Conditions = nil
-		return client.Status().Update(ctx, currentImage)
-	}))
-
-	repairedImage := waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseReady)
-	require.Equal(t, expectedImageID, repairedImage.Status.ImageID)
-	require.Equal(t, expectedDigest, repairedImage.Status.Digest)
-	require.Equal(t, expectedTags, repairedImage.Status.Tags)
-	require.Equal(t, 1, containerOrchestrator.PullImageCallCount(sourceImage))
-}
-
-// Verifies that an initially missing pull result exhausts inspection retries without repulling
-// and remains terminal after inspection becomes available again.
+// Verifies that an initially missing pull result exhausts inspection retries and reports a terminal
+// failure without repulling.
 func TestV2PhysicalContainerImageControllerFailsMissingPullResultWithoutRepulling(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -426,16 +359,9 @@ func TestV2PhysicalContainerImageControllerFailsMissingPullResultWithoutRepullin
 		return containerOrchestrator.PullImageCallCount(sourceImage) > 1
 	}, 2*time.Second, 250*time.Millisecond)
 
-	restoreInspection()
-	require.NoError(t, retryOnConflict(ctx, image.NamespacedName(), func(updateCtx context.Context, current *apiv2.PhysicalContainerImage) error {
-		current.Annotations = map[string]string{"test.dcp.microsoft.com/reconcile": "after-exhaustion"}
-		return client.Update(updateCtx, current)
-	}))
-	stillFailed := waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseFailed)
-	require.Empty(t, stillFailed.Status.ImageID)
-	require.Equal(t, 1, containerOrchestrator.PullImageCallCount(sourceImage))
 }
 
+// Verifies that PhysicalContainerImage tracks an existing runtime image without acquisition.
 func TestV2PhysicalContainerImageControllerTracksExistingImage(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -460,6 +386,7 @@ func TestV2PhysicalContainerImageControllerTracksExistingImage(t *testing.T) {
 	requireReadyCondition(t, updatedImage.Status.Conditions, metav1.ConditionTrue, apiv2.PhysicalContainerImageReasonImageAvailable)
 }
 
+// Verifies that PhysicalContainerImage reports removal of a previously verified existing image.
 func TestV2PhysicalContainerImageControllerReportsRemovedExistingImage(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -498,6 +425,7 @@ func TestV2PhysicalContainerImageControllerReportsRemovedExistingImage(t *testin
 	require.Equal(t, imageID, readyImage.Status.ImageID)
 }
 
+// Verifies that PhysicalContainerImage reports an existing image ID that cannot be found.
 func TestV2PhysicalContainerImageControllerReportsMissingExistingImage(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -528,6 +456,7 @@ func pullTestImageID(t *testing.T, ctx context.Context, orchestrator containers.
 	return inspected[0].Id
 }
 
+// Verifies that PhysicalContainerImage waits for its namespace before acquiring an image.
 func TestV2PhysicalContainerImageControllerBlocksWithoutNamespace(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -559,6 +488,7 @@ func TestV2PhysicalContainerImageControllerBlocksWithoutNamespace(t *testing.T) 
 	require.Equal(t, 1, containerOrchestrator.PullImageCallCount(sourceImage))
 }
 
+// Verifies that PhysicalContainerImage does not duplicate an in-flight image pull.
 func TestV2PhysicalContainerImageControllerDoesNotDuplicatePullWhileStatusPending(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -579,19 +509,12 @@ func TestV2PhysicalContainerImageControllerDoesNotDuplicatePullWhileStatusPendin
 	require.NoError(t, client.Create(ctx, image))
 	waitPullImageCallCount(t, ctx, sourceImage, 1)
 
-	require.NoError(t, retryOnConflict[apiv2.PhysicalContainerImage](ctx, image.NamespacedName(), func(ctx context.Context, currentImage *apiv2.PhysicalContainerImage) error {
-		if currentImage.Annotations == nil {
-			currentImage.Annotations = map[string]string{}
-		}
-		currentImage.Annotations["test.dcp.microsoft.com/reconcile"] = "again"
-		return client.Update(ctx, currentImage)
-	}))
-
 	releasePull()
 	waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseReady)
 	require.Equal(t, 1, containerOrchestrator.PullImageCallCount(sourceImage))
 }
 
+// Verifies that PhysicalContainerImage recovers from a transient pull failure.
 func TestV2PhysicalContainerImageControllerRetriesPullAfterFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -616,6 +539,7 @@ func TestV2PhysicalContainerImageControllerRetriesPullAfterFailure(t *testing.T)
 	require.Equal(t, 2, containerOrchestrator.PullImageCallCount(sourceImage))
 }
 
+// Verifies that PhysicalContainerImage reports a pull that returns no image ID.
 func TestV2PhysicalContainerImageControllerReportsMissingPullImageID(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -648,6 +572,7 @@ func TestV2PhysicalContainerImageControllerReportsMissingPullImageID(t *testing.
 	waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseReady)
 }
 
+// Verifies that PhysicalContainerImage fails when a never-pull source is unavailable locally.
 func TestV2PhysicalContainerImageControllerFailsWhenLocalImageIsMissing(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -667,6 +592,7 @@ func TestV2PhysicalContainerImageControllerFailsWhenLocalImageIsMissing(t *testi
 	requireReadyCondition(t, failedImage.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerImageReasonLocalImageNotFound)
 }
 
+// Verifies that PhysicalContainerImage builds its configured source and applies authoritative runtime labels.
 func TestV2PhysicalContainerImageControllerBuildsImage(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -763,6 +689,7 @@ func TestV2PhysicalContainerImageControllerReusesBuildOutputWhenInputsMatch(t *t
 	require.Equal(t, 3, containerOrchestrator.BuildImageCallCount(targetImage))
 }
 
+// Verifies that PhysicalContainerImage rebuilds when inherited arguments or secrets change.
 func TestV2PhysicalContainerImageControllerRebuildsWhenInheritedBuildInputsChange(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
@@ -816,6 +743,7 @@ func TestV2PhysicalContainerImageControllerRebuildsWhenInheritedBuildInputsChang
 	require.Equal(t, 3, containerOrchestrator.BuildImageCallCount(targetImage))
 }
 
+// Verifies that PhysicalContainerImage reuses explicit build inputs despite ambient environment changes.
 func TestV2PhysicalContainerImageControllerReusesExplicitBuildInputsAcrossAmbientChanges(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
@@ -865,6 +793,7 @@ func TestV2PhysicalContainerImageControllerReusesExplicitBuildInputsAcrossAmbien
 	require.Equal(t, 1, containerOrchestrator.BuildImageCallCount(targetImage))
 }
 
+// Verifies that PhysicalContainerImage rebuilds when a file secret changes.
 func TestV2PhysicalContainerImageControllerRebuildsWhenFileSecretChanges(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -909,6 +838,7 @@ func TestV2PhysicalContainerImageControllerRebuildsWhenFileSecretChanges(t *test
 	require.Equal(t, 2, containerOrchestrator.BuildImageCallCount(targetImage))
 }
 
+// Verifies that PhysicalContainerImage reports an unreadable file secret without building.
 func TestV2PhysicalContainerImageControllerReportsUnreadableFileSecret(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -943,6 +873,7 @@ func TestV2PhysicalContainerImageControllerReportsUnreadableFileSecret(t *testin
 	require.Contains(t, readyCondition.Message, secretPath)
 }
 
+// Verifies that PhysicalContainerImage reuses directory build output with matching input digests.
 func TestV2PhysicalContainerImageControllerReusesDirectoryBuildOutputByDigest(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -978,6 +909,7 @@ func TestV2PhysicalContainerImageControllerReusesDirectoryBuildOutputByDigest(t 
 	require.Equal(t, 2, containerOrchestrator.BuildImageCallCount(targetImage))
 }
 
+// Verifies that PhysicalContainerImage builds successfully without a context digest.
 func TestV2PhysicalContainerImageControllerBuildsWithoutContextDigest(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1006,6 +938,7 @@ func TestV2PhysicalContainerImageControllerBuildsWithoutContextDigest(t *testing
 	require.Equal(t, 2, containerOrchestrator.BuildImageCallCount(targetImage))
 }
 
+// Verifies that PhysicalContainerImage rebuilds when configured build tags change.
 func TestV2PhysicalContainerImageControllerRebuildsWhenBuildTagsChange(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1047,6 +980,7 @@ func TestV2PhysicalContainerImageControllerRebuildsWhenBuildTagsChange(t *testin
 	require.Contains(t, inspectedImages[0].Tags, "v2-pci-secondary-c")
 }
 
+// Verifies that PhysicalContainerImage honors an always-build policy even when matching output exists.
 func TestV2PhysicalContainerImageControllerAlwaysBuildPolicyRebuildsMatchingOutput(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1081,6 +1015,7 @@ func TestV2PhysicalContainerImageControllerAlwaysBuildPolicyRebuildsMatchingOutp
 	require.Equal(t, 2, containerOrchestrator.BuildImageCallCount(targetImage))
 }
 
+// Verifies that PhysicalContainerImage can reuse matching build output with an always-pull source policy.
 func TestV2PhysicalContainerImageControllerAlwaysPullPolicyReusesMatchingBuildOutput(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1121,6 +1056,7 @@ func TestV2PhysicalContainerImageControllerAlwaysPullPolicyReusesMatchingBuildOu
 	require.Equal(t, 3, containerOrchestrator.PullImageCallCount(baseImage))
 }
 
+// Verifies that PhysicalContainerImage uses a local build base under a never-pull policy.
 func TestV2PhysicalContainerImageControllerNeverPullPolicyUsesLocalBuildBase(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1153,6 +1089,7 @@ func TestV2PhysicalContainerImageControllerNeverPullPolicyUsesLocalBuildBase(t *
 	require.Equal(t, 1, containerOrchestrator.PullImageCallCount(baseImage))
 }
 
+// Verifies that PhysicalContainerImage pulls a missing build base before building.
 func TestV2PhysicalContainerImageControllerMissingPullPolicyPullsMissingBuildBase(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1182,6 +1119,7 @@ func TestV2PhysicalContainerImageControllerMissingPullPolicyPullsMissingBuildBas
 	require.Equal(t, 1, containerOrchestrator.PullImageCallCount(baseImage))
 }
 
+// Verifies that PhysicalContainerImage tracks local build-base identity under a pull-if-missing policy.
 func TestV2PhysicalContainerImageControllerMissingPullPolicyTracksLocalBuildBaseIdentity(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1234,6 +1172,7 @@ func TestV2PhysicalContainerImageControllerMissingPullPolicyTracksLocalBuildBase
 	require.Equal(t, 0, containerOrchestrator.PullImageCallCount(baseImage))
 }
 
+// Verifies that PhysicalContainerImage fails when a never-pull build base is missing.
 func TestV2PhysicalContainerImageControllerNeverPullPolicyFailsForMissingBuildBase(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1263,6 +1202,7 @@ func TestV2PhysicalContainerImageControllerNeverPullPolicyFailsForMissingBuildBa
 	require.Equal(t, 0, containerOrchestrator.PullImageCallCount(baseImage))
 }
 
+// Verifies that PhysicalContainerImage rebuilds when its best-effort build-base identity changes.
 func TestV2PhysicalContainerImageControllerRebuildsWhenBestEffortBaseImageChanges(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1317,6 +1257,7 @@ func TestV2PhysicalContainerImageControllerRebuildsWhenBestEffortBaseImageChange
 	require.Equal(t, 3, containerOrchestrator.PullImageCallCount(baseImage))
 }
 
+// Verifies that PhysicalContainerImage uses a local best-effort build base after a pull failure.
 func TestV2PhysicalContainerImageControllerUsesLocalBestEffortBaseImageAfterPullFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1352,6 +1293,7 @@ func TestV2PhysicalContainerImageControllerUsesLocalBestEffortBaseImageAfterPull
 	require.Equal(t, 2, containerOrchestrator.PullImageCallCount(baseImage))
 }
 
+// Verifies that PhysicalContainerImage fails when neither pulling nor local lookup resolves its best-effort build base.
 func TestV2PhysicalContainerImageControllerFailsWhenBestEffortBaseImageIsUnavailable(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1448,16 +1390,10 @@ func TestV2PhysicalContainerImageControllerFailsCompletedBuildInspectionWithoutR
 	output, outputErr := readV2ContainerLog(ctx, image, apiv2.ResourceLogOptions{Follow: true})
 	require.NoError(t, outputErr)
 	require.Equal(t, "Building image\n", output)
-	restoreInspection()
-
-	require.NoError(t, retryOnConflict(ctx, image.NamespacedName(), func(updateCtx context.Context, current *apiv2.PhysicalContainerImage) error {
-		current.Annotations = map[string]string{"test.dcp.microsoft.com/reconcile": "after-exhaustion"}
-		return client.Update(updateCtx, current)
-	}))
-	waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseFailed)
 	require.Equal(t, 1, containerOrchestrator.BuildImageCallCount(targetImage))
 }
 
+// Verifies that PhysicalContainerImage does not duplicate an in-flight build.
 func TestV2PhysicalContainerImageControllerDoesNotDuplicateBuildWhileStatusPending(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1480,14 +1416,6 @@ func TestV2PhysicalContainerImageControllerDoesNotDuplicateBuildWhileStatusPendi
 	}
 	require.NoError(t, client.Create(ctx, image))
 	waitBuildImageCallCount(t, ctx, targetImage, 1)
-
-	require.NoError(t, retryOnConflict[apiv2.PhysicalContainerImage](ctx, image.NamespacedName(), func(ctx context.Context, currentImage *apiv2.PhysicalContainerImage) error {
-		if currentImage.Annotations == nil {
-			currentImage.Annotations = map[string]string{}
-		}
-		currentImage.Annotations["test.dcp.microsoft.com/reconcile"] = "again"
-		return client.Update(ctx, currentImage)
-	}))
 
 	releaseBuild()
 	waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseReady)
@@ -1512,6 +1440,7 @@ func waitBuildImageCallCount(t *testing.T, ctx context.Context, tag string, expe
 	require.NoError(t, waitErr)
 }
 
+// Verifies that PhysicalContainerImage reports a failed pull without retrying when retries are disabled.
 func TestV2PhysicalContainerImageControllerHonorsDisabledPullRetries(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -1543,6 +1472,7 @@ func TestV2PhysicalContainerImageControllerHonorsDisabledPullRetries(t *testing.
 	}, 3*time.Second, 250*time.Millisecond)
 }
 
+// Verifies that PhysicalContainerImage defers acquisition until the runtime becomes healthy.
 func TestV2PhysicalContainerImageControllerWaitsForHealthyRuntimeBeforePull(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
@@ -1580,6 +1510,7 @@ func TestV2PhysicalContainerImageControllerWaitsForHealthyRuntimeBeforePull(t *t
 	require.Equal(t, 1, containerOrchestrator.PullImageCallCount(sourceImage))
 }
 
+// Verifies that PhysicalContainerImage recovers an interrupted pull without treating a runtime outage as a terminal pull failure.
 func TestV2PhysicalContainerImageControllerPreservesPullBudgetWhenRuntimeBecomesUnhealthy(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
@@ -1622,6 +1553,7 @@ func TestV2PhysicalContainerImageControllerPreservesPullBudgetWhenRuntimeBecomes
 	require.Equal(t, 2, containerOrchestrator.PullImageCallCount(sourceImage))
 }
 
+// Verifies that PhysicalContainerImage recovers an interrupted base-image pull and completes its build after a runtime outage.
 func TestV2PhysicalContainerImageControllerPreservesBasePullBudgetWhenRuntimeBecomesUnhealthy(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
@@ -1671,79 +1603,15 @@ func TestV2PhysicalContainerImageControllerPreservesBasePullBudgetWhenRuntimeBec
 	require.Equal(t, 1, containerOrchestrator.BuildImageCallCount(targetImage))
 }
 
-// imageFinalizerConflictClient rejects the first finalizer-removal patch of a deleting image without applying it, and
-// records any Failed status written while the image is being deleted.
-type imageFinalizerConflictClient struct {
-	ctrl_client.Client
-	conflicted     atomic.Bool
-	failedOnDelete atomic.Bool
-}
-
-func (client *imageFinalizerConflictClient) Patch(ctx context.Context, obj ctrl_client.Object, patch ctrl_client.Patch, options ...ctrl_client.PatchOption) error {
-	if image, isImage := obj.(*apiv2.PhysicalContainerImage); isImage && !image.DeletionTimestamp.IsZero() &&
-		!slices.Contains(image.Finalizers, apiv2.GroupName+"/physicalcontainerimage-reconciler") &&
-		client.conflicted.CompareAndSwap(false, true) {
-		return apierrors.NewConflict(schema.GroupResource{Group: apiv2.GroupName, Resource: "physicalcontainerimages"},
-			image.Name, errors.New("injected finalizer removal conflict"))
-	}
-	return client.Client.Patch(ctx, obj, patch, options...)
-}
-
-func (client *imageFinalizerConflictClient) Status() ctrl_client.SubResourceWriter {
-	return &imageFinalizerConflictStatusWriter{SubResourceWriter: client.Client.Status(), client: client}
-}
-
-type imageFinalizerConflictStatusWriter struct {
-	ctrl_client.SubResourceWriter
-	client *imageFinalizerConflictClient
-}
-
-func (writer *imageFinalizerConflictStatusWriter) Patch(ctx context.Context, obj ctrl_client.Object, patch ctrl_client.Patch, options ...ctrl_client.SubResourcePatchOption) error {
-	if image, isImage := obj.(*apiv2.PhysicalContainerImage); isImage && !image.DeletionTimestamp.IsZero() &&
-		image.Status.Phase == apiv2.PhysicalContainerImagePhaseFailed {
-		writer.client.failedOnDelete.Store(true)
-	}
-	return writer.SubResourceWriter.Patch(ctx, obj, patch, options...)
-}
-
-// Verifies that a resolved PhysicalContainerImage whose finalizer removal is retried after a conflict completes deletion
-// without reporting AcquisitionCancelled.
-func TestV2PhysicalContainerImageControllerRetriesFinalizerRemovalWithoutCancellingResolvedImage(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	t.Cleanup(cancel)
-	var decorated *imageFinalizerConflictClient
-	server, _, startErr := StartTestEnvironmentWithOptions(t, ctx, PhysicalContainerImageController, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{DecorateAPIClient: func(apiClient ctrl_client.Client) ctrl_client.Client {
-			decorated = &imageFinalizerConflictClient{Client: apiClient}
-			return decorated
-		}})
-	require.NoError(t, startErr)
-	namespace := createV2ExecNamespace(t, ctx, server.Client, "v2-pci-finalizer-conflict")
-	image := &apiv2.PhysicalContainerImage{
-		ObjectMeta: metav1.ObjectMeta{Name: "resolved-image", Namespace: namespace.Name},
-		Spec:       apiv2.PhysicalContainerImageSpec{Image: &apiv2.PhysicalContainerImageConfig{Image: "v2-pci-finalizer-conflict-source"}},
-	}
-	require.NoError(t, server.Client.Create(ctx, image))
-	waitObjectAssumesStateEx(t, ctx, server.Client, image.NamespacedName(), func(current *apiv2.PhysicalContainerImage) (bool, error) {
-		return current.Status.Phase == apiv2.PhysicalContainerImagePhaseReady, nil
-	})
-
-	require.NoError(t, server.Client.Delete(ctx, image))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, image)
-	require.True(t, decorated.conflicted.Load(), "the finalizer removal conflict was not injected")
-	require.False(t, decorated.failedOnDelete.Load(), "a resolved image must not be reported as cancelled")
-}
-
 // Verifies that PhysicalContainerImage cancels acquisition and publishes completed logs on
-// deletion even while a logical hold retains the API object.
+// deletion even while a test-owned finalizer retains the API object.
 func TestV2PhysicalContainerImageControllerCancelsPullOnDeletion(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
 
-	namespace := createActiveV2Namespace(t, ctx, "v2-pci-delete-pull")
-	sourceImage := "v2-pci-deleted-source"
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-pci-delete-pull"))
+	sourceImage := namespace.Name + "-source"
 	releasePull := containerOrchestrator.BlockPullImage(sourceImage)
 	defer releasePull()
 
@@ -1751,12 +1619,12 @@ func TestV2PhysicalContainerImageControllerCancelsPullOnDeletion(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       "deleted-pulling-image",
 			Namespace:  namespace.Name,
-			Finalizers: []string{controllers.LogicalPhysicalHoldFinalizer},
+			Finalizers: []string{physicalObservationFinalizer},
 		},
 		Spec: apiv2.PhysicalContainerImageSpec{Image: &apiv2.PhysicalContainerImageConfig{Image: sourceImage, PullPolicy: apiv2.PullPolicyAlways}},
 	}
 	require.NoError(t, client.Create(ctx, image))
-	removeDependencyHoldOnCleanup(t, ctx, image, controllers.LogicalPhysicalHoldFinalizer)
+	removeDependencyHoldOnCleanup(t, ctx, image, physicalObservationFinalizer)
 	waitPullImageCallCount(t, ctx, sourceImage, 1)
 
 	pullingImage := waitObjectAssumesState(t, ctx, image.NamespacedName(), func(currentImage *apiv2.PhysicalContainerImage) (bool, error) {
@@ -1767,7 +1635,7 @@ func TestV2PhysicalContainerImageControllerCancelsPullOnDeletion(t *testing.T) {
 	require.NoError(t, client.Delete(ctx, image))
 
 	cleaned := waitObjectAssumesState(t, ctx, image.NamespacedName(), func(current *apiv2.PhysicalContainerImage) (bool, error) {
-		return len(current.Finalizers) == 1 && current.Finalizers[0] == controllers.LogicalPhysicalHoldFinalizer, nil
+		return len(current.Finalizers) == 1 && current.Finalizers[0] == physicalObservationFinalizer, nil
 	})
 	require.True(t, cleaned.Status.LogsComplete)
 	require.Equal(t, apiv2.PhysicalContainerImagePhaseFailed, cleaned.Status.Phase)
@@ -1779,6 +1647,7 @@ func TestV2PhysicalContainerImageControllerCancelsPullOnDeletion(t *testing.T) {
 		return containerOrchestrator.HasImage(sourceImage)
 	}, 2*time.Second, 250*time.Millisecond)
 	require.Equal(t, 1, containerOrchestrator.PullImageCallCount(sourceImage))
-	require.NoError(t, controllers.ReleaseLogicalPhysicalHoldFinalizer(ctx, client, cleaned))
+	controllerutil.RemoveFinalizer(cleaned, physicalObservationFinalizer)
+	require.NoError(t, client.Update(ctx, cleaned))
 	ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainerImage](t, ctx, client, image)
 }

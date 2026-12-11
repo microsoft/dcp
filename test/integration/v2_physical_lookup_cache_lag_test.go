@@ -48,6 +48,7 @@ func (apiClient *ownerCacheLagClient) List(ctx context.Context, list ctrl_client
 
 func startOwnerCacheLagEnvironment(t *testing.T, ctx context.Context, controllers IncludedController, ownerField string) ctrl_client.Client {
 	t.Helper()
+	// A decorated cached client hides just-created children from owner-index lists to exercise cache lag, so these tests need their own environment.
 	server, _, startupErr := StartTestEnvironmentWithOptions(t, ctx, controllers, t.Name(), t.TempDir(), TestEnvironmentOptions{
 		DecorateAPIClient: func(apiClient ctrl_client.Client) ctrl_client.Client {
 			return &ownerCacheLagClient{Client: apiClient, ownerField: ownerField}

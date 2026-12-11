@@ -35,8 +35,6 @@ type AdvancedTestEnvironmentInfo struct {
 
 // AdvancedTestEnvironmentOptions customizes the API server and container orchestrator used by an advanced test environment.
 type AdvancedTestEnvironmentOptions struct {
-	// ReconciliationTiming overrides the default fast V2 controller timing for timing-sensitive tests.
-	ReconciliationTiming  *controllers.ReconciliationTiming
 	ApiServerFlags        ctrl_testutil.ApiServerFlag
 	ContainerOrchestrator containers.ContainerOrchestrator
 }
@@ -90,9 +88,6 @@ func StartAdvancedTestEnvironmentWithOptions(
 	error,
 ) {
 	timing := testReconciliationTiming
-	if options.ReconciliationTiming != nil {
-		timing = *options.ReconciliationTiming
-	}
 	inclCtrl |= NamespaceController
 	if inclCtrl&ContainerNetworkTunnelProxyController != 0 {
 		inclCtrl |= PhysicalContainerImageController | PhysicalContainerController | PhysicalContainerNetworkController

@@ -75,6 +75,7 @@ const (
 	operationRemoveContainer
 	operationPullImage
 	operationInspectImage
+	operationNextInspectImage
 	operationBuildImage
 	operationCreateNetwork
 	operationPostCreateNetwork
@@ -87,6 +88,8 @@ const (
 	operationExecContainer
 	operationStartAttachedContainer
 	operationCopyFiles
+	operationInspectContainer
+	operationStopContainer
 )
 
 type testContainerOperationKey struct {
@@ -122,6 +125,7 @@ type TestContainerOrchestrator struct {
 	operationErrors          map[testContainerOperationKey][]error
 	blockedOperationFailures map[testContainerOperationKey]*blockedOperationFailure
 	operationResultOmissions map[testContainerOperationKey]bool
+	buildImageOptions        map[string]containers.BuildImageOptions
 	containerEventsWatcher   *pubsub.SubscriptionSet[containers.EventMessage]
 	networkEventsWatcher     *pubsub.SubscriptionSet[containers.EventMessage]
 	attachHandler            ContainerAttachHandler
@@ -245,6 +249,7 @@ func NewTestContainerOrchestrator(
 		operationErrors:          map[testContainerOperationKey][]error{},
 		blockedOperationFailures: map[testContainerOperationKey]*blockedOperationFailure{},
 		operationResultOmissions: map[testContainerOperationKey]bool{},
+		buildImageOptions:        map[string]containers.BuildImageOptions{},
 		mutex:                    &sync.Mutex{},
 		lifetimeCtx:              orchestratorCtx,
 		cancelLifetime:           cancelLifetime,
@@ -1069,7 +1074,9 @@ func (to *TestContainerOrchestrator) RemoveNetworks(ctx context.Context, options
 }
 
 func (to *TestContainerOrchestrator) InspectNetworks(ctx context.Context, options containers.InspectNetworksOptions) ([]containers.InspectedNetwork, error) {
-	to.recordInspectNetworksOperation(options.Networks)
+	if operationErr := to.recordResourceOperations(ctx, operationInspectNetwork, options.Networks); operationErr != nil {
+		return nil, operationErr
+	}
 
 	to.mutex.Lock()
 	defer to.mutex.Unlock()
@@ -1389,14 +1396,76 @@ func (to *TestContainerOrchestrator) RemoveContainerCallCount(name string) int {
 	return to.operationCallCount(operationRemoveContainer, name)
 }
 
+// BlockInspectContainer holds inspections including the container, by name or ID, until released or cancelled.
+func (to *TestContainerOrchestrator) BlockInspectContainer(name string) func() {
+	return to.blockOperation(operationInspectContainer, name)
+}
+
+// FailInspectContainer persistently fails inspection of the container by name or ID until reset.
+// Other containers are still inspected, returning partial results with ErrIncomplete, as Docker and Podman do.
+// A nil error selects a default simulated failure.
+func (to *TestContainerOrchestrator) FailInspectContainer(name string, inspectErr error) func() {
+	if inspectErr == nil {
+		inspectErr = errors.New("simulated container inspection failure")
+	}
+
+	return to.failOperation(operationInspectContainer, name, inspectErr)
+}
+
+// InspectContainerCallCount reports inspection attempts including the container, by name or ID.
+func (to *TestContainerOrchestrator) InspectContainerCallCount(name string) int {
+	return to.operationCallCount(operationInspectContainer, name)
+}
+
+// BlockStopContainers holds stops including the container, by name or ID, until released or cancelled.
+func (to *TestContainerOrchestrator) BlockStopContainers(name string) func() {
+	return to.blockOperation(operationStopContainer, name)
+}
+
+// StopContainerCallCount reports stop attempts including the container, by name or ID.
+func (to *TestContainerOrchestrator) StopContainerCallCount(name string) int {
+	return to.operationCallCount(operationStopContainer, name)
+}
+
 func (to *TestContainerOrchestrator) FailInspectImage(image string, inspectErr error) func() {
 	if inspectErr == nil {
 		inspectErr = errors.New("simulated image inspection failure")
 	}
 
-	key := testContainerOperationKey{operation: operationInspectImage, resourceID: image}
+	return to.failOperation(operationInspectImage, image, inspectErr)
+}
+
+// InspectImageCallCount reports inspection attempts of the image, by requested reference, ID, or tag.
+func (to *TestContainerOrchestrator) InspectImageCallCount(image string) int {
+	return to.operationCallCount(operationInspectImage, image)
+}
+
+func (to *TestContainerOrchestrator) recordInspectImageLocked(reference string) {
+	identifiers := map[string]struct{}{reference: {}}
+	if image, found := to.findImage(reference); found {
+		identifiers[image.id] = struct{}{}
+		for _, tag := range image.tags {
+			identifiers[tag] = struct{}{}
+		}
+	}
+	for identifier := range identifiers {
+		to.operationCallCounts[testContainerOperationKey{operation: operationInspectImage, resourceID: identifier}]++
+	}
+}
+
+// FailNextInspectImage fails the next inspection of the image reference, whether or not the image exists.
+func (to *TestContainerOrchestrator) FailNextInspectImage(image string, inspectErr error) {
+	if inspectErr == nil {
+		inspectErr = errors.New("simulated image inspection failure")
+	}
+
+	to.queueOperationError(operationNextInspectImage, image, inspectErr)
+}
+
+func (to *TestContainerOrchestrator) failOperation(operation testContainerOperation, resourceID string, operationErr error) func() {
+	key := testContainerOperationKey{operation: operation, resourceID: resourceID}
 	to.mutex.Lock()
-	to.operationErrors[key] = []error{inspectErr}
+	to.operationErrors[key] = []error{operationErr}
 	to.mutex.Unlock()
 
 	var clearOnce sync.Once
@@ -1454,6 +1523,32 @@ func (to *TestContainerOrchestrator) OmitBuildImageID(tag string) func() {
 
 func (to *TestContainerOrchestrator) BuildImageCallCount(tag string) int {
 	return to.operationCallCount(operationBuildImage, tag)
+}
+
+// BuildImageOptions returns a snapshot of the latest build attempt for tag, with live output streams omitted.
+func (to *TestContainerOrchestrator) BuildImageOptions(tag string) (containers.BuildImageOptions, bool) {
+	to.mutex.Lock()
+	defer to.mutex.Unlock()
+
+	options, found := to.buildImageOptions[tag]
+	return cloneBuildImageOptions(options), found
+}
+
+func cloneBuildImageOptions(options containers.BuildImageOptions) containers.BuildImageOptions {
+	options.StreamCommandOptions = containers.StreamCommandOptions{}
+	if options.ContainerBuildContext != nil {
+		buildContext := *options.ContainerBuildContext
+		buildContext.Tags = std_slices.Clone(buildContext.Tags)
+		buildContext.Args = std_slices.Clone(buildContext.Args)
+		buildContext.Secrets = std_slices.Clone(buildContext.Secrets)
+		buildContext.Labels = std_maps.Clone(buildContext.Labels)
+		if buildContext.ContextArchive != nil {
+			archive := *buildContext.ContextArchive
+			buildContext.ContextArchive = &archive
+		}
+		options.ContainerBuildContext = &buildContext
+	}
+	return options
 }
 
 func (to *TestContainerOrchestrator) BlockCreateVolume(name string) func() {
@@ -1514,19 +1609,54 @@ func (to *TestContainerOrchestrator) CreateNetworkCallCount(name string) int {
 	return to.operationCallCount(operationCreateNetwork, name)
 }
 
+// BlockInspectNetwork holds inspections including the network, by name or ID, until released or cancelled.
+func (to *TestContainerOrchestrator) BlockInspectNetwork(name string) func() {
+	return to.blockOperation(operationInspectNetwork, name)
+}
+
 // InspectNetworkCallCount reports how many times the network was inspected, by ID or by name.
 func (to *TestContainerOrchestrator) InspectNetworkCallCount(network string) int {
 	return to.operationCallCount(operationInspectNetwork, network)
 }
 
-func (to *TestContainerOrchestrator) recordInspectNetworksOperation(networks []string) {
+func (to *TestContainerOrchestrator) recordResourceOperations(ctx context.Context, operation testContainerOperation, resourceIDs []string) error {
 	to.mutex.Lock()
-	defer to.mutex.Unlock()
-
-	for _, network := range networks {
-		key := testContainerOperationKey{operation: operationInspectNetwork, resourceID: network}
-		to.operationCallCounts[key]++
+	identifiers := make(map[string]struct{})
+	for _, resourceID := range resourceIDs {
+		identifiers[resourceID] = struct{}{}
+		if operation == operationInspectNetwork {
+			for _, network := range to.networks {
+				if network.matches(resourceID) {
+					identifiers[network.Name] = struct{}{}
+					identifiers[network.ID] = struct{}{}
+				}
+			}
+		} else {
+			for _, container := range to.containers {
+				if container.matches(resourceID) {
+					identifiers[container.Name] = struct{}{}
+					identifiers[container.ID] = struct{}{}
+				}
+			}
+		}
 	}
+
+	var blocks []chan struct{}
+	for identifier := range identifiers {
+		key := testContainerOperationKey{operation: operation, resourceID: identifier}
+		to.operationCallCounts[key]++
+		if block := to.operationBlocks[key]; block != nil {
+			blocks = append(blocks, block)
+		}
+	}
+	to.mutex.Unlock()
+
+	for _, block := range blocks {
+		if waitErr := waitForBlockedOperation(ctx, block); waitErr != nil {
+			return waitErr
+		}
+	}
+	return nil
 }
 
 func (to *TestContainerOrchestrator) recordInspectVolumesOperation(volumes []string) {
@@ -1687,6 +1817,12 @@ func waitForBlockedOperationFailure(ctx context.Context, failure *blockedOperati
 }
 
 func (to *TestContainerOrchestrator) BuildImage(ctx context.Context, options containers.BuildImageOptions) error {
+	to.mutex.Lock()
+	for _, tag := range options.Tags {
+		to.buildImageOptions[tag] = cloneBuildImageOptions(options)
+	}
+	to.mutex.Unlock()
+
 	if options.StdOutStream != nil {
 		defer func() { _ = options.StdOutStream.Close() }()
 		if _, writeErr := fmt.Fprintln(options.StdOutStream, "Building image"); writeErr != nil {
@@ -1699,8 +1835,8 @@ func (to *TestContainerOrchestrator) BuildImage(ctx context.Context, options con
 			return writeErr
 		}
 	}
-	if err := to.recordBuildImageOperation(ctx, options.Tags); err != nil {
-		return err
+	if operationErr := to.recordBuildImageOperation(ctx, options.Tags); operationErr != nil {
+		return operationErr
 	}
 
 	to.mutex.Lock()
@@ -1771,6 +1907,12 @@ func (to *TestContainerOrchestrator) InspectImages(ctx context.Context, options 
 	var result []containers.InspectedImage
 
 	for _, imageId := range options.Images {
+		to.recordInspectImageLocked(imageId)
+		nextKey := testContainerOperationKey{operation: operationNextInspectImage, resourceID: imageId}
+		if inspectErr := to.nextOperationErrorLocked(nextKey); inspectErr != nil {
+			err = errors.Join(err, inspectErr)
+			continue
+		}
 		image, found := to.findImage(imageId)
 		if !found {
 			err = errors.Join(err, containers.ErrNotFound)
@@ -2622,6 +2764,10 @@ func (to *TestContainerOrchestrator) finishContainerExecutions(container *testCo
 }
 
 func (to *TestContainerOrchestrator) StopContainers(ctx context.Context, options containers.StopContainersOptions) ([]string, error) {
+	if operationErr := to.recordResourceOperations(ctx, operationStopContainer, options.Containers); operationErr != nil {
+		return nil, operationErr
+	}
+
 	to.mutex.Lock()
 	var events []containers.EventMessage
 	defer func() {
@@ -2968,6 +3114,10 @@ func (to *TestContainerOrchestrator) ListContainers(ctx context.Context, options
 }
 
 func (to *TestContainerOrchestrator) InspectContainers(ctx context.Context, options containers.InspectContainersOptions) ([]containers.InspectedContainer, error) {
+	if operationErr := to.recordResourceOperations(ctx, operationInspectContainer, options.Containers); operationErr != nil {
+		return nil, operationErr
+	}
+
 	to.mutex.Lock()
 	defer to.mutex.Unlock()
 
@@ -2987,10 +3137,22 @@ func (to *TestContainerOrchestrator) InspectContainers(ctx context.Context, opti
 
 	var err error
 	for _, name := range options.Containers {
+		inspectionKey := testContainerOperationKey{operation: operationInspectContainer, resourceID: name}
+		if inspectErr := to.firstOperationErrorLocked(inspectionKey); inspectErr != nil {
+			err = errors.Join(err, inspectErr)
+			continue
+		}
 		var found bool
 		for _, container := range to.containers {
 			if container.matches(name) {
 				found = true
+
+				nameKey := testContainerOperationKey{operation: operationInspectContainer, resourceID: container.Name}
+				idKey := testContainerOperationKey{operation: operationInspectContainer, resourceID: container.ID}
+				if inspectErr := errors.Join(to.firstOperationErrorLocked(nameKey), to.firstOperationErrorLocked(idKey)); inspectErr != nil {
+					err = errors.Join(err, inspectErr)
+					continue
+				}
 
 				inspectedContainerPorts := maps.Map[string, []TestContainerPortConfig, []containers.InspectedContainerHostPortConfig](container.Ports, func(key string, tcp []TestContainerPortConfig) []containers.InspectedContainerHostPortConfig {
 					retval := make([]containers.InspectedContainerHostPortConfig, len(tcp))
