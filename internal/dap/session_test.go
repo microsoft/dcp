@@ -95,7 +95,7 @@ func TestBridgePublishesSessionObservations(t *testing.T) {
 }
 
 // Verifies that sessionTracker latches independently ordered DAP milestones, including only a successful
-// launch response, without request history, preserves debuggee exit separately, does not reopen a terminating or
+// launch or attach response, without request history, preserves debuggee exit separately, does not reopen a terminating or
 // disconnected stream, and publishes only when the state changed.
 func TestSessionTracksMonotonicObservations(t *testing.T) {
 	t.Parallel()
@@ -119,8 +119,15 @@ func TestSessionTracksMonotonicObservations(t *testing.T) {
 	require.NoError(t, tracker.message(AdapterToClient, Message{
 		"type": json.RawMessage(`"event"`), "event": json.RawMessage(`"initialized"`),
 	}))
-	require.NoError(t, tracker.message(ClientToAdapter, testRequest(2, "initialize")))
 	require.NoError(t, tracker.message(ClientToAdapter, testRequest(3, "attach")))
+	rejectedAttach := testResponse(3, 3, "attach")
+	rejectedAttach["success"], rejectedAttach["message"] = json.RawMessage("false"), json.RawMessage(`"no target"`)
+	require.NoError(t, tracker.message(AdapterToClient, rejectedAttach))
+	require.False(t, tracker.state.AttachSucceeded)
+	require.Equal(t, "Adapter rejected attach: no target", tracker.state.Message)
+	require.NoError(t, tracker.message(AdapterToClient, testResponse(4, 3, "attach")))
+	require.True(t, tracker.state.AttachSucceeded)
+	require.NoError(t, tracker.message(ClientToAdapter, testRequest(2, "initialize")))
 	require.NoError(t, tracker.message(AdapterToClient, Message{
 		"type": json.RawMessage(`"event"`), "event": json.RawMessage(`"process"`),
 	}))

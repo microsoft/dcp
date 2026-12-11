@@ -79,8 +79,9 @@ func TestProjectDebugSessionProgressOwnership(t *testing.T) {
 }
 
 // Verifies that applyProjectDebugSessionProgress makes a session ready from either the adapter
-// initialized event or a successful launch response, and not from a launch request alone.
-func TestProjectDebugSessionReadyFromInitializedOrLaunchSuccess(t *testing.T) {
+// initialized event, a successful launch response, or a successful attach response, and not from a launch or
+// attach request alone.
+func TestProjectDebugSessionReadyFromInitializedOrStartSuccess(t *testing.T) {
 	t.Parallel()
 	for _, testCase := range []struct {
 		name     string
@@ -92,6 +93,10 @@ func TestProjectDebugSessionReadyFromInitializedOrLaunchSuccess(t *testing.T) {
 			metav1.ConditionFalse, "DAPInitializationPending"},
 		{"launch-succeeded", apiv2.ProjectDebugSessionProgress{InitializeRequested: true, LaunchRequested: true, LaunchSucceeded: true},
 			metav1.ConditionTrue, "LaunchSucceeded"},
+		{"attach-requested", apiv2.ProjectDebugSessionProgress{InitializeRequested: true, AttachRequested: true},
+			metav1.ConditionFalse, "DAPInitializationPending"},
+		{"attach-succeeded", apiv2.ProjectDebugSessionProgress{InitializeRequested: true, AttachRequested: true, AttachSucceeded: true},
+			metav1.ConditionTrue, "AttachSucceeded"},
 		{"adapter-initialized", apiv2.ProjectDebugSessionProgress{InitializeRequested: true, AdapterInitialized: true, LaunchSucceeded: true},
 			metav1.ConditionTrue, "DAPInitialized"},
 	} {

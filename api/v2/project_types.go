@@ -374,6 +374,8 @@ type ProjectDebugSessionProgress struct {
 	LaunchSucceeded bool `json:"launchSucceeded,omitempty"`
 	// AttachRequested records a client attach request, not successful target attachment.
 	AttachRequested bool `json:"attachRequested,omitempty"`
+	// AttachSucceeded records the adapter's successful attach response.
+	AttachSucceeded bool `json:"attachSucceeded,omitempty"`
 	// AdapterInitialized records the adapter's initialized event.
 	AdapterInitialized bool `json:"adapterInitialized,omitempty"`
 	// ProcessReported records an adapter process event; Processes holds the target registrations.
@@ -463,7 +465,7 @@ const (
 type ProjectProcessTemplate struct {
 	LogicalProcessConfig `json:",inline"`
 	// Ports declares named service-backed endpoints for the process.
-	// Endpoints are published while a direct application is running or a ready debug session's launch succeeded.
+	// Endpoints are published while a direct application is running or a ready debug session's launch or attach succeeded.
 	// +listType=atomic
 	Ports []LogicalProcessPort `json:"ports,omitempty"`
 }
@@ -473,7 +475,7 @@ type ProjectProcessTemplate struct {
 type ProjectContainerTemplate struct {
 	LogicalContainerConfig `json:",inline"`
 	// Ports declares named service-backed endpoints for the container.
-	// Endpoints are published while a direct application is running or a ready debug session's launch succeeded.
+	// Endpoints are published while a direct application is running or a ready debug session's launch or attach succeeded.
 	// +listType=atomic
 	Ports []LogicalContainerPort `json:"ports,omitempty"`
 }
