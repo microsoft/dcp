@@ -12,6 +12,7 @@ import (
 
 	tiltapiserver "github.com/tilt-dev/tilt-apiserver/pkg/server/apiserver"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -152,8 +153,16 @@ func (writer *projectDebugStatusWriter) update(
 				if storedSession.Phase == apiv2.ProjectDebugPhaseExited || storedSession.Phase == apiv2.ProjectDebugPhaseFailed {
 					nextSession.Phase, nextSession.FinishedAt = storedSession.Phase, storedSession.FinishedAt
 					nextSession.Conditions = slices.Clone(storedSession.Conditions)
+				} else {
+					applyProjectDebugSessionProgress(nextSession, project.GetGeneration())
+					// Apply the resulting conditions to the stored ones so transition times change only with status.
+					desired := nextSession.Conditions
+					nextSession.Conditions = slices.Clone(storedSession.Conditions)
+					for _, condition := range desired {
+						condition.LastTransitionTime = metav1.Time{}
+						apimeta.SetStatusCondition(&nextSession.Conditions, condition)
+					}
 				}
-				applyProjectDebugSessionProgress(nextSession, project.GetGeneration())
 				nextSession.Processes = storedSession.Processes
 				nextSession.ProcessTrackingUnconfirmed = storedSession.ProcessTrackingUnconfirmed
 				nextSession.ProcessTrackingMessage = storedSession.ProcessTrackingMessage

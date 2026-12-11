@@ -70,8 +70,6 @@ type LogStreams struct {
 	Runtime *LogSource
 	// Startup is the startup_stdout/startup_stderr capture; nil while no capture is known.
 	Startup *LogSource
-	// Complete indicates that the resource will produce no further output.
-	Complete bool
 }
 
 // LogStreamingResource is implemented by every resource served by the shared V2 resource log streamer.
@@ -87,7 +85,7 @@ type LogStreamingResource interface {
 
 // capturedLogStreams describes a resource that owns its output capture and completes with it.
 func capturedLogStreams(capture *LogSource) LogStreams {
-	return LogStreams{OutputSupported: true, Runtime: capture, Complete: capture.Complete}
+	return LogStreams{OutputSupported: true, Runtime: capture}
 }
 
 type ResourceLogStreamer = logstream.ResourceLogStreamer[*ResourceLogOptions]

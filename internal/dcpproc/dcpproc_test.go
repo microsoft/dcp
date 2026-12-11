@@ -618,6 +618,85 @@ func TestMonitorContainerStopsWatchedContainerWithoutRemoving(t *testing.T) {
 	}
 }
 
+// Verifies that monitor-container with --stop-only removes a container that was created but never started when the
+// monitored process exits, because a never-started container holds nothing worth retaining.
+func TestMonitorContainerStopOnlyRemovesNeverStartedContainer(t *testing.T) {
+	t.Parallel()
+
+	dcpProc, dcpProcErr := getDcpProcExecutablePath()
+	require.NoError(t, dcpProcErr, "DCPPROC path should not be found")
+
+	delayToolDir, toolLaunchErr := int_testutil.GetTestToolDir("delay")
+	require.NoError(t, toolLaunchErr, "'delay' tool directory could not be found")
+
+	const testTimeout = time.Second * 60
+	testCtx, testCancel := context.WithTimeout(context.Background(), testTimeout)
+	defer testCancel()
+
+	log := testutil.NewLogForTesting(t.Name())
+	tco, tcoErr := ctrlutil.NewTestContainerOrchestrator(testCtx, log, ctrlutil.TcoOptionEnableSocketListener)
+	require.NoError(t, tcoErr)
+	defer func() {
+		closeErr := tco.Close()
+		require.NoError(t, closeErr)
+	}()
+
+	const containerName = "test-monitor-stop-only-removes-never-started-container"
+	containerID, createErr := tco.CreateContainer(testCtx, containers.CreateContainerOptions{
+		Name:  containerName,
+		Image: containerName + "-image",
+	})
+	require.NoError(t, createErr, "Test container could not be created")
+
+	delayTimeout := testTimeout / 6
+	parentCmd := exec.CommandContext(testCtx, "./delay", fmt.Sprintf("--delay=%s", delayTimeout.String()))
+	parentCmd.Dir = delayToolDir
+	process.DecoupleFromParent(parentCmd)
+	require.NoError(t, parentCmd.Start(), "Monitored process should start without error")
+
+	parentHandle, parentHandleErr := process.ProcessHandleFromCmd(parentCmd)
+	require.NoError(t, parentHandleErr)
+	require.False(t, parentHandle.IdentityTime.IsZero(), "Monitored process start time should not be zero")
+
+	dcpProcOut := &dcpProcOutput{}
+	defer dcpProcOut.DumpOnFailure(t, "dcpproc (TestMonitorContainerStopOnlyRemovesNeverStartedContainer)")
+	dcpProcCmd := exec.CommandContext(testCtx, dcpProc,
+		"monitor-container",
+		"--monitor", strconv.Itoa(parentCmd.Process.Pid),
+		"--containerID", containerID,
+		"--monitor-identity-time", parentHandle.IdentityTime.Format(osutil.RFC3339MiliTimestampFormat),
+		"--test-container-orchestrator-socket", tco.GetSocketFilePath(),
+		"--stop-only",
+	)
+	dcpProcCmd.Stdout = dcpProcOut.StdoutWriter()
+	dcpProcCmd.Stderr = dcpProcOut.StderrWriter()
+	process.DecoupleFromParent(dcpProcCmd)
+	require.NoError(t, dcpProcCmd.Start(), "dcpproc command should start without error")
+	require.NoError(t,
+		dcpProcOut.WaitForStderrSubstring(testCtx, dcpprocMonitoringStartedLogMessage),
+		"dcpproc did not start monitoring in time")
+
+	parentProcResultCh := make(chan error, 1)
+	go func() { parentProcResultCh <- parentCmd.Wait() }()
+	select {
+	case parentProcErr := <-parentProcResultCh:
+		require.NoError(t, parentProcErr, "Monitored process should exit without error")
+	case <-testCtx.Done():
+		require.Fail(t, "Monitored process did not exit in time")
+	}
+
+	dcpProcResultCh := make(chan error, 1)
+	go func() { dcpProcResultCh <- dcpProcCmd.Wait() }()
+	select {
+	case dcpProcResult := <-dcpProcResultCh:
+		require.NoError(t, dcpProcResult, "dcpproc should exit cleanly after removing the container")
+	case <-testCtx.Done():
+		require.Fail(t, "dcpproc did not exit after removing the container")
+	}
+	_, inspectErr := tco.InspectContainers(testCtx, containers.InspectContainersOptions{Containers: []string{containerID}})
+	require.ErrorIs(t, inspectErr, containers.ErrNotFound, "a never-started container should be removed")
+}
+
 // Ensures that dcpproc exits when the monitored container is removed externally.
 func TestMonitorContainerExitWhenContainerRemoved(t *testing.T) {
 	t.Parallel()

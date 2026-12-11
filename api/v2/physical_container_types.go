@@ -181,7 +181,7 @@ type PhysicalContainerConfig struct {
 
 	// MonitorPID optionally scopes a retained runtime container to another process lifetime.
 	// When set, monitorTimestamp must also be set and retainRuntimeContainer must be true.
-	// The container is stopped but not removed when the monitored process exits.
+	// The container is stopped but not removed when the monitored process exits; a container that never started is removed.
 	MonitorPID *int64 `json:"monitorPID,omitempty"`
 
 	// MonitorTimestamp identifies the process in monitorPID and guards against PID reuse.
@@ -488,6 +488,15 @@ func (pc *PhysicalContainer) Validate(ctx context.Context) field.ErrorList {
 	return errorList
 }
 
+func (pc *PhysicalContainer) PrepareForCreate(_ context.Context) {
+	pc.Generation = 1
+}
+
+func (pc *PhysicalContainer) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*PhysicalContainer)
+	prepareGenerationForUpdate(&pc.ObjectMeta, &oldResource.ObjectMeta, &pc.Spec, &oldResource.Spec)
+}
+
 func (pc *PhysicalContainer) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
 	errorList := field.ErrorList{}
 
@@ -554,3 +563,5 @@ var _ commonapi.ListWithObjectItems[PhysicalContainer, *PhysicalContainer] = (*P
 var _ apiserver_resourcerest.ShortNamesProvider = (*PhysicalContainer)(nil)
 var _ apiserver_resourcestrategy.Validater = (*PhysicalContainer)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*PhysicalContainer)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*PhysicalContainer)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*PhysicalContainer)(nil)

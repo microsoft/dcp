@@ -6,6 +6,7 @@
 package v2resourcelogs
 
 import (
+	"bytes"
 	"io"
 	"path/filepath"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
+	"github.com/microsoft/dcp/internal/logstream"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/testutil"
@@ -98,4 +100,72 @@ func TestLogSourcesShareSessionCompletion(t *testing.T) {
 	}
 	require.NoError(t, runtimeWriter.Close())
 	require.NoError(t, startupWriter.Close())
+}
+
+// Verifies that a failed LogicalContainer or ProjectContainer with an incomplete owned startup capture keeps
+// startup_stdout and startup_stderr not-ready while completing unavailable runtime logs, and completes startup
+// logs once the image capture itself settles.
+func TestFailedContainerWaitsForIncompleteStartupCapture(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	streamer := NewLogStreamer(logr.Discard())
+	defer func() { require.NoError(t, streamer.Dispose()) }()
+
+	cases := []struct {
+		name     string
+		resource apiv2.LogStreamingResource
+	}{
+		{
+			name: "logical-container",
+			resource: &apiv2.LogicalContainer{
+				ObjectMeta: metav1.ObjectMeta{Name: "logical", Namespace: "namespace", UID: "logical-uid"},
+				Spec: apiv2.LogicalContainerSpec{
+					Container: &apiv2.LogicalContainerConfig{Image: &apiv2.PhysicalContainerImageConfig{Image: "example:latest"}},
+				},
+				Status: apiv2.LogicalContainerStatus{
+					Phase:       apiv2.LogicalContainerPhaseFailed,
+					StartupLogs: &apiv2.LogSource{Name: "image", UID: "image-uid"},
+				},
+			},
+		},
+		{
+			name: "project-container",
+			resource: &apiv2.ProjectContainer{
+				ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "namespace", UID: "project-uid"},
+				Spec: apiv2.ProjectContainerSpec{
+					Container: apiv2.ProjectContainerTemplate{Image: &apiv2.PhysicalContainerImageConfig{Image: "example:latest"}},
+				},
+				Status: apiv2.ProjectContainerStatus{
+					ProjectCommonStatus: apiv2.ProjectCommonStatus{Phase: apiv2.ProjectPhaseFailed},
+					StartupLogs:         &apiv2.LogSource{Name: "image", UID: "image-uid"},
+				},
+			},
+		},
+	}
+
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			var output bytes.Buffer
+			for _, source := range []string{"stdout", "stderr"} {
+				status, _, streamErr := streamer.StreamLogs(ctx, &output, testCase.resource,
+					&apiv2.ResourceLogOptions{Source: source, Follow: true}, logr.Discard())
+				require.NoError(t, streamErr)
+				require.Equal(t, logstream.ResourceStreamStatusDone, status)
+			}
+			for _, source := range []string{"startup_stdout", "startup_stderr"} {
+				status, _, streamErr := streamer.StreamLogs(ctx, &output, testCase.resource,
+					&apiv2.ResourceLogOptions{Source: source, Follow: true}, logr.Discard())
+				require.NoError(t, streamErr)
+				require.Equal(t, logstream.ResourceStreamStatusNotReady, status)
+			}
+			testCase.resource.GetLogStreams().Startup.Complete = true
+			for _, source := range []string{"startup_stdout", "startup_stderr"} {
+				status, _, streamErr := streamer.StreamLogs(ctx, &output, testCase.resource,
+					&apiv2.ResourceLogOptions{Source: source, Follow: true}, logr.Discard())
+				require.NoError(t, streamErr)
+				require.Equal(t, logstream.ResourceStreamStatusDone, status)
+			}
+		})
+	}
 }

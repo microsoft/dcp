@@ -20,6 +20,7 @@ import (
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -32,7 +33,6 @@ import (
 	"github.com/microsoft/dcp/internal/networking"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
-	"github.com/microsoft/dcp/pkg/logger"
 	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/randdata"
@@ -136,13 +136,6 @@ func (writer detachedOutputWriter) Write(payload []byte) (int, error) {
 	return written, writeErr
 }
 
-type adapterDiagnosticWriter struct{ log logr.Logger }
-
-func (writer adapterDiagnosticWriter) Write(payload []byte) (int, error) {
-	writer.log.Info("Debug adapter output", "Output", string(payload))
-	return len(payload), nil
-}
-
 func newProjectDebugRuntime(ctx context.Context, executor process.Executor, writer *projectDebugStatusWriter, log logr.Logger) *projectDebugRuntime {
 	runtime := &projectDebugRuntime{
 		ctx: ctx, executor: executor, writer: writer, log: log,
@@ -171,13 +164,8 @@ func (runtime *projectDebugRuntime) publish(
 ) error {
 	publishCtx, cancel := process.WithDetachedStopTimeout(runtime.ctx)
 	defer cancel()
-	return resiliency.RetryExponential(publishCtx, func() error {
-		_, updateErr := runtime.writer.update(publishCtx, name, uid, execution, session)
-		if apierrors.IsNotFound(updateErr) || apierrors.IsConflict(updateErr) || apierrors.IsForbidden(updateErr) {
-			return resiliency.Permanent(updateErr)
-		}
-		return updateErr
-	})
+	_, updateErr := runtime.writer.update(publishCtx, name, uid, execution, session)
+	return updateErr
 }
 
 func (execution *projectDebugExecution) stop() error {
@@ -218,7 +206,7 @@ func (execution *projectDebugExecution) stopExecution() error {
 		stopErr = errors.Join(stopErr, runningErr, fmt.Errorf("adapter termination could not be confirmed"))
 		execution.statusMu.Lock()
 		execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.MicroTime{}
-		execution.status.Conditions = debugConditions("StopFailed", stopErr.Error(), false, execution.generation)
+		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("StopFailed", stopErr.Error(), false, execution.generation))
 		publishErr := execution.runtime.publish(execution.projectName, execution.projectUID, execution.status.DeepCopy(), nil)
 		execution.statusMu.Unlock()
 		stopErr = errors.Join(stopErr, publishErr)
@@ -230,9 +218,9 @@ func (execution *projectDebugExecution) stopExecution() error {
 		}
 		if errors.Is(stopErr, process.ErrIncompleteProcessTree) {
 			execution.status.Phase = apiv2.ProjectDebugPhaseExited
-			execution.status.Conditions = debugConditions("DescendantCleanupUnconfirmed",
+			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("DescendantCleanupUnconfirmed",
 				fmt.Sprintf("The adapter root exited, but descendant cleanup could not be confirmed: %v", stopErr),
-				false, execution.generation)
+				false, execution.generation))
 			publishCompletion = true
 		}
 		if publishCompletion {
@@ -293,7 +281,7 @@ func (runtime *projectDebugRuntime) launch(
 		if execution.handle.Pid > 0 && !process.IsProcessGoneErr(runtime.executor.CheckProcessRunning(execution.handle)) {
 			execution.status.FinishedAt = metav1.MicroTime{}
 		}
-		execution.status.Conditions = debugConditions("LaunchFailed", launchErr.Error(), false, project.GetGeneration())
+		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("LaunchFailed", launchErr.Error(), false, project.GetGeneration()))
 		publishErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil)
 		execution.statusMu.Unlock()
 		if execution.handle.Pid > 0 {
@@ -309,19 +297,20 @@ func (runtime *projectDebugRuntime) launch(
 		return fail(fmt.Errorf("adapter directory %q is not a directory", project.GetDebugAdapter().Directory))
 	}
 	args := project.GetDebugAdapterArgs()
-	if mode != apiv2.DebugAdapterModeStdio {
+	switch mode {
+	case apiv2.DebugAdapterModeTCPConnect:
 		port, portErr := networking.GetFreePort(commonapi.PortProtocolTCP, "127.0.0.1", runtime.log)
 		if portErr != nil {
 			return fail(portErr)
 		}
 		execution.address = net.JoinHostPort("127.0.0.1", strconv.FormatInt(int64(port), 10))
-	}
-	if mode == apiv2.DebugAdapterModeTCPCallback {
+	case apiv2.DebugAdapterModeTCPCallback:
 		var listenErr error
-		listener, listenErr = net.Listen("tcp", execution.address)
+		listener, listenErr = net.Listen("tcp", "127.0.0.1:0")
 		if listenErr != nil {
 			return fail(listenErr)
 		}
+		execution.address = listener.Addr().String()
 	}
 	if mode != apiv2.DebugAdapterModeStdio {
 		_, portText, portErr := net.SplitHostPort(execution.address)
@@ -340,9 +329,6 @@ func (runtime *projectDebugRuntime) launch(
 		process.ForkFromParent(cmd)
 	}
 	cmd.WaitDelay = 2 * time.Second
-	diagnostic := adapterDiagnosticWriter{log: runtime.log.WithValues(
-		logger.RESOURCE_LOG_STREAM_ID, project.GetResourceId(), "Project", project.NamespacedName(), "Execution", string(id))}
-	cmd.Stderr = diagnostic
 	if mode == apiv2.DebugAdapterModeStdio {
 		stdin, stdinErr := cmd.StdinPipe()
 		if stdinErr != nil {
@@ -363,8 +349,6 @@ func (runtime *projectDebugRuntime) launch(
 			}
 			return closeErrors
 		}}
-	} else {
-		cmd.Stdout = diagnostic
 	}
 	onExit := process.ProcessExitHandlerFunc(func(_ process.Pid_t, code int32, exitErr error) {
 		defer cancel()
@@ -383,9 +367,9 @@ func (runtime *projectDebugRuntime) launch(
 			if code == process.UnknownExitCode {
 				execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.MicroTime{}
 			}
-			execution.status.Conditions = debugConditions("AdapterExited", exitErr.Error(), false, project.GetGeneration())
+			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("AdapterExited", exitErr.Error(), false, project.GetGeneration()))
 		} else {
-			execution.status.Conditions = debugConditions("AdapterExited", "The adapter process exited.", false, project.GetGeneration())
+			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("AdapterExited", "The adapter process exited.", false, project.GetGeneration()))
 		}
 		close(execution.done)
 		if publishErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil); publishErr != nil {
@@ -403,7 +387,7 @@ func (runtime *projectDebugRuntime) launch(
 	execution.status.PID, execution.status.IdentityTimestamp = &pid, metav1.NewMicroTime(handle.IdentityTime)
 	if execution.status.Phase == apiv2.ProjectDebugPhasePending {
 		execution.status.Phase = apiv2.ProjectDebugPhaseRunning
-		execution.status.Conditions = debugConditions("AdapterRunning", "The adapter process was launched.", true, project.GetGeneration())
+		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("AdapterRunning", "The adapter process was launched.", true, project.GetGeneration()))
 	}
 	_, publishErr := runtime.writer.update(setupCtx, project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil)
 	execution.statusMu.Unlock()
@@ -463,7 +447,7 @@ func (runtime *projectDebugRuntime) launchContainer(
 		if !started {
 			execution.status.FinishedAt = metav1.NowMicro()
 		}
-		execution.status.Conditions = debugConditions("LaunchFailed", launchErr.Error(), false, project.GetGeneration())
+		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("LaunchFailed", launchErr.Error(), false, project.GetGeneration()))
 		publishErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil)
 		execution.statusMu.Unlock()
 		if started {
@@ -484,8 +468,6 @@ func (runtime *projectDebugRuntime) launchContainer(
 			environment = append(environment, containers.EnvVar{Name: entry.Name, Value: entry.Value})
 		}
 	}
-	diagnostic := adapterDiagnosticWriter{log: runtime.log.WithValues(
-		logger.RESOURCE_LOG_STREAM_ID, project.GetResourceId(), "Project", project.NamespacedName(), "Execution", execution.status.ID)}
 	args := project.GetDebugAdapterArgs()
 	adapterPort := project.Spec.DebugAdapter.GetTCPPort()
 	if adapterPort != 0 {
@@ -495,7 +477,6 @@ func (runtime *projectDebugRuntime) launchContainer(
 	}
 	options := containers.ExecContainerOptions{
 		Container: execution.containerID, Env: environment, WorkingDirectory: project.Spec.DebugAdapter.GetContainerDirectory(),
-		StreamCommandOptions: containers.StreamCommandOptions{StdOutStream: usvc_io.NopWriteCloser(diagnostic), StdErrStream: usvc_io.NopWriteCloser(diagnostic)},
 	}
 	if project.GetDebugAdapter().EffectiveMode() == apiv2.DebugAdapterModeStdio {
 		stdin, input, pipeErr := os.Pipe()
@@ -594,7 +575,7 @@ func (runtime *projectDebugRuntime) launchContainer(
 	}
 	execution.statusMu.Lock()
 	execution.status.Phase, execution.status.Primary = apiv2.ProjectDebugPhaseRunning, execution.primary
-	execution.status.Conditions = debugConditions(runningReason, runningMessage, true, project.GetGeneration())
+	apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition(runningReason, runningMessage, true, project.GetGeneration()))
 	_, publishErr := runtime.writer.update(setupCtx, project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil)
 	execution.statusMu.Unlock()
 	runtime.background.Go(func() {
@@ -619,16 +600,27 @@ func (runtime *projectDebugRuntime) launchContainer(
 				runtime.log.Error(closeErr, "Failed to close container adapter output pipe", "Project", project.NamespacedName())
 			}
 		}
+		var completed *containers.InspectedContainer
+		var completionInspectErr error
+		if execution.primary {
+			// The attached start's CLI result can reflect a start or attach failure, so the container reports the
+			// primary adapter's state.
+			inspectCtx, inspectCancel := process.WithDetachedStopTimeout(executionCtx)
+			completed, completionInspectErr = inspectAdapterContainer(inspectCtx, orchestrator, execution.containerID)
+			inspectCancel()
+		}
 		execution.statusMu.Lock()
-		if !open || code == process.UnknownExitCode || executionCtx.Err() != nil {
+		if execution.primary {
+			recordPrimaryAdapterCompletion(execution, completed, completionInspectErr, code, open, project.GetGeneration())
+		} else if !open || code == process.UnknownExitCode || executionCtx.Err() != nil {
 			execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.MicroTime{}
-			execution.status.Conditions = debugConditions("ContainerAdapterCleanupUnconfirmed",
-				"The attached execution ended without confirming in-container adapter termination.", false, project.GetGeneration())
+			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("ContainerAdapterCleanupUnconfirmed",
+				"The attached execution ended without confirming in-container adapter termination.", false, project.GetGeneration()))
 		} else {
 			execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseExited, metav1.NowMicro()
 			execution.status.ExitCode = &code
-			execution.status.Conditions = debugConditions("AdapterExecExited",
-				"The runtime reported completion of the container adapter command.", false, project.GetGeneration())
+			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("AdapterExecExited",
+				"The runtime reported completion of the container adapter command.", false, project.GetGeneration()))
 		}
 		close(execution.done)
 		if completionErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil); completionErr != nil {
@@ -679,13 +671,45 @@ func (execution *projectDebugExecution) stopContainer() error {
 	}
 	execution.statusMu.Lock()
 	defer execution.statusMu.Unlock()
-	if execution.status.Phase == apiv2.ProjectDebugPhaseExited && !execution.status.FinishedAt.IsZero() {
+	// A recorded finish time confirms that no adapter is running, including a primary start that never started the container.
+	if !execution.status.FinishedAt.IsZero() {
 		return nil
 	}
 	stopErr := errors.Join(cleanupCtx.Err(), fmt.Errorf("in-container adapter termination is unconfirmed"))
 	execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.MicroTime{}
-	execution.status.Conditions = debugConditions("ContainerAdapterCleanupUnconfirmed", stopErr.Error(), false, execution.generation)
+	apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("ContainerAdapterCleanupUnconfirmed", stopErr.Error(), false, execution.generation))
 	return errors.Join(stopErr, execution.runtime.publish(execution.projectName, execution.projectUID, execution.status.DeepCopy(), nil))
+}
+
+// recordPrimaryAdapterCompletion records the outcome of a container's primary adapter from the inspected container,
+// because the attached start's CLI result does not establish it; callers must hold execution.statusMu.
+func recordPrimaryAdapterCompletion(
+	execution *projectDebugExecution, inspected *containers.InspectedContainer, inspectErr error, code int32, open bool, generation int64,
+) {
+	cliResult := "without an exit code"
+	if open && code != process.UnknownExitCode {
+		cliResult = fmt.Sprintf("with exit code %d", code)
+	}
+	switch {
+	case inspectErr != nil:
+		execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.MicroTime{}
+		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("ContainerAdapterCleanupUnconfirmed",
+			fmt.Sprintf("The attached start ended %s and the container could not be inspected: %v", cliResult, inspectErr), false, generation))
+	case inspected.Status == containers.ContainerStatusExited || inspected.Status == containers.ContainerStatusDead:
+		exitCode := inspected.ExitCode
+		execution.status.Phase, execution.status.FinishedAt, execution.status.ExitCode = apiv2.ProjectDebugPhaseExited, metav1.NowMicro(), &exitCode
+		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("AdapterContainerExited",
+			"The container's primary adapter exited.", false, generation))
+	case inspected.Status == containers.ContainerStatusCreated:
+		// The container never started, so no adapter is running.
+		execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.NowMicro()
+		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("AdapterContainerStartFailed",
+			fmt.Sprintf("The attached start ended %s without starting the container.", cliResult), false, generation))
+	default:
+		execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.MicroTime{}
+		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("ContainerAdapterCleanupUnconfirmed",
+			fmt.Sprintf("The attached start ended %s while the container is %s.", cliResult, inspected.Status), false, generation))
+	}
 }
 
 // claimContainerPrimary returns the primary claim for a container and whether the caller now owns it.
@@ -781,11 +805,8 @@ func (execution *projectDebugExecution) connect(ctx context.Context) (io.ReadWri
 	}
 	// Container runtime port proxies accept connections before the in-container adapter listens,
 	// so the connection remains redialable until the adapter's first output proves it reached the adapter.
-	deadline, hasDeadline := ctx.Deadline()
-	if !hasDeadline {
-		return nil, errors.Join(fmt.Errorf("container adapter connection requires a deadline"), connection.Close())
-	}
-	redialCtx, redialCancel := context.WithDeadline(execution.runtime.ctx, deadline)
+	// Adapters stay silent until the client's first request, so the redial window lasts for the session, not setup.
+	redialCtx, redialCancel := context.WithCancel(execution.runtime.ctx)
 	return newRedialingAdapterConnection(redialCtx, redialCancel, dial, connection), nil
 }
 
@@ -1141,13 +1162,15 @@ func (runtime *projectDebugRuntime) forgetOnExit(uid types.UID, provider *projec
 	}
 }
 
-func debugConditions(reason, message string, ready bool, generation int64) []metav1.Condition {
+// debugCondition describes debug entry readiness; apply it with apimeta.SetStatusCondition so the transition
+// time changes only when readiness changes.
+func debugCondition(reason, message string, ready bool, generation int64) metav1.Condition {
 	status := metav1.ConditionFalse
 	if ready {
 		status = metav1.ConditionTrue
 	}
-	return []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: status, Reason: reason,
-		Message: message, ObservedGeneration: generation, LastTransitionTime: metav1.Now()}}
+	return metav1.Condition{Type: string(apiv2.ConditionReady), Status: status, Reason: reason,
+		Message: message, ObservedGeneration: generation}
 }
 
 func debugAdapterEnvironment(config *apiv2.DebugAdapterConfig) []string {

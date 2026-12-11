@@ -112,13 +112,16 @@ func (resource *ProjectContainer) GetLogSource() *LogSource {
 	return resource.Status.RuntimeLogs
 }
 
-// GetLogStreams treats startup as complete when no image acquisition is owned or the container has started or finished.
+// GetLogStreams treats startup as complete when no image acquisition is owned, the container has started,
+// or the container finished without publishing an owned image capture.
 func (resource *ProjectContainer) GetLogStreams() LogStreams {
 	streams := resource.Status.runtimeLogStreams()
 	streams.StartupSupported = true
 	streams.Startup = resource.Status.StartupLogs
+	terminal := resource.Status.Phase == ProjectPhaseStopped || resource.Status.Phase == ProjectPhaseFailed ||
+		resource.Status.Phase == ProjectPhaseExited
 	if streams.Startup == nil && (resource.Spec.Container.Image == nil ||
-		!resource.Status.StartedAt.IsZero() || streams.Complete) {
+		!resource.Status.StartedAt.IsZero() || terminal) {
 		streams.Startup = &LogSource{Complete: true}
 	}
 	return streams
@@ -177,7 +180,13 @@ func (resource *ProjectContainer) NamespacedName() types.NamespacedName {
 
 // PrepareForCreate prevents callers from supplying prepared inputs or debug observations.
 func (resource *ProjectContainer) PrepareForCreate(context.Context) {
+	resource.Generation = 1
 	resource.Status = ProjectContainerStatus{}
+}
+
+func (resource *ProjectContainer) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*ProjectContainer)
+	prepareGenerationForUpdate(&resource.ObjectMeta, &oldResource.ObjectMeta, &resource.Spec, &oldResource.Spec)
 }
 
 func (resource *ProjectContainer) Validate(context.Context) field.ErrorList {
@@ -288,3 +297,5 @@ var _ apiserver_resource.ObjectList = (*ProjectContainerList)(nil)
 var _ commonapi.ListWithObjectItems[ProjectContainer, *ProjectContainer] = (*ProjectContainerList)(nil)
 var _ apiserver_resourcestrategy.Validater = (*ProjectContainer)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*ProjectContainer)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*ProjectContainer)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*ProjectContainer)(nil)

@@ -4607,7 +4607,7 @@ func schema_microsoft_dcp_api_v2_ContainerDebugAdapterConfig(ref common.Referenc
 					},
 					"connectionTimeout": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ConnectionTimeout bounds reaching the adapter, measured from the start of session setup and including shared-provider availability. For container TCP adapters, connections that the runtime port proxy accepts before the adapter listens are redialed until the adapter first responds or this timeout expires; an expiry after the stream is established ends the session. Omitted or zero uses 10 seconds for host adapters and 30 seconds for container adapters. It does not otherwise limit the established debug stream or DAP initialization.",
+							Description: "ConnectionTimeout bounds reaching the adapter before the debug stream is established, measured from the start of session setup and including shared-provider availability. It does not limit the established debug stream or DAP initialization. Omitted or zero uses 10 seconds for host adapters and 30 seconds for container adapters.",
 							Ref:         ref(metav1.Duration{}.OpenAPIModelName()),
 						},
 					},
@@ -5050,7 +5050,7 @@ func schema_microsoft_dcp_api_v2_DebugAdapterConfig(ref common.ReferenceCallback
 					},
 					"connectionTimeout": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ConnectionTimeout bounds reaching the adapter, measured from the start of session setup and including shared-provider availability. For container TCP adapters, connections that the runtime port proxy accepts before the adapter listens are redialed until the adapter first responds or this timeout expires; an expiry after the stream is established ends the session. Omitted or zero uses 10 seconds for host adapters and 30 seconds for container adapters. It does not otherwise limit the established debug stream or DAP initialization.",
+							Description: "ConnectionTimeout bounds reaching the adapter before the debug stream is established, measured from the start of session setup and including shared-provider availability. It does not limit the established debug stream or DAP initialization. Omitted or zero uses 10 seconds for host adapters and 30 seconds for container adapters.",
 							Ref:         ref(metav1.Duration{}.OpenAPIModelName()),
 						},
 					},
@@ -7834,7 +7834,7 @@ func schema_microsoft_dcp_api_v2_PhysicalContainerConfig(ref common.ReferenceCal
 					},
 					"monitorPID": {
 						SchemaProps: spec.SchemaProps{
-							Description: "MonitorPID optionally scopes a retained runtime container to another process lifetime. When set, monitorTimestamp must also be set and retainRuntimeContainer must be true. The container is stopped but not removed when the monitored process exits.",
+							Description: "MonitorPID optionally scopes a retained runtime container to another process lifetime. When set, monitorTimestamp must also be set and retainRuntimeContainer must be true. The container is stopped but not removed when the monitored process exits; a container that never started is removed.",
 							Type:        []string{"integer"},
 							Format:      "int64",
 						},
@@ -9901,7 +9901,7 @@ func schema_microsoft_dcp_api_v2_ProjectCommonSpec(ref common.ReferenceCallback)
 					},
 					"launchMode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "LaunchMode selects adapter-driven application launch or direct execution of the application template. Defaults to adapter. Direct execution does not require an adapter or a debug connection.",
+							Description: "LaunchMode selects adapter-driven application launch or direct execution of the application template. Defaults to adapter. Direct execution launches the application without waiting for a debug connection; the required debug adapter runs only when a debug session is requested.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -10211,7 +10211,7 @@ func schema_microsoft_dcp_api_v2_ProjectContainerSpec(ref common.ReferenceCallba
 					},
 					"launchMode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "LaunchMode selects adapter-driven application launch or direct execution of the application template. Defaults to adapter. Direct execution does not require an adapter or a debug connection.",
+							Description: "LaunchMode selects adapter-driven application launch or direct execution of the application template. Defaults to adapter. Direct execution launches the application without waiting for a debug connection; the required debug adapter runs only when a debug session is requested.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -11283,7 +11283,7 @@ func schema_microsoft_dcp_api_v2_ProjectProcessSpec(ref common.ReferenceCallback
 					},
 					"launchMode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "LaunchMode selects adapter-driven application launch or direct execution of the application template. Defaults to adapter. Direct execution does not require an adapter or a debug connection.",
+							Description: "LaunchMode selects adapter-driven application launch or direct execution of the application template. Defaults to adapter. Direct execution launches the application without waiting for a debug connection; the required debug adapter runs only when a debug session is requested.",
 							Type:        []string{"string"},
 							Format:      "",
 						},

@@ -426,10 +426,10 @@ func (storage *projectDebugStorage) serve(writer http.ResponseWriter, request *h
 	var sessionErr error
 	defer func() {
 		session.Phase, session.FinishedAt = apiv2.ProjectDebugPhaseExited, metav1.NowMicro()
-		session.Conditions = debugConditions("SessionClosed", "The debug session closed.", false, project.GetGeneration())
+		apimeta.SetStatusCondition(&session.Conditions, debugCondition("SessionClosed", "The debug session closed.", false, project.GetGeneration()))
 		if sessionErr != nil {
 			session.Phase = apiv2.ProjectDebugPhaseFailed
-			session.Conditions = debugConditions("SessionFailed", sessionErr.Error(), false, project.GetGeneration())
+			apimeta.SetStatusCondition(&session.Conditions, debugCondition("SessionFailed", sessionErr.Error(), false, project.GetGeneration()))
 		}
 		if publishErr := storage.runtime.publish(project.NamespacedName(), project.GetUID(), nil, session); publishErr != nil {
 			storage.runtime.log.Error(publishErr, "Failed to publish debug session completion")
@@ -495,7 +495,7 @@ func (storage *projectDebugStorage) serve(writer http.ResponseWriter, request *h
 		}
 	}()
 	session.ExecutionID = execution.status.ID
-	session.Conditions = debugConditions("ClientConnectionPending", "The adapter transport is connected; waiting for the client stream.", false, project.GetGeneration())
+	apimeta.SetStatusCondition(&session.Conditions, debugCondition("ClientConnectionPending", "The adapter transport is connected; waiting for the client stream.", false, project.GetGeneration()))
 	if _, publishErr := storage.runtime.writer.update(ctx, project.NamespacedName(), project.GetUID(), nil, session); publishErr != nil {
 		sessionErr = publishErr
 		responder.Error(publishErr)
@@ -511,7 +511,7 @@ func (storage *projectDebugStorage) serve(writer http.ResponseWriter, request *h
 	established.Store(true)
 	connection.SetReadLimit(dap.MaxFramedMessageSize)
 	session.Phase = apiv2.ProjectDebugPhaseRunning
-	session.Conditions = debugConditions("DAPInitializationPending", "Both streams are connected; waiting for DAP initialization.", false, project.GetGeneration())
+	apimeta.SetStatusCondition(&session.Conditions, debugCondition("DAPInitializationPending", "Both streams are connected; waiting for DAP initialization.", false, project.GetGeneration()))
 	if _, publishErr := storage.runtime.writer.update(ctx, project.NamespacedName(), project.GetUID(), nil, session); publishErr != nil {
 		sessionErr = publishErr
 		return
@@ -526,9 +526,9 @@ func (storage *projectDebugStorage) serve(writer http.ResponseWriter, request *h
 	sessionErr = dap.Bridge(ctx,
 		&debugDAPTransport{reader: bufio.NewReader(stream), writer: stream, close: closeClient},
 		&debugDAPTransport{reader: bufio.NewReader(transport), writer: transport, close: transport.Close},
-		execution.done, transport.readDone, apiv2.ProjectDebugShutdownGrace, func(direction dap.Direction, message dap.Message) error {
+		execution.done, transport.readDone, apiv2.ProjectDebugShutdownGrace, func(direction dap.Direction, message dap.Message) (func() error, error) {
 			if direction != dap.AdapterToClient {
-				return nil
+				return nil, nil
 			}
 			return storage.runtime.observeProcessMessage(project, session.ID, message)
 		}, func(state dap.SessionState) error {

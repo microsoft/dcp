@@ -19,6 +19,8 @@ import (
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apiserver/pkg/registry/rest"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/dap"
@@ -187,11 +189,13 @@ func TestProjectDebugAcquireRefusesWaiterWhenReleaseFencesProvider(t *testing.T)
 			Spec: apiv2.ProjectContainerSpec{DebugAdapter: &apiv2.ContainerDebugAdapterConfig{
 				DebugAdapterConfig: apiv2.DebugAdapterConfig{Mode: apiv2.DebugAdapterModeTCPConnect}}},
 			Status: apiv2.ProjectContainerStatus{ContainerID: "container"}}
-		// Without status storage the termination outcome cannot be published, so the release keeps stopping until the
-		// publish gives up and then fences the provider.
-		debugRuntime := newProjectDebugRuntime(ctx, executor, &projectDebugStatusWriter{prototype: project}, logr.Discard())
+		// The release keeps stopping while publication of the termination outcome is blocked, then fences the provider
+		// once the publication fails.
+		storage := &blockedStatusStorage{prototype: project, release: make(chan struct{})}
+		debugRuntime := newProjectDebugRuntime(ctx, executor, &projectDebugStatusWriter{prototype: project, storage: storage}, logr.Discard())
 		execution := &projectDebugExecution{runtime: debugRuntime, containerID: "container", done: make(chan struct{}),
-			cancel: func() {}, status: apiv2.ProjectDebugExecutionStatus{Phase: apiv2.ProjectDebugPhaseRunning}}
+			projectName: project.NamespacedName(), projectUID: project.UID,
+			cancel: func() {}, status: apiv2.ProjectDebugExecutionStatus{ID: "execution", Phase: apiv2.ProjectDebugPhaseRunning}}
 		// The attachment ended without confirming the adapter's exit.
 		close(execution.done)
 		provider := &projectDebugProvider{ready: make(chan struct{}), stopped: make(chan struct{}),
@@ -213,12 +217,35 @@ func TestProjectDebugAcquireRefusesWaiterWhenReleaseFencesProvider(t *testing.T)
 			_, _, _, acquireErr := debugRuntime.acquire(acquireCtx, project)
 			acquired <- acquireErr
 		}()
+		synctest.Wait()
+		close(storage.release)
 		require.ErrorContains(test, <-released, "termination is unconfirmed")
 		acquireErr := <-acquired
 		require.True(test, apierrors.IsConflict(acquireErr), "%v", acquireErr)
 		require.ErrorContains(test, acquireErr, "recreate the Project")
 		require.Less(test, time.Since(started), time.Minute)
 	})
+}
+
+// blockedStatusStorage holds status updates until release is closed, then fails them.
+type blockedStatusStorage struct {
+	prototype apiv2.ProjectObject
+	release   chan struct{}
+}
+
+func (storage *blockedStatusStorage) New() runtime.Object {
+	return storage.prototype.DeepCopyObject()
+}
+
+func (storage *blockedStatusStorage) Update(ctx context.Context, _ string, _ rest.UpdatedObjectInfo,
+	_ rest.ValidateObjectFunc, _ rest.ValidateObjectUpdateFunc, _ bool, _ *metav1.UpdateOptions,
+) (runtime.Object, bool, error) {
+	select {
+	case <-storage.release:
+		return nil, false, errors.New("status storage is unavailable")
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
 }
 
 // disposalObservingExecutor records when its executor is disposed.
@@ -347,6 +374,63 @@ func TestRedialingAdapterConnection(t *testing.T) {
 			require.NoError(t, readErr)
 			require.Equal(t, "reply:request", string(response))
 		})
+	}
+}
+
+// Verifies that projectDebugExecution.connect keeps a container adapter connection redialable after the setup deadline,
+// so a client whose first request arrives after setup still reaches an adapter behind a runtime port proxy.
+func TestContainerAdapterConnectionOutlivesSetupDeadline(t *testing.T) {
+	listener, listenErr := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, listenErr)
+	defer listener.Close()
+	go func() {
+		for attempt := 0; ; attempt++ {
+			accepted, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			// The first connection models a runtime port proxy that accepts before the adapter listens.
+			if attempt > 0 {
+				request := make([]byte, len("request"))
+				if _, readErr := io.ReadFull(accepted, request); readErr == nil {
+					_, _ = accepted.Write(append([]byte("reply:"), request...))
+					_, _ = io.Copy(io.Discard, accepted)
+				}
+			}
+			_ = accepted.Close()
+		}
+	}()
+
+	ctx, cancel := testutil.GetTestContext(t, 20*time.Second)
+	defer cancel()
+	executor := internaltest.NewTestProcessExecutor(ctx)
+	defer executor.Dispose()
+	project := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "debug", UID: "project-uid"}}
+	debugRuntime := newProjectDebugRuntime(ctx, executor, &projectDebugStatusWriter{prototype: project}, logr.Discard())
+	execution := &projectDebugExecution{
+		runtime: debugRuntime, containerID: "container", address: listener.Addr().String(), done: make(chan struct{}),
+	}
+	setupCtx, setupCancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer setupCancel()
+	connection, connectErr := execution.connect(setupCtx)
+	require.NoError(t, connectErr)
+	defer connection.Close()
+
+	readDone := make(chan error, 1)
+	response := make([]byte, len("reply:request"))
+	go func() {
+		_, readErr := io.ReadFull(connection, response)
+		readDone <- readErr
+	}()
+	<-setupCtx.Done()
+	_, writeErr := connection.Write([]byte("request"))
+	require.NoError(t, writeErr)
+	select {
+	case readErr := <-readDone:
+		require.NoError(t, readErr)
+		require.Equal(t, "reply:request", string(response))
+	case <-ctx.Done():
+		require.FailNow(t, "the adapter response was not received")
 	}
 }
 

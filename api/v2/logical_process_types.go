@@ -250,10 +250,11 @@ func (resource *LogicalProcess) GetLogSource() *LogSource {
 }
 
 func (resource *LogicalProcess) GetLogStreams() LogStreams {
-	return LogStreams{
-		OutputSupported: true, Runtime: resource.Status.RuntimeLogs,
-		Complete: resource.Status.Phase == LogicalProcessPhaseExited || resource.Status.Phase == LogicalProcessPhaseFailed,
+	runtimeLogs := resource.Status.RuntimeLogs
+	if runtimeLogs == nil && (resource.Status.Phase == LogicalProcessPhaseExited || resource.Status.Phase == LogicalProcessPhaseFailed) {
+		runtimeLogs = &LogSource{Complete: true}
 	}
+	return LogStreams{OutputSupported: true, Runtime: runtimeLogs}
 }
 
 func (*LogicalProcess) GenericSubResources() []apiserver_resource.GenericSubResource {
@@ -365,6 +366,15 @@ func (resource *LogicalProcess) Validate(ctx context.Context) field.ErrorList {
 	return errorList
 }
 
+func (resource *LogicalProcess) PrepareForCreate(_ context.Context) {
+	resource.Generation = 1
+}
+
+func (resource *LogicalProcess) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*LogicalProcess)
+	prepareGenerationForUpdate(&resource.ObjectMeta, &oldResource.ObjectMeta, &resource.Spec, &oldResource.Spec)
+}
+
 // ValidateUpdate freezes lifecycle configuration while allowing a monotonic stop request.
 func (resource *LogicalProcess) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
 	errorList := field.ErrorList{}
@@ -416,3 +426,5 @@ var _ commonapi.ListWithObjectItems[LogicalProcess, *LogicalProcess] = (*Logical
 var _ apiserver_resourcerest.ShortNamesProvider = (*LogicalProcess)(nil)
 var _ apiserver_resourcestrategy.Validater = (*LogicalProcess)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*LogicalProcess)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*LogicalProcess)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*LogicalProcess)(nil)

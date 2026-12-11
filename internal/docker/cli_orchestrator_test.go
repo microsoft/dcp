@@ -38,11 +38,11 @@ const (
 	pollImmediately = true // Don't wait before polling for the first time
 )
 
-// Verifies that Docker copies caller-owned tar streams to the selected container destination
-// and surfaces command launch failures.
+// Verifies that Docker copies tar streams to the selected container destination,
+// closes the archive, and surfaces command launch failures.
 func TestCopyFilesArchive(t *testing.T) {
 	t.Parallel()
-	commandstreams.VerifyTarCopy(t, []string{"docker"}, func(ctx context.Context, executor process.Executor, archive io.Reader) error {
+	commandstreams.VerifyTarCopy(t, []string{"docker"}, func(ctx context.Context, executor process.Executor, archive io.ReadCloser) error {
 		orchestrator := NewDockerCliOrchestrator(testr.New(t), executor)
 		return orchestrator.CopyFiles(ctx, ct.CopyFilesOptions{Container: "pinned-id", Destination: "/workspace", Archive: archive})
 	})

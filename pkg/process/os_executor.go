@@ -910,9 +910,10 @@ func (e *OSExecutor) WaitProcess(ctx context.Context, handle ProcessHandle) erro
 	defer stopLifetimeCancellation()
 	e.acquireLock()
 	launched, found := e.procsWaiting[handle]
+	waitStarted := found && launched.waitStarted
 	e.releaseLock()
-	if found {
-		// A tracked process is waited on by its launcher; observers share that completion without starting or interpreting the wait.
+	if waitStarted {
+		// A tracked process whose wait has started is waited on by its launcher; observers share that completion without starting or interpreting the wait.
 		select {
 		case <-watchCtx.Done():
 			return watchCtx.Err()

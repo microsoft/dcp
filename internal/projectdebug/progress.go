@@ -10,13 +10,12 @@ import (
 	"fmt"
 	"slices"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/dap"
 	"github.com/microsoft/dcp/pkg/process"
-	"github.com/microsoft/dcp/pkg/resiliency"
 )
 
 func (writer *projectDebugStatusWriter) updateProgress(ctx context.Context, name types.NamespacedName, uid types.UID,
@@ -60,10 +59,10 @@ func applyProjectDebugSessionProgress(session *apiv2.ProjectDebugSessionStatus, 
 			reason, message = "LaunchSucceeded", "Client initialization and a successful adapter launch response have been observed."
 		}
 	}
-	session.Conditions = debugConditions(reason, message, ready, generation)
 	if progress.Message != "" {
-		session.Conditions[0].Message = progress.Message
+		message = progress.Message
 	}
+	apimeta.SetStatusCondition(&session.Conditions, debugCondition(reason, message, ready, generation))
 }
 
 func (runtime *projectDebugRuntime) publishProgress(project apiv2.ProjectObject, sessionID string, state dap.SessionState) error {
@@ -88,11 +87,6 @@ func (runtime *projectDebugRuntime) publishProgress(project apiv2.ProjectObject,
 	}
 	ctx, cancel := process.WithDetachedStopTimeout(runtime.ctx)
 	defer cancel()
-	return resiliency.RetryExponential(ctx, func() error {
-		_, updateErr := runtime.writer.updateProgress(ctx, project.NamespacedName(), project.GetUID(), sessionID, progress)
-		if apierrors.IsNotFound(updateErr) || apierrors.IsConflict(updateErr) || apierrors.IsForbidden(updateErr) {
-			return resiliency.Permanent(updateErr)
-		}
-		return updateErr
-	})
+	_, updateErr := runtime.writer.updateProgress(ctx, project.NamespacedName(), project.GetUID(), sessionID, progress)
+	return updateErr
 }

@@ -372,6 +372,96 @@ func TestRunningContainerCaptureOneShotReadWaitsForQuietCapture(t *testing.T) {
 	require.Equal(t, "delayed-first\ndelayed-second\n", output.String())
 }
 
+// steppedLogSource writes one line, then writes a second line and closes the capture once released.
+type steppedLogSource struct {
+	release chan struct{}
+}
+
+func (source *steppedLogSource) CaptureContainerLogs(
+	ctx context.Context, _ string, stdout, stderr usvc_io.WriteSyncerCloser, _ containers.StreamContainerLogsOptions,
+) error {
+	go func() {
+		defer func() {
+			_ = stdout.Close()
+			_ = stderr.Close()
+		}()
+		writer := usvc_io.NewTimestampWriter(stdout)
+		if _, writeErr := writer.Write([]byte("stepped-first\n")); writeErr != nil {
+			return
+		}
+		select {
+		case <-source.release:
+		case <-ctx.Done():
+			return
+		}
+		_, _ = writer.Write([]byte("stepped-second\n"))
+	}()
+	return nil
+}
+
+// firstWriteSignallingBuffer records output for concurrent readers and signals its first write.
+type firstWriteSignallingBuffer struct {
+	mu      sync.Mutex
+	output  bytes.Buffer
+	written chan struct{}
+	once    sync.Once
+}
+
+func (buffer *firstWriteSignallingBuffer) Write(contents []byte) (int, error) {
+	buffer.mu.Lock()
+	defer buffer.mu.Unlock()
+	buffer.once.Do(func() { close(buffer.written) })
+	return buffer.output.Write(contents)
+}
+
+func (buffer *firstWriteSignallingBuffer) String() string {
+	buffer.mu.Lock()
+	defer buffer.mu.Unlock()
+	return buffer.output.String()
+}
+
+// Verifies that a one-shot read of a running container whose completion arrives after its follower is installed drains
+// the capture until it closes, rather than ending after the running-capture quiet period.
+func TestContainerCompletionAfterFollowerSetupWaitsForCaptureClose(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	ctx = context.WithValue(ctx, contextdata.HostLifetimeContextKey, ctx)
+	source := &steppedLogSource{release: make(chan struct{})}
+	streamer := &resourceLogStreamer{
+		sessions: make(map[types.UID]map[uint64]*logSession), source: source,
+		captures: logs.NewLogDescriptorSet(ctx, t.TempDir(), logr.Discard()), log: logr.Discard(),
+	}
+	defer func() { require.NoError(t, streamer.Dispose()) }()
+	physical := &apiv2.PhysicalContainer{
+		ObjectMeta: metav1.ObjectMeta{Name: "physical", Namespace: "namespace", UID: "later-completion-uid"},
+		Status: apiv2.PhysicalContainerStatus{
+			ContainerID: "runtime-id", StartedAt: metav1.NowMicro(), Phase: apiv2.PhysicalContainerPhaseRunning,
+		},
+	}
+	output := &firstWriteSignallingBuffer{written: make(chan struct{})}
+	status, done, streamErr := streamer.StreamLogs(ctx, output, physical, &apiv2.ResourceLogOptions{}, logr.Discard())
+	require.NoError(t, streamErr)
+	require.Equal(t, logstream.ResourceStreamStatusStreaming, status)
+	select {
+	case <-output.written:
+	case <-ctx.Done():
+		require.FailNow(t, "first capture line was not forwarded")
+	}
+	exited := physical.DeepCopy()
+	exited.Status.Phase = apiv2.PhysicalContainerPhaseExited
+	streamer.OnResourceUpdated(apiv2.ResourceWatcherEvent{Type: watch.Modified, Object: exited}, logr.Discard())
+	// Final output arrives after the quiet period but within the capture drain allowance.
+	time.Sleep(runningCaptureQuietDelay + runningCaptureQuietDelay/2)
+	close(source.release)
+	select {
+	case <-done:
+	case <-ctx.Done():
+		require.FailNow(t, "one-shot log stream did not finish")
+	}
+	require.Equal(t, "stepped-first\nstepped-second\n", output.String())
+}
+
 // gatedLogSource holds capture startup until released, then writes delayed output like delayedLogSource.
 type gatedLogSource struct {
 	delayedLogSource

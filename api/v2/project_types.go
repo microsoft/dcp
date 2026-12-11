@@ -112,11 +112,9 @@ type DebugAdapterConfig struct {
 	// +listType=map
 	// +listMapKey=name
 	Env []commonapi.EnvVar `json:"env,omitempty"`
-	// ConnectionTimeout bounds reaching the adapter, measured from the start of session setup and including
-	// shared-provider availability. For container TCP adapters, connections that the runtime port proxy accepts before
-	// the adapter listens are redialed until the adapter first responds or this timeout expires; an expiry after the
-	// stream is established ends the session. Omitted or zero uses 10 seconds for host adapters and 30 seconds for
-	// container adapters. It does not otherwise limit the established debug stream or DAP initialization.
+	// ConnectionTimeout bounds reaching the adapter before the debug stream is established, measured from the start of
+	// session setup and including shared-provider availability. It does not limit the established debug stream or DAP
+	// initialization. Omitted or zero uses 10 seconds for host adapters and 30 seconds for container adapters.
 	ConnectionTimeout *metav1.Duration `json:"connectionTimeout,omitempty"`
 }
 
@@ -175,7 +173,6 @@ func (config DebugAdapterConfig) GetConnectionTimeout() time.Duration {
 	return config.ConnectionTimeout.Duration
 }
 
-// GetTCPPort returns the selected internal TCP port, or zero when no listener is required.
 // GetConnectionTimeout returns the setup timeout, defaulting omitted or zero values to 30 seconds.
 func (config ContainerDebugAdapterConfig) GetConnectionTimeout() time.Duration {
 	if config.ConnectionTimeout == nil || config.ConnectionTimeout.Duration == 0 {
@@ -184,6 +181,7 @@ func (config ContainerDebugAdapterConfig) GetConnectionTimeout() time.Duration {
 	return config.ConnectionTimeout.Duration
 }
 
+// GetTCPPort returns the selected internal TCP port, or zero when no listener is required.
 func (config ContainerDebugAdapterConfig) GetTCPPort() int32 {
 	if config.EffectiveMode() != DebugAdapterModeTCPConnect {
 		return 0
@@ -498,7 +496,8 @@ type ProjectCommonSpec struct {
 	// resolve paths; a ProjectContainer mounts it only when source.bind is set.
 	RootDirectory string `json:"rootDirectory"`
 	// LaunchMode selects adapter-driven application launch or direct execution of the application template.
-	// Defaults to adapter. Direct execution does not require an adapter or a debug connection.
+	// Defaults to adapter. Direct execution launches the application without waiting for a debug connection;
+	// the required debug adapter runs only when a debug session is requested.
 	// +kubebuilder:default:=adapter
 	LaunchMode ProjectLaunchMode `json:"launchMode,omitempty"`
 	// Start permits initial execution after preparation. Defaults to true.
@@ -517,9 +516,7 @@ func (spec *ProjectCommonSpec) ShouldStart() bool {
 // runtimeLogStreams describes the immediate execution output; an exited Project completes only after its capture does.
 func (status *ProjectCommonStatus) runtimeLogStreams() LogStreams {
 	streams := LogStreams{OutputSupported: true, Runtime: status.RuntimeLogs}
-	streams.Complete = status.Phase == ProjectPhaseStopped || status.Phase == ProjectPhaseFailed ||
-		(status.Phase == ProjectPhaseExited && (streams.Runtime == nil || streams.Runtime.Complete))
-	if streams.Runtime == nil && streams.Complete {
+	if streams.Runtime == nil && (status.Phase == ProjectPhaseStopped || status.Phase == ProjectPhaseFailed || status.Phase == ProjectPhaseExited) {
 		streams.Runtime = &LogSource{Complete: true}
 	}
 	return streams

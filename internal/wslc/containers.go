@@ -9,7 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path"
+	"io"
 	"sort"
 	"strings"
 	"time"
@@ -780,16 +780,12 @@ func (wco *WslcCliOrchestrator) CreateFiles(ctx context.Context, options contain
 	return wco.CopyFiles(ctx, containers.CopyFilesOptions{
 		Container:     options.Container,
 		Destination:   "/",
-		Archive:       archive,
+		Archive:       io.NopCloser(archive),
 		TimeoutOption: containers.TimeoutOption{Timeout: ordinaryCommandTimeout},
 	})
 }
 
 func (wco *WslcCliOrchestrator) CopyFiles(ctx context.Context, options containers.CopyFilesOptions) error {
-	if options.Container == "" || !path.IsAbs(options.Destination) || options.Archive == nil {
-		return fmt.Errorf("container, absolute destination, and archive are required")
-	}
-
 	cmd := makeWslcCommand(
 		"container",
 		"cp",
@@ -797,18 +793,16 @@ func (wco *WslcCliOrchestrator) CopyFiles(ctx context.Context, options container
 		"-",
 		options.Container+":"+options.Destination,
 	)
-	cmd.Stdin = options.Archive
-	if options.Timeout == 0 {
-		options.Timeout = containers.CopyFilesTimeout
-	}
-	_, errBuf, runErr := wco.runBufferedWslcCommand(
-		ctx,
-		"CopyFiles",
-		cmd,
-		nil,
-		nil,
-		options.Timeout,
-	)
+	errBuf, runErr := containers.CopyArchiveToCommand(ctx, wco.executor, wco.log, "CopyFiles", cmd, options,
+		func(started bool, ctxErr error, exitCode int32, exitErr error) error {
+			if !started {
+				return errors.Join(ctxErr, fmt.Errorf("running WSLC command %q: %w", "CopyFiles", exitErr))
+			}
+			if exitCode != 0 || exitErr != nil {
+				return errors.Join(ctxErr, exitErr, errCommandFailed, fmt.Errorf("wslc command %q returned non-zero exit code %d", "CopyFiles", exitCode))
+			}
+			return nil
+		})
 	if runErr != nil {
 		return errors.Join(runErr, normalizeCliErrors(errBuf, containerNotFoundMatch))
 	}

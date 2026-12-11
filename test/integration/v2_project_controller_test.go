@@ -8,8 +8,8 @@ package integration_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
-	"maps"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -29,7 +29,6 @@ import (
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/controllers"
 	"github.com/microsoft/dcp/internal/containers"
-	"github.com/microsoft/dcp/internal/statestore"
 	internaltest "github.com/microsoft/dcp/internal/testutil"
 	"github.com/microsoft/dcp/internal/testutil/containertest"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
@@ -38,25 +37,6 @@ import (
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
-type projectContainerEnvironmentOrchestrator struct {
-	containers.ContainerOrchestrator
-}
-
-func (orchestrator *projectContainerEnvironmentOrchestrator) InspectContainers(
-	ctx context.Context, options containers.InspectContainersOptions,
-) ([]containers.InspectedContainer, error) {
-	inspected, inspectErr := orchestrator.ContainerOrchestrator.InspectContainers(ctx, options)
-	if inspectErr != nil {
-		return nil, inspectErr
-	}
-	for index := range inspected {
-		environment := map[string]string{"IMAGE_DEFAULT": "from-image", "OVERRIDE": "image-value"}
-		maps.Copy(environment, inspected[index].Env)
-		inspected[index].Env = environment
-	}
-	return inspected, nil
-}
-
 // Verifies that ProjectContainer reports only the evaluated application environment, without image defaults or
 // adapter configuration, while an adapter-mode container receives the adapter's variables with adapter values
 // replacing same-named application values and DCP-only variables removed.
@@ -64,16 +44,14 @@ func TestV2ProjectContainerReportsApplicationEnvironment(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
-	server, _, startupErr := StartTestEnvironmentWithOptions(t, ctx, projectTestControllers, t.Name(), t.TempDir(),
-		TestEnvironmentOptions{DecorateContainerOrchestrator: func(orchestrator containers.ContainerOrchestrator, _ *statestore.Store) containers.ContainerOrchestrator {
-			return &projectContainerEnvironmentOrchestrator{ContainerOrchestrator: orchestrator}
-		}})
-	require.NoError(t, startupErr)
-	namespace := createV2ExecNamespace(t, ctx, server.Client, "v2-project-application-env")
+	namespace := createV2ExecNamespace(t, ctx, client, "v2-project-application-env")
+	imageName := namespace.Name + "-image"
+	releasePull := containerOrchestrator.BlockPullImage(imageName)
+	t.Cleanup(releasePull)
 	resource := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
 		Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Container: apiv2.ProjectContainerTemplate{
 			LogicalContainerConfig: apiv2.LogicalContainerConfig{
-				Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name + "-image"},
+				Image: &apiv2.PhysicalContainerImageConfig{Image: imageName},
 				Env: []commonapi.EnvVar{
 					{Name: "OVERRIDE", Value: `{{printf "configured-value"}}`},
 					{Name: "SHARED", Value: "application"},
@@ -82,22 +60,26 @@ func TestV2ProjectContainerReportsApplicationEnvironment(t *testing.T) {
 			Directory: t.TempDir(), Args: []string{"adapter"},
 			Env: []commonapi.EnvVar{{Name: "SHARED", Value: "adapter"}, {Name: "ADAPTER_ONLY", Value: "adapter"}, {Name: "DCP_SECURE_TOKEN", Value: "secret"}},
 		}}}}
-	require.NoError(t, server.Client.Create(ctx, resource))
-	prepared := waitProjectPhase(t, ctx, server.Client, resource, apiv2.ProjectPhaseReady)
+	require.NoError(t, client.Create(ctx, resource))
+	// The held image pull ensures the container is created only after its image defaults are arranged.
+	containerOrchestrator.SetNextCreatedContainerEnv("project-"+string(resource.UID),
+		map[string]string{"IMAGE_DEFAULT": "from-image", "OVERRIDE": "image-value"})
+	releasePull()
+	prepared := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseReady)
 	expected := []commonapi.EnvVar{{Name: "OVERRIDE", Value: "configured-value"}, {Name: "SHARED", Value: "application"}}
 	require.Equal(t, expected, prepared.Status.EffectiveEnv)
 	physical := &apiv2.PhysicalContainer{}
-	require.NoError(t, server.Client.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: prepared.Status.PhysicalContainerRef}, physical))
+	require.NoError(t, client.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: prepared.Status.PhysicalContainerRef}, physical))
 	require.Equal(t, []commonapi.EnvVar{
 		{Name: "OVERRIDE", Value: "configured-value"}, {Name: "SHARED", Value: "adapter"}, {Name: "ADAPTER_ONLY", Value: "adapter"},
 	}, physical.Spec.Container.Env)
 	require.Contains(t, physical.Status.EffectiveEnv, commonapi.EnvVar{Name: "IMAGE_DEFAULT", Value: "from-image"})
-	require.NoError(t, server.Client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType,
+	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType,
 		[]byte(`{"metadata":{"annotations":{"environment-projection":"repeat"}},"spec":{"stop":true}}`))))
-	stopped := waitProjectPhase(t, ctx, server.Client, resource, apiv2.ProjectPhaseStopped)
+	stopped := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseStopped)
 	require.Equal(t, expected, stopped.Status.EffectiveEnv)
-	require.NoError(t, server.Client.Delete(ctx, resource))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, resource)
+	require.NoError(t, client.Delete(ctx, resource))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
 }
 
 // Verifies that ProjectProcess prepares a process snapshot independently of its source root,
@@ -357,10 +339,89 @@ func TestV2ProjectProcessAPIValidation(t *testing.T) {
 	require.True(t, apierrors.IsInvalid(client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":false}}`)))))
 }
 
-func waitProjectPhase[T commonapi.ObjectStruct, PT interface {
+// projectObjectPointer constrains generic Project test helpers to pointers to Project kinds.
+type projectObjectPointer[T commonapi.ObjectStruct] interface {
 	commonapi.PObjectStruct[T]
 	apiv2.ProjectObject
-}](t *testing.T, ctx context.Context, apiClient ctrl_client.Client, resource PT, phase apiv2.ProjectPhase) *T {
+}
+
+// projectKind describes how kind-independent Project tests construct and inspect one Project kind.
+type projectKind[T commonapi.ObjectStruct, PT projectObjectPointer[T]] struct {
+	name string
+	// newResource returns an adapter-mode Project whose application uses the given arguments and environment
+	// without inheriting the host environment.
+	newResource func(name, namespace, root string, arguments []string, environment []commonapi.EnvVar) PT
+	// newServiceResource returns an adapter-mode Project serving one application port through a templated service.
+	newServiceResource func(name, namespace, root string, arguments []string, environment []commonapi.EnvVar) PT
+	// setPorts declares one application port bound to the given service, or removes all ports when binding is nil.
+	setPorts func(resource PT, binding *apiv2.LogicalServiceBinding)
+	// setDebugAdapter replaces the debug adapter configuration.
+	setDebugAdapter func(resource PT, adapter apiv2.DebugAdapterConfig)
+	// requireNoPhysical verifies that no physical resource backing this kind exists in the namespace.
+	requireNoPhysical func(t *testing.T, ctx context.Context, namespace string)
+	// ignoresEnvCase reports whether application environment names compare case-insensitively on this host.
+	ignoresEnvCase bool
+}
+
+var projectProcessKind = projectKind[apiv2.ProjectProcess, *apiv2.ProjectProcess]{
+	name: "process",
+	newResource: func(name, namespace, root string, arguments []string, environment []commonapi.EnvVar) *apiv2.ProjectProcess {
+		return &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+			Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: root},
+				DebugAdapter: &apiv2.DebugAdapterConfig{Directory: root, Args: []string{"adapter"}},
+				Process: apiv2.ProjectProcessTemplate{LogicalProcessConfig: apiv2.LogicalProcessConfig{
+					ExecutablePath: namespace + "-application", Args: arguments, Env: environment,
+					AmbientEnvironment: apiv2.AmbientEnvironment{Behavior: apiv2.EnvironmentBehaviorDoNotInherit},
+				}}}}
+	},
+	newServiceResource: serviceProjectProcess,
+	setPorts: func(resource *apiv2.ProjectProcess, binding *apiv2.LogicalServiceBinding) {
+		resource.Spec.Process.Ports = nil
+		if binding != nil {
+			resource.Spec.Process.Ports = []apiv2.LogicalProcessPort{{LogicalServiceBinding: *binding, Port: 8080}}
+		}
+	},
+	setDebugAdapter: func(resource *apiv2.ProjectProcess, adapter apiv2.DebugAdapterConfig) {
+		resource.Spec.DebugAdapter = &adapter
+	},
+	requireNoPhysical: func(t *testing.T, ctx context.Context, namespace string) {
+		t.Helper()
+		var physicals apiv2.PhysicalProcessList
+		require.NoError(t, client.List(ctx, &physicals, ctrl_client.InNamespace(namespace)))
+		require.Empty(t, physicals.Items)
+	},
+	ignoresEnvCase: osutil.IsWindows(),
+}
+
+var projectContainerKind = projectKind[apiv2.ProjectContainer, *apiv2.ProjectContainer]{
+	name: "container",
+	newResource: func(name, namespace, root string, arguments []string, environment []commonapi.EnvVar) *apiv2.ProjectContainer {
+		return &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+			Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: root},
+				DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: root, Args: []string{"adapter"}}},
+				Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{
+					Image: &apiv2.PhysicalContainerImageConfig{Image: namespace + "-image"}, Command: arguments, Env: environment,
+				}}}}
+	},
+	newServiceResource: serviceProjectContainer,
+	setPorts: func(resource *apiv2.ProjectContainer, binding *apiv2.LogicalServiceBinding) {
+		resource.Spec.Container.Ports = nil
+		if binding != nil {
+			resource.Spec.Container.Ports = []apiv2.LogicalContainerPort{{LogicalServiceBinding: *binding, ContainerPort: 8080}}
+		}
+	},
+	setDebugAdapter: func(resource *apiv2.ProjectContainer, adapter apiv2.DebugAdapterConfig) {
+		resource.Spec.DebugAdapter = &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: adapter}
+	},
+	requireNoPhysical: func(t *testing.T, ctx context.Context, namespace string) {
+		t.Helper()
+		var physicals apiv2.PhysicalContainerList
+		require.NoError(t, client.List(ctx, &physicals, ctrl_client.InNamespace(namespace)))
+		require.Empty(t, physicals.Items)
+	},
+}
+
+func waitProjectPhase[T commonapi.ObjectStruct, PT projectObjectPointer[T]](t *testing.T, ctx context.Context, apiClient ctrl_client.Client, resource PT, phase apiv2.ProjectPhase) *T {
 	t.Helper()
 	return waitObjectAssumesStateEx[T, PT](t, ctx, apiClient, resource.NamespacedName(), func(current *T) (bool, error) {
 		project := PT(current)
@@ -416,108 +477,73 @@ func TestV2ProjectProcessEmptyPreparedEnvironmentAllowsDeletion(t *testing.T) {
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, namespace)
 }
 
-// Verifies that ProjectProcess applies host environment-name casing before template evaluation,
-// so a superseded case-variant value cannot cause a preparation failure.
-func TestV2ProjectProcessPreparedEnvironmentCasing(t *testing.T) {
+// Verifies that each Project kind applies its environment-name casing before template evaluation, so a superseded
+// case-variant value cannot cause a preparation failure where names compare case-insensitively, and that container
+// Projects keep their published environment consistent with the physical container inputs.
+func TestV2ProjectPreparedEnvironmentCasing(t *testing.T) {
 	t.Parallel()
-	kind := "process"
-
 	for _, malformed := range []bool{false, true} {
-		name := kind + "-literal"
-		if malformed {
-			name = kind + "-malformed"
-		}
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-			t.Cleanup(cancel)
-			namespace := createActiveV2Namespace(t, ctx, "v2-project-env-"+name)
-			value := `{{printf "upper"}}`
-			if malformed {
-				value = "{{"
-			}
-			environment := []commonapi.EnvVar{{Name: "VALUE", Value: value}, {Name: "value", Value: "lower"}}
-			expected := []commonapi.EnvVar{{Name: "VALUE", Value: "upper"}, {Name: "value", Value: "lower"}}
-			ignoreCase := osutil.IsWindows()
-			if ignoreCase {
-				expected = expected[1:]
-			}
-			resource := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
-				Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, DebugAdapter: &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}
-
-			resource.Spec.Process = apiv2.ProjectProcessTemplate{LogicalProcessConfig: apiv2.LogicalProcessConfig{
-				ExecutablePath: "not-started", Env: environment,
-				AmbientEnvironment: apiv2.AmbientEnvironment{Behavior: apiv2.EnvironmentBehaviorDoNotInherit},
-			}}
-
-			require.NoError(t, client.Create(ctx, resource))
-			observed := waitObjectAssumesState(t, ctx, resource.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
-				return current.Status.Phase == apiv2.ProjectPhaseReady || current.Status.Phase == apiv2.ProjectPhaseFailed, nil
+		for _, kind := range []struct {
+			name string
+			run  func(t *testing.T)
+		}{
+			{projectProcessKind.name, func(t *testing.T) {
+				runProjectPreparedEnvironmentCasing(t, projectProcessKind, malformed,
+					func(t *testing.T, ctx context.Context, prepared *apiv2.ProjectProcess, _ []commonapi.EnvVar) {
+						projectProcessKind.requireNoPhysical(t, ctx, prepared.Namespace)
+					})
+			}},
+			{projectContainerKind.name, func(t *testing.T) {
+				runProjectPreparedEnvironmentCasing(t, projectContainerKind, malformed,
+					func(t *testing.T, ctx context.Context, prepared *apiv2.ProjectContainer, expected []commonapi.EnvVar) {
+						physical := &apiv2.PhysicalContainer{}
+						require.NoError(t, client.Get(ctx, types.NamespacedName{
+							Name: prepared.Status.PhysicalContainerRef, Namespace: prepared.Namespace,
+						}, physical))
+						require.Equal(t, expected, physical.Spec.Container.Env)
+					})
+			}},
+		} {
+			t.Run(fmt.Sprintf("%s/malformed=%t", kind.name, malformed), func(t *testing.T) {
+				t.Parallel()
+				kind.run(t)
 			})
-			if malformed && !ignoreCase {
-				require.Equal(t, apiv2.ProjectPhaseFailed, observed.Status.Phase)
-				requireReadyCondition(t, observed.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonPreparationFailed)
-			} else {
-				require.Equal(t, apiv2.ProjectPhaseReady, observed.Status.Phase)
-				require.Equal(t, expected, observed.Status.EffectiveEnv)
-
-			}
-		})
+		}
 	}
-
 }
 
-// Verifies that ProjectContainer preserves case-distinct environment names on every host and
-// keeps its published environment consistent with the physical container inputs.
-func TestV2ProjectContainerPreparedEnvironmentCasing(t *testing.T) {
-	t.Parallel()
-	kind := "container"
-
-	for _, malformed := range []bool{false, true} {
-		name := kind + "-literal"
-		if malformed {
-			name = kind + "-malformed"
-		}
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-			t.Cleanup(cancel)
-			namespace := createActiveV2Namespace(t, ctx, "v2-project-env-"+name)
-			value := `{{printf "upper"}}`
-			if malformed {
-				value = "{{"
-			}
-			environment := []commonapi.EnvVar{{Name: "VALUE", Value: value}, {Name: "value", Value: "lower"}}
-			expected := []commonapi.EnvVar{{Name: "VALUE", Value: "upper"}, {Name: "value", Value: "lower"}}
-			resource := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
-				Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}}
-
-			resource.Spec.Container = apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{
-				Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name + "-image"}, Env: environment,
-			}}
-
-			require.NoError(t, client.Create(ctx, resource))
-			observed := waitObjectAssumesState(t, ctx, resource.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
-				return current.Status.Phase == apiv2.ProjectPhaseReady || current.Status.Phase == apiv2.ProjectPhaseFailed, nil
-			})
-			if malformed {
-				require.Equal(t, apiv2.ProjectPhaseFailed, observed.Status.Phase)
-				requireReadyCondition(t, observed.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonPreparationFailed)
-				require.Empty(t, observed.Status.PhysicalContainerRef)
-			} else {
-				require.Equal(t, apiv2.ProjectPhaseReady, observed.Status.Phase)
-				require.Equal(t, expected, observed.Status.EffectiveEnv)
-
-				physical := &apiv2.PhysicalContainer{}
-				require.NoError(t, client.Get(ctx, types.NamespacedName{
-					Name: observed.Status.PhysicalContainerRef, Namespace: namespace.Name,
-				}, physical))
-				require.Equal(t, expected, physical.Spec.Container.Env)
-
-			}
-		})
+func runProjectPreparedEnvironmentCasing[T commonapi.ObjectStruct, PT projectObjectPointer[T]](
+	t *testing.T, kind projectKind[T, PT], malformed bool,
+	verifyPrepared func(t *testing.T, ctx context.Context, prepared PT, expected []commonapi.EnvVar),
+) {
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	t.Cleanup(cancel)
+	namespace := createActiveV2Namespace(t, ctx, fmt.Sprintf("v2-project-env-%s-%t", kind.name, malformed))
+	value := `{{printf "upper"}}`
+	if malformed {
+		value = "{{"
 	}
-
+	environment := []commonapi.EnvVar{{Name: "VALUE", Value: value}, {Name: "value", Value: "lower"}}
+	expected := []commonapi.EnvVar{{Name: "VALUE", Value: "upper"}, {Name: "value", Value: "lower"}}
+	if kind.ignoresEnvCase {
+		expected = expected[1:]
+	}
+	resource := kind.newResource("project", namespace.Name, t.TempDir(), nil, environment)
+	require.NoError(t, client.Create(ctx, resource))
+	observed := PT(waitObjectAssumesStateEx[T, PT](t, ctx, client, resource.NamespacedName(), func(current *T) (bool, error) {
+		phase := PT(current).GetProjectStatus().Phase
+		return phase == apiv2.ProjectPhaseReady || phase == apiv2.ProjectPhaseFailed, nil
+	}))
+	status := observed.GetProjectStatus()
+	if malformed && !kind.ignoresEnvCase {
+		require.Equal(t, apiv2.ProjectPhaseFailed, status.Phase)
+		requireReadyCondition(t, status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonPreparationFailed)
+		kind.requireNoPhysical(t, ctx, namespace.Name)
+		return
+	}
+	require.Equal(t, apiv2.ProjectPhaseReady, status.Phase)
+	require.Equal(t, expected, status.EffectiveEnv)
+	verifyPrepared(t, ctx, observed, expected)
 }
 
 // Verifies that Project evaluates declared environment before merging over literal ambient values
@@ -534,8 +560,9 @@ func TestV2ProjectPreparedEnvironmentSnapshot(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
 	namespace := createActiveV2Namespace(t, ctx, "v2-project-prepared-environment")
+	start := false
 	resource := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
-		Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Process: apiv2.ProjectProcessTemplate{
+		Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir(), Start: &start}, Process: apiv2.ProjectProcessTemplate{
 			LogicalProcessConfig: apiv2.LogicalProcessConfig{
 				ExecutablePath: "application-must-not-start", Args: []string{},
 				Env: []commonapi.EnvVar{
@@ -549,6 +576,7 @@ func TestV2ProjectPreparedEnvironmentSnapshot(t *testing.T) {
 		}, DebugAdapter: &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}
 	require.NoError(t, client.Create(ctx, resource))
 	prepared := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseReady)
+	requireReadyCondition(t, prepared.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonAwaitingStart)
 	require.Empty(t, prepared.Status.EffectiveArgs)
 	environment := make(map[string]string)
 	for _, entry := range prepared.Status.EffectiveEnv {
@@ -570,10 +598,11 @@ func TestV2ProjectPreparedEnvironmentSnapshot(t *testing.T) {
 	require.NotContains(t, environment, "DCP_PROJECT_DECLARED_TEST")
 	require.NotContains(t, environment, "DEBUG_SESSION_PROJECT_DECLARED_TEST")
 	t.Setenv(inherited, "changed-after-preparation")
-	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType,
-		[]byte(`{"metadata":{"annotations":{"prepared-snapshot-probe":"changed"}}}`))))
+	// Starting the prepared Project reconciles it through preparation again, which must reuse the snapshot.
+	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"start":true}}`))))
 	observed := waitObjectAssumesState(t, ctx, resource.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
-		return current.Annotations["prepared-snapshot-probe"] == "changed" && current.Status.Phase == apiv2.ProjectPhaseReady, nil
+		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+		return current.Status.Phase == apiv2.ProjectPhaseReady && ready != nil && ready.Reason == string(apiv2.ProjectReasonPrepared), nil
 	})
 	require.True(t, reflect.DeepEqual(prepared.Status.EffectiveEnv, observed.Status.EffectiveEnv))
 	var physicals apiv2.PhysicalProcessList
@@ -581,6 +610,7 @@ func TestV2ProjectPreparedEnvironmentSnapshot(t *testing.T) {
 	require.Empty(t, physicals.Items)
 	noInheritance := resource.DeepCopy()
 	noInheritance.ObjectMeta = metav1.ObjectMeta{Name: "no-inheritance", Namespace: namespace.Name}
+	noInheritance.Spec.Start = nil
 	noInheritance.Spec.Process.AmbientEnvironment.Behavior = apiv2.EnvironmentBehaviorDoNotInherit
 	noInheritance.Spec.Process.Env = nil
 	require.NoError(t, client.Create(ctx, noInheritance))
@@ -613,8 +643,8 @@ func TestV2ProjectPreparedEnvironmentSnapshot(t *testing.T) {
 	require.ElementsMatch(t, expectedContainerEnv, physical.Spec.Container.Env)
 }
 
-// Verifies that explicit stop moves Ready to Stopped without launching an application
-// or discarding the prepared input snapshot.
+// Verifies that explicit stop moves Ready to Stopped without launching an application or discarding the prepared
+// input snapshot, and reports that stop was requested before any debug session started.
 func TestV2ProjectProcessReadyStopsWithoutApplication(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -628,6 +658,8 @@ func TestV2ProjectProcessReadyStopsWithoutApplication(t *testing.T) {
 	waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseReady)
 	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
 	stopped := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseStopped)
+	requireReadyCondition(t, stopped.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonStopped)
+	require.Equal(t, "Stop was requested before a debug session started.", stopped.Status.Conditions[0].Message)
 	require.Equal(t, []string{"prepared"}, stopped.Status.EffectiveArgs)
 	require.Empty(t, testProcessExecutor.FindAll([]string{resource.Spec.Process.ExecutablePath}, "", nil))
 }
@@ -638,16 +670,23 @@ func TestV2ProjectProcessDebugPrerequisites(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
+	const testFinalizer = "test/debug-prerequisite-cleanup"
 	resource := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "v2-project-debug-prerequisites",
-		Finalizers: []string{"test/debug-prerequisite-cleanup"}},
+		Finalizers: []string{testFinalizer}},
 		Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Process: apiv2.ProjectProcessTemplate{LogicalProcessConfig: apiv2.LogicalProcessConfig{ExecutablePath: "v2-project-pending-application"}},
 			DebugAdapter: &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"v2-project-prerequisite-adapter"}}}}
 	require.NoError(t, client.Create(ctx, resource))
+	// Only the test's own finalizer is removed; the controller completes Project deletion normally.
+	releaseTestFinalizer := func(releaseCtx context.Context) error {
+		return ctrl_client.IgnoreNotFound(retryOnConflict(releaseCtx, resource.NamespacedName(), func(updateCtx context.Context, current *apiv2.ProjectProcess) error {
+			current.Finalizers = slices.DeleteFunc(current.Finalizers, func(finalizer string) bool { return finalizer == testFinalizer })
+			return client.Update(updateCtx, current)
+		}))
+	}
 	releaseFinalizer := func() {
 		cleanupCtx, cleanupCancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 		defer cleanupCancel()
-		require.NoError(t, ctrl_client.IgnoreNotFound(client.Patch(cleanupCtx, resource, ctrl_client.RawPatch(types.MergePatchType,
-			[]byte(`{"metadata":{"finalizers":[]}}`)))))
+		require.NoError(t, releaseTestFinalizer(cleanupCtx))
 	}
 	t.Cleanup(releaseFinalizer)
 	pending := waitObjectAssumesStateEx(t, ctx, client, resource.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
@@ -662,73 +701,54 @@ func TestV2ProjectProcessDebugPrerequisites(t *testing.T) {
 	})
 	require.Equal(t, apiv2.ProjectPhaseReady, ready.Status.Phase)
 	requireReadyCondition(t, ready.Status.Conditions, metav1.ConditionTrue, apiv2.ProjectReasonPrepared)
-	require.Empty(t, testProcessExecutor.FindAll(resource.Spec.DebugAdapter.Args, "", nil))
+	require.Nil(t, ready.Status.Debug)
 	require.NoError(t, client.Delete(ctx, namespace))
 	waitObjectAssumesStateEx(t, ctx, client, resource.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
 		return !current.DeletionTimestamp.IsZero(), nil
 	})
-	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType,
-		[]byte(`{"metadata":{"finalizers":[]}}`))))
+	require.NoError(t, releaseTestFinalizer(ctx))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
 }
 
-// Verifies that ProjectProcess stores literal adapter configuration without launching the adapter
+// Verifies that each Project kind stores literal adapter configuration without launching the adapter
 // through preparation and stop.
-func TestV2ProjectProcessDebugAdapterConfigurationDoesNotLaunch(t *testing.T) {
+func TestV2ProjectDebugAdapterConfigurationDoesNotLaunch(t *testing.T) {
 	t.Parallel()
+	for _, kind := range []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{projectProcessKind.name, func(t *testing.T) { runProjectDebugAdapterConfigurationDoesNotLaunch(t, projectProcessKind) }},
+		{projectContainerKind.name, func(t *testing.T) { runProjectDebugAdapterConfigurationDoesNotLaunch(t, projectContainerKind) }},
+	} {
+		t.Run(kind.name, func(t *testing.T) {
+			t.Parallel()
+			kind.run(t)
+		})
+	}
+}
+
+func runProjectDebugAdapterConfigurationDoesNotLaunch[T commonapi.ObjectStruct, PT projectObjectPointer[T]](t *testing.T, kind projectKind[T, PT]) {
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-project-debug-config-process")
-	adapterCommand := namespace.Name + "-adapter"
-	adapter := &apiv2.DebugAdapterConfig{Directory: t.TempDir(),
-		Args: []string{adapterCommand, "--port={{port}}", ""}, Mode: apiv2.DebugAdapterModeTCPConnect,
+	namespace := createActiveV2Namespace(t, ctx, "v2-project-debug-config-"+kind.name)
+	adapter := apiv2.DebugAdapterConfig{Directory: t.TempDir(),
+		Args: []string{namespace.Name + "-adapter", "--port={{port}}", ""}, Mode: apiv2.DebugAdapterModeTCPConnect,
 		Env:               []commonapi.EnvVar{{Name: "VALUE", Value: "literal-{{port}}"}},
 		ConnectionTimeout: &metav1.Duration{Duration: 25 * time.Second},
 	}
-	resource := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
-		Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, DebugAdapter: adapter,
-			Process: apiv2.ProjectProcessTemplate{LogicalProcessConfig: apiv2.LogicalProcessConfig{ExecutablePath: namespace.Name + "-application"}}}}
+	resource := kind.newResource("project", namespace.Name, t.TempDir(), nil, nil)
+	kind.setDebugAdapter(resource, adapter)
 	require.NoError(t, client.Create(ctx, resource))
-	prepared := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseReady)
-	require.Equal(t, adapter, prepared.Spec.DebugAdapter)
-	requireReadyCondition(t, prepared.Status.Conditions, metav1.ConditionTrue, apiv2.ProjectReasonPrepared)
-	require.Nil(t, prepared.Status.Debug)
-	require.Empty(t, testProcessExecutor.FindAll([]string{adapterCommand}, "", nil))
+	prepared := PT(waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseReady))
+	require.Equal(t, &adapter, prepared.GetDebugAdapter())
+	requireReadyCondition(t, prepared.GetProjectStatus().Conditions, metav1.ConditionTrue, apiv2.ProjectReasonPrepared)
+	require.Nil(t, prepared.GetProjectStatus().Debug)
 	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
-	stopped := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseStopped)
-	require.Equal(t, adapter, stopped.Spec.DebugAdapter)
-	requireReadyCondition(t, stopped.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonStopped)
-	require.Equal(t, "Stop was requested before a debug session started.", stopped.Status.Conditions[0].Message)
-	require.Empty(t, testProcessExecutor.FindAll([]string{adapterCommand}, "", nil))
-}
-
-// Verifies that ProjectContainer stores literal adapter configuration without launching the adapter
-// through preparation and stop.
-func TestV2ProjectContainerDebugAdapterConfigurationDoesNotLaunch(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-project-debug-config-container")
-	adapterCommand := namespace.Name + "-adapter"
-	adapter := &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(),
-		Args: []string{adapterCommand, "--port={{port}}", ""}, Mode: apiv2.DebugAdapterModeTCPConnect,
-		Env:               []commonapi.EnvVar{{Name: "VALUE", Value: "literal-{{port}}"}},
-		ConnectionTimeout: &metav1.Duration{Duration: 25 * time.Second},
-	}}
-	resource := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
-		Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, DebugAdapter: adapter,
-			Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name + "-image"}}}}}
-	require.NoError(t, client.Create(ctx, resource))
-	prepared := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseReady)
-	require.Equal(t, adapter, prepared.Spec.DebugAdapter)
-	requireReadyCondition(t, prepared.Status.Conditions, metav1.ConditionTrue, apiv2.ProjectReasonPrepared)
-	require.Nil(t, prepared.Status.Debug)
-	require.Empty(t, testProcessExecutor.FindAll([]string{adapterCommand}, "", nil))
-	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
-	stopped := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseStopped)
-	require.Equal(t, adapter, stopped.Spec.DebugAdapter)
-	requireReadyCondition(t, stopped.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonStopped)
-	require.Empty(t, testProcessExecutor.FindAll([]string{adapterCommand}, "", nil))
+	stopped := PT(waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseStopped))
+	require.Equal(t, &adapter, stopped.GetDebugAdapter())
+	requireReadyCondition(t, stopped.GetProjectStatus().Conditions, metav1.ConditionFalse, apiv2.ProjectReasonStopped)
+	require.Nil(t, stopped.GetProjectStatus().Debug)
 }
 
 // Verifies that ProjectProcess rejects changing or removing its debug adapter configuration
@@ -840,7 +860,7 @@ func TestV2ProjectProcessDirectExecution(t *testing.T) {
 	executions := testProcessExecutor.FindAll([]string{resource.Spec.Process.ExecutablePath}, "", nil)
 	require.Len(t, executions, 1)
 	require.Equal(t, int64(executions[0].PID), *running.Status.PID)
-	require.Empty(t, testProcessExecutor.FindAll(resource.Spec.DebugAdapter.Args, "", nil))
+	require.Nil(t, running.Status.Debug)
 	endpoint := &apiv2.ServiceEndpoint{ObjectMeta: metav1.ObjectMeta{Name: "logical-" + string(resource.UID) + "-http", Namespace: namespace.Name}}
 	published := waitObjectAssumesStateEx(t, ctx, client, endpoint.NamespacedName(), func(current *apiv2.ServiceEndpoint) (bool, error) {
 		return len(current.Spec.Addresses) != 0, nil

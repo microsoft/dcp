@@ -279,6 +279,15 @@ func (pn *PhysicalContainerNetwork) Validate(ctx context.Context) field.ErrorLis
 	return errorList
 }
 
+func (pn *PhysicalContainerNetwork) PrepareForCreate(_ context.Context) {
+	pn.Generation = 1
+}
+
+func (pn *PhysicalContainerNetwork) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*PhysicalContainerNetwork)
+	prepareGenerationForUpdate(&pn.ObjectMeta, &oldResource.ObjectMeta, &pn.Spec, &oldResource.Spec)
+}
+
 // ValidateUpdate freezes the spec of an existing PhysicalContainerNetwork.
 //
 // This runs for status writes as well as user-initiated updates, so it must not re-run
@@ -337,3 +346,5 @@ var _ commonapi.ListWithObjectItems[PhysicalContainerNetwork, *PhysicalContainer
 var _ apiserver_resourcerest.ShortNamesProvider = (*PhysicalContainerNetwork)(nil)
 var _ apiserver_resourcestrategy.Validater = (*PhysicalContainerNetwork)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*PhysicalContainerNetwork)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*PhysicalContainerNetwork)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*PhysicalContainerNetwork)(nil)

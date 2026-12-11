@@ -49,7 +49,6 @@ import (
 	"github.com/microsoft/dcp/internal/dcpproc"
 	internaltest "github.com/microsoft/dcp/internal/testutil"
 	"github.com/microsoft/dcp/pkg/commonapi"
-	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/kubeconfig"
 	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
@@ -175,7 +174,7 @@ func TestProjectDebugServingDisconnectsSlowClient(t *testing.T) {
 					return false, nil
 				}
 				require.NotEmpty(t, session.Conditions)
-				require.Contains(t, session.Conditions[0].Message, usvc_io.ErrBufferFull.Error())
+				require.Contains(t, session.Conditions[0].Message, dap.ErrQueueOverflow.Error())
 				return true, nil
 			}))
 			select {
@@ -368,7 +367,7 @@ func TestProjectDebugServingSetupTimeout(t *testing.T) {
 			require.NoError(t, apiClient.Create(ctx, project))
 			project.GetProjectStatus().Phase = apiv2.ProjectPhaseReady
 			project.GetProjectStatus().Conditions = []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: metav1.ConditionTrue,
-				Reason: string(apiv2.ProjectReasonPrepared), LastTransitionTime: metav1.Now()}}
+				Reason: string(apiv2.ProjectReasonPrepared), ObservedGeneration: project.Generation, LastTransitionTime: metav1.Now()}}
 			require.NoError(t, apiClient.Status().Update(ctx, project))
 			executor.unconfirmed.Store(unconfirmed)
 			defer executor.unconfirmed.Store(false)
@@ -487,9 +486,7 @@ func TestProjectDebugServingParentStop(t *testing.T) {
 	require.NoError(t, connectErr)
 	defer connection.Close()
 	exchangeDebugBytes(t, ctx, connection)
-	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
-	project.GetProjectSpec().Stop = true
-	require.NoError(t, apiClient.Update(ctx, project))
+	require.NoError(t, apiClient.Patch(ctx, project, ctrlclient.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
 	_, _, readErr := connection.ReadMessage()
 	require.Error(t, readErr)
 	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
@@ -1080,7 +1077,7 @@ func createDebugServingProject(t *testing.T, ctx context.Context, apiClient ctrl
 			Process:      apiv2.ProjectProcessTemplate{LogicalProcessConfig: apiv2.LogicalProcessConfig{ExecutablePath: "application"}},
 			DebugAdapter: &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"test-adapter", command, "{{port}}"}, Mode: mode}}}
 	require.NoError(t, apiClient.Create(ctx, project))
-	project.Status.ProjectCommonStatus = readyDebugServingStatus()
+	project.Status.ProjectCommonStatus = readyDebugServingStatus(project.Generation)
 	require.NoError(t, apiClient.Status().Update(ctx, project))
 	return project
 }
@@ -1094,7 +1091,7 @@ func createDebugServingContainerProject(t *testing.T, ctx context.Context, apiCl
 				Directory: t.TempDir(), Args: []string{"test-adapter", command, "{{port}}"}, Mode: mode,
 				Env: []commonapi.EnvVar{{Name: "ADAPTER_SETTING", Value: "kept"}, {Name: "DCP_SECURE_TOKEN", Value: "secret"}}}}}}
 	require.NoError(t, apiClient.Create(ctx, project))
-	project.Status.ProjectCommonStatus = readyDebugServingStatus()
+	project.Status.ProjectCommonStatus = readyDebugServingStatus(project.Generation)
 	project.Status.ContainerID, project.Status.ContainerRuntime = "container-id", "test-runtime"
 	require.NoError(t, apiClient.Status().Update(ctx, project))
 	return project
@@ -1109,9 +1106,9 @@ func createDebugServingNamespace(t *testing.T, ctx context.Context, apiClient ct
 	return namespace.Name
 }
 
-func readyDebugServingStatus() apiv2.ProjectCommonStatus {
+func readyDebugServingStatus(generation int64) apiv2.ProjectCommonStatus {
 	return apiv2.ProjectCommonStatus{Phase: apiv2.ProjectPhaseReady, Conditions: []metav1.Condition{{Type: string(apiv2.ConditionReady),
-		Status: metav1.ConditionTrue, Reason: string(apiv2.ProjectReasonPrepared), LastTransitionTime: metav1.Now()}}}
+		Status: metav1.ConditionTrue, Reason: string(apiv2.ProjectReasonPrepared), ObservedGeneration: generation, LastTransitionTime: metav1.Now()}}}
 }
 
 func connectDebugServing(ctx context.Context, config *clientrest.Config, project apiv2.ProjectObject) (*websocket.Conn, error) {
@@ -1587,6 +1584,8 @@ type containerAdapterExecutor struct {
 	inspected func(context.Context) error
 	// exitDelay models the runtime CLI's exit latency after its stdio adapter's input closes.
 	exitDelay time.Duration
+	// attachedStartFailure, when nonzero, is the CLI exit code an attached start reports without starting the container.
+	attachedStartFailure int32
 }
 
 // Verifies that container TCP streams share one provider started as the container's attached primary adapter, keep sibling
@@ -1780,6 +1779,13 @@ func (executor *containerAdapterExecutor) StartContainers(context.Context, conta
 func (executor *containerAdapterExecutor) StartAttachedContainer(ctx context.Context, options containers.StartAttachedContainerOptions) (<-chan int32, error) {
 	executor.mu.Lock()
 	executor.attached = append(executor.attached, options)
+	if executor.attachedStartFailure != 0 {
+		executor.mu.Unlock()
+		failed := make(chan int32, 1)
+		failed <- executor.attachedStartFailure
+		close(failed)
+		return failed, nil
+	}
 	if executor.statuses == nil {
 		executor.statuses = make(map[string]containers.ContainerStatus)
 	}
@@ -1795,9 +1801,13 @@ func (executor *containerAdapterExecutor) StartAttachedContainer(ctx context.Con
 	go func() {
 		defer close(containerExits)
 		code, open := <-exits
-		executor.mu.Lock()
-		executor.statuses[options.Container] = containers.ContainerStatusExited
-		executor.mu.Unlock()
+		// A known exit code models the container exiting with its primary adapter; an attachment that ends without
+		// one leaves the container running.
+		if open && code != process.UnknownExitCode {
+			executor.mu.Lock()
+			executor.statuses[options.Container] = containers.ContainerStatusExited
+			executor.mu.Unlock()
+		}
 		if open {
 			containerExits <- code
 		}
@@ -1896,15 +1906,19 @@ func (executor *containerAdapterExecutor) serve(ctx context.Context, options con
 // Verifies that container adapters execute through the selected runtime against a pinned container,
 // keep host handles separate, derive execution from the Project template, record exec'd adapters that exit after
 // their session ends as Exited, and report uncertain setup outcomes explicitly, including a primary adapter start
-// without a completion channel, which is reported as the primary execution and releases its primary claim.
+// without a completion channel, which is reported as the primary execution and releases its primary claim, and a
+// primary adapter start whose CLI exits without starting the container, which is reported as a failed primary execution.
 func TestProjectDebugServingContainerAdapters(t *testing.T) {
-	for _, scenario := range []string{"stdio", "host", "disconnect", "replace-live", "replace-before-exec", "lookup-failure", "setup-timeout", "start-failure", "no-completion", "primary-no-completion"} {
+	for _, scenario := range []string{"stdio", "host", "disconnect", "replace-live", "replace-before-exec", "lookup-failure", "setup-timeout", "start-failure", "no-completion", "primary-no-completion", "primary-start-failure"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := testutil.GetTestContext(t, time.Minute)
 			defer cancel()
 			containerExec := &containerAdapterExecutor{fail: scenario == "start-failure",
 				noCompletion: scenario == "no-completion" || scenario == "primary-no-completion",
-				created:      scenario == "primary-no-completion", exitDelay: 100 * time.Millisecond}
+				created:      scenario == "primary-no-completion" || scenario == "primary-start-failure", exitDelay: 100 * time.Millisecond}
+			if scenario == "primary-start-failure" {
+				containerExec.attachedStartFailure = 125
+			}
 			var apiClient ctrlclient.WithWatch
 			var project apiv2.ProjectObject
 			lookup := func(name string) (containerAdapterRuntime, error) {
@@ -1942,7 +1956,7 @@ func TestProjectDebugServingContainerAdapters(t *testing.T) {
 			}
 			connection, connectErr := connectDebugServing(ctx, config, project)
 			if scenario == "lookup-failure" || scenario == "setup-timeout" || scenario == "replace-before-exec" || scenario == "start-failure" ||
-				scenario == "no-completion" || scenario == "primary-no-completion" {
+				scenario == "no-completion" || scenario == "primary-no-completion" || scenario == "primary-start-failure" {
 				if connection != nil {
 					_ = connection.Close()
 				}
@@ -1952,6 +1966,13 @@ func TestProjectDebugServingContainerAdapters(t *testing.T) {
 				require.Equal(t, apiv2.ProjectDebugPhaseFailed, project.GetProjectStatus().Debug.Executions[0].Phase)
 				if scenario == "replace-before-exec" || scenario == "lookup-failure" {
 					require.Empty(t, containerExec.options)
+				}
+				if scenario == "primary-start-failure" {
+					// The CLI exit code did not come from the adapter; the container never started, so nothing is left running.
+					failed := project.GetProjectStatus().Debug.Executions[0]
+					require.True(t, failed.Primary)
+					require.False(t, failed.FinishedAt.IsZero())
+					require.Nil(t, failed.ExitCode)
 				}
 				if scenario == "primary-no-completion" {
 					require.Len(t, containerExec.attachedStarts(), 1)
@@ -2004,14 +2025,19 @@ func TestProjectDebugServingContainerAdapters(t *testing.T) {
 			}))
 			_, _, eventErr := connection.ReadMessage()
 			require.NoError(t, eventErr)
-			require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+			// Process registrations are published asynchronously to forwarding.
+			require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
+				if getErr := apiClient.Get(pollCtx, project.NamespacedName(), project); getErr != nil {
+					return false, getErr
+				}
+				return len(project.GetProjectStatus().Debug.Sessions[0].Processes) != 0, nil
+			}))
 			target := project.GetProjectStatus().Debug.Sessions[0].Processes[0]
 			require.Equal(t, "container-id", target.ContainerID)
 			require.True(t, target.IdentityTimestamp.IsZero())
 			require.NotEmpty(t, target.TrackingError)
 			if scenario == "stdio" {
-				project.GetProjectSpec().Stop = true
-				require.NoError(t, apiClient.Update(ctx, project))
+				require.NoError(t, apiClient.Patch(ctx, project, ctrlclient.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
 			} else if scenario == "replace-live" {
 				require.NoError(t, apiClient.Status().Patch(ctx, project, ctrlclient.RawPatch(types.MergePatchType,
 					[]byte(`{"status":{"containerID":"replacement"}}`))))

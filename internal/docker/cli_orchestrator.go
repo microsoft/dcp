@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
-	"path"
 	"regexp"
 	"strconv"
 	"strings"
@@ -981,21 +980,23 @@ func (dco *DockerCliOrchestrator) CreateFiles(ctx context.Context, options conta
 	return dco.CopyFiles(ctx, containers.CopyFilesOptions{
 		Container:     options.Container,
 		Destination:   "/",
-		Archive:       buffer,
+		Archive:       io.NopCloser(buffer),
 		TimeoutOption: containers.TimeoutOption{Timeout: ordinaryDockerCommandTimeout},
 	})
 }
 
 func (dco *DockerCliOrchestrator) CopyFiles(ctx context.Context, options containers.CopyFilesOptions) error {
-	if options.Container == "" || !path.IsAbs(options.Destination) || options.Archive == nil {
-		return fmt.Errorf("container, absolute destination, and archive are required")
-	}
 	cmd := makeDockerCommand("container", "cp", "-a=false", "-", options.Container+":"+options.Destination)
-	cmd.Stdin = options.Archive
-	if options.Timeout == 0 {
-		options.Timeout = containers.CopyFilesTimeout
-	}
-	_, errBuf, err := dco.runBufferedDockerCommand(ctx, "CopyFiles", cmd, nil, nil, options.Timeout)
+	errBuf, err := containers.CopyArchiveToCommand(ctx, dco.executor, dco.log, "CopyFiles", cmd, options,
+		func(started bool, ctxErr error, exitCode int32, runErr error) error {
+			if !started {
+				return errors.Join(ctxErr, runErr, fmt.Errorf("failed to start Docker command 'CopyFiles'"))
+			}
+			if exitCode != 0 || runErr != nil {
+				return errors.Join(ctxErr, runErr, fmt.Errorf("docker command 'CopyFiles' returned with non-zero exit code %d", exitCode))
+			}
+			return nil
+		})
 	if err != nil {
 		return errors.Join(err, normalizeCliErrors(errBuf, newContainerNotFoundErrorMatch.MaxObjects(1)))
 	}

@@ -394,15 +394,19 @@ func (c *LogicalContainer) GetLogSource() *LogSource {
 	return c.Status.RuntimeLogs
 }
 
-// GetLogStreams treats startup as complete when no inline image acquisition is owned or the container has started or finished.
+// GetLogStreams treats startup as complete when no inline image acquisition is owned, the container has started,
+// or the container finished without publishing an owned image capture.
 func (c *LogicalContainer) GetLogStreams() LogStreams {
+	terminal := c.Status.Phase == LogicalContainerPhaseExited || c.Status.Phase == LogicalContainerPhaseFailed
 	streams := LogStreams{
 		OutputSupported: true, StartupSupported: true,
 		Runtime: c.Status.RuntimeLogs, Startup: c.Status.StartupLogs,
-		Complete: c.Status.Phase == LogicalContainerPhaseExited || c.Status.Phase == LogicalContainerPhaseFailed,
+	}
+	if streams.Runtime == nil && terminal {
+		streams.Runtime = &LogSource{Complete: true}
 	}
 	if streams.Startup == nil && (c.Spec.Container == nil || c.Spec.Container.Image == nil ||
-		!c.Status.StartedAt.IsZero() || streams.Complete) {
+		!c.Status.StartedAt.IsZero() || terminal) {
 		streams.Startup = &LogSource{Complete: true}
 	}
 	return streams
@@ -525,6 +529,15 @@ func (ct *LogicalContainerConfig) Validate(namespace string, containerPath *fiel
 	return errorList
 }
 
+func (c *LogicalContainer) PrepareForCreate(_ context.Context) {
+	c.Generation = 1
+}
+
+func (c *LogicalContainer) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*LogicalContainer)
+	prepareGenerationForUpdate(&c.ObjectMeta, &oldResource.ObjectMeta, &c.Spec, &oldResource.Spec)
+}
+
 func (c *LogicalContainer) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
 	errorList := field.ErrorList{}
 	oldContainer := old.(*LogicalContainer)
@@ -582,3 +595,5 @@ var _ commonapi.ListWithObjectItems[LogicalContainer, *LogicalContainer] = (*Log
 var _ apiserver_resourcerest.ShortNamesProvider = (*LogicalContainer)(nil)
 var _ apiserver_resourcestrategy.Validater = (*LogicalContainer)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*LogicalContainer)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*LogicalContainer)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*LogicalContainer)(nil)

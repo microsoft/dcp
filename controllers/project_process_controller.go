@@ -289,8 +289,7 @@ func (r *ProjectProcessReconciler) createProjectProcess(
 	return declared, declarationErr
 }
 
-// adoptPreparedProcess takes the launch values an earlier preparation recorded on the owned physical process, as
-// LogicalProcess and LogicalContainer do for discovered physical resources.
+// adoptPreparedProcess takes the launch values an earlier preparation recorded on the owned physical process.
 func (data *projectProcessData) adoptPreparedProcess(physical *apiv2.PhysicalProcess) {
 	if physical.Spec.Process == nil {
 		return

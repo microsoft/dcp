@@ -26,11 +26,11 @@ import (
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
-// Verifies that Podman copies caller-owned tar streams by running podman container cp directly
-// and surfaces command launch failures.
+// Verifies that Podman copies tar streams by running podman container cp directly,
+// closes the archive, and surfaces command launch failures.
 func TestCopyFilesArchive(t *testing.T) {
 	t.Parallel()
-	commandstreams.VerifyTarCopy(t, []string{"podman"}, func(ctx context.Context, executor process.Executor, archive io.Reader) error {
+	commandstreams.VerifyTarCopy(t, []string{"podman"}, func(ctx context.Context, executor process.Executor, archive io.ReadCloser) error {
 		orchestrator := NewPodmanCliOrchestrator(testr.New(t), executor)
 		return orchestrator.CopyFiles(ctx, containers.CopyFilesOptions{Container: "pinned-id", Destination: "/workspace", Archive: archive})
 	})

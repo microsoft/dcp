@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/randdata"
@@ -51,26 +52,11 @@ func CopySHA256VerifiedFile(ctx context.Context, source, expectedSHA256 string, 
 	if cancellationErr := ctx.Err(); cancellationErr != nil {
 		return cancellationErr
 	}
-	// Opening a FIFO blocks until a writer appears and cannot be cancelled, so reject special files first.
-	sourceInfo, sourceStatErr := os.Stat(source)
-	if sourceStatErr != nil {
-		return fmt.Errorf("inspect file %q: %w", source, sourceStatErr)
-	}
-	if !sourceInfo.Mode().IsRegular() {
-		return fmt.Errorf("file %q is not a regular file", source)
-	}
-	file, openErr := OpenFileReadOnly(source)
+	file, openErr := openVerifiedSourceFile(source)
 	if openErr != nil {
-		return fmt.Errorf("open file %q: %w", source, openErr)
+		return openErr
 	}
 	defer file.Close()
-	info, statErr := file.Stat()
-	if statErr != nil {
-		return fmt.Errorf("inspect file %q: %w", source, statErr)
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("file %q is not a regular file", source)
-	}
 	hash := sha256.New()
 	if _, copyErr := io.Copy(io.MultiWriter(destination, hash), NewContextReader(readCtx, file, false)); copyErr != nil {
 		return fmt.Errorf("copy file %q: %w", source, copyErr)
@@ -86,16 +72,38 @@ func CopySHA256VerifiedFile(ctx context.Context, source, expectedSHA256 string, 
 	return nil
 }
 
+// isVerifiedSourceFileMode accepts regular files and Windows reparse-backed regular files (ModeIrregular,
+// such as OneDrive placeholders) while rejecting directories, symlinks, FIFOs, sockets, and devices.
+func isVerifiedSourceFileMode(mode fs.FileMode) bool {
+	return mode&(fs.ModeType&^fs.ModeIrregular) == 0
+}
+
 // removeOnCloseFile deletes its temporary file when closed.
 type removeOnCloseFile struct {
 	*os.File
+	readMu    sync.RWMutex
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (file *removeOnCloseFile) Read(p []byte) (int, error) {
+	file.readMu.RLock()
+	defer file.readMu.RUnlock()
+	return file.File.Read(p)
 }
 
 func (file *removeOnCloseFile) Close() error {
-	closeErr := file.File.Close()
-	removeErr := os.Remove(file.Name())
-	if errors.Is(removeErr, os.ErrNotExist) {
-		removeErr = nil
-	}
-	return errors.Join(closeErr, removeErr)
+	file.closeOnce.Do(func() {
+		// Close the file handle first so any concurrent Read unblocks promptly, then wait for
+		// active reads to release the handle before removing the file (required on Windows).
+		closeErr := file.File.Close()
+		file.readMu.Lock()
+		removeErr := os.Remove(file.Name())
+		file.readMu.Unlock()
+		if errors.Is(removeErr, os.ErrNotExist) {
+			removeErr = nil
+		}
+		file.closeErr = errors.Join(closeErr, removeErr)
+	})
+	return file.closeErr
 }

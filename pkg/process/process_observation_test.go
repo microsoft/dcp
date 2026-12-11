@@ -57,6 +57,31 @@ func TestExecutorExitObserversPreserveExitCode(t *testing.T) {
 	}
 }
 
+// Verifies that Executor.WaitProcess falls back to polling instead of hanging when called for a
+// tracked process before its launcher invokes startWait, without interfering with the owner's later wait.
+func TestExecutorWaitProcessBeforeStartWait(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, 0)
+	defer cancel()
+	tool, toolErr := internaltest.GetTestToolPath("delay")
+	require.NoError(t, toolErr)
+	executor := process.NewOSExecutor(logr.Discard())
+	defer executor.Dispose()
+	exited := make(chan int32, 1)
+	handle, startWait, startErr := executor.StartProcess(ctx, exec.Command(tool, "--delay=100ms", "--exit-code=7"),
+		process.ProcessExitHandlerFunc(func(_ process.Pid_t, code int32, _ error) { exited <- code }),
+		process.CreationFlagsNone, nil)
+	require.NoError(t, startErr)
+	require.NoError(t, executor.WaitProcess(ctx, handle))
+	startWait()
+	select {
+	case code := <-exited:
+		require.EqualValues(t, 7, code)
+	case <-ctx.Done():
+		t.Fatal("polling before startWait prevented the owner's exit-code callback")
+	}
+}
+
 // Verifies that Executor.WaitProcess observes owned and adopted processes without competing with
 // the owner's wait or exit callback, and cancellation never stops the observed process.
 func TestExecutorWaitProcess(t *testing.T) {
