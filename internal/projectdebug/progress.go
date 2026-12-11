@@ -45,7 +45,7 @@ func applyProjectDebugSessionProgress(session *apiv2.ProjectDebugSessionStatus, 
 	}
 	progress := session.Progress
 	ready := progress.Phase == apiv2.ProjectDebugConnectionConnected &&
-		progress.InitializeRequested && (progress.AdapterInitialized || progress.LaunchSucceeded)
+		progress.InitializeRequested && (progress.AdapterInitialized || progress.LaunchSucceeded || progress.AttachSucceeded)
 	reason, message := "DAPInitializationPending", "Both streams are connected; waiting for DAP initialization."
 	switch progress.Phase {
 	case apiv2.ProjectDebugConnectionTerminating:
@@ -55,8 +55,10 @@ func applyProjectDebugSessionProgress(session *apiv2.ProjectDebugSessionStatus, 
 	default:
 		if ready && progress.AdapterInitialized {
 			reason, message = "DAPInitialized", "Client initialization and adapter initialized event have been observed."
-		} else if ready {
+		} else if ready && progress.LaunchSucceeded {
 			reason, message = "LaunchSucceeded", "Client initialization and a successful adapter launch response have been observed."
+		} else if ready {
+			reason, message = "AttachSucceeded", "Client initialization and a successful adapter attach response have been observed."
 		}
 	}
 	if progress.Message != "" {
@@ -79,7 +81,7 @@ func (runtime *projectDebugRuntime) publishProgress(project apiv2.ProjectObject,
 	}
 	progress := &apiv2.ProjectDebugSessionProgress{
 		Phase: phase, StreamsConnected: state.StreamsConnected, InitializeRequested: state.InitializeRequested,
-		LaunchRequested: state.LaunchRequested, LaunchSucceeded: state.LaunchSucceeded, AttachRequested: state.AttachRequested, AdapterInitialized: state.AdapterInitialized,
+		LaunchRequested: state.LaunchRequested, LaunchSucceeded: state.LaunchSucceeded, AttachRequested: state.AttachRequested, AttachSucceeded: state.AttachSucceeded, AdapterInitialized: state.AdapterInitialized,
 		ProcessReported: state.ProcessReported, ClientTerminating: state.ClientTerminating, AdapterTerminating: state.AdapterTerminating,
 		ResourceTerminating: state.ResourceTerminating, DebuggeeExited: state.DebuggeeExited, DebuggeeExitCode: state.DebuggeeExitCode,
 		ClientDisconnected: state.ClientDisconnected, AdapterDisconnected: state.AdapterDisconnected,

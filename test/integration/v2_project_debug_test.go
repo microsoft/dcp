@@ -795,11 +795,12 @@ func TestV2ProjectProcessDebugSessionsAcrossNamespaces(t *testing.T) {
 }
 
 // Verifies that the ProjectProcess controller publishes service endpoints only after a ready debug session's adapter
-// reports a successful launch, including a noDebug launch whose adapter omits initialized, never for a rejected launch,
-// and withdraws them when that session disconnects, ending the run, or the ProjectProcess is deleted.
-func TestV2ProjectProcessEndpointsFollowLaunchedSession(t *testing.T) {
+// reports a successful launch or attach, including a noDebug launch or an attach whose adapter omits initialized, never
+// for a rejected launch or attach, and withdraws them when that session disconnects, ending the run, or the
+// ProjectProcess is deleted.
+func TestV2ProjectProcessEndpointsFollowStartedSession(t *testing.T) {
 	t.Parallel()
-	for _, ending := range []string{"disconnect", "delete", "uninitialized-launch"} {
+	for _, ending := range []string{"disconnect", "delete", "attach-disconnect", "uninitialized-launch", "uninitialized-attach"} {
 		t.Run(ending, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -819,11 +820,18 @@ func TestV2ProjectProcessEndpointsFollowLaunchedSession(t *testing.T) {
 			sendProjectProtocolRequest(t, connection, `{"seq":1,"type":"request","command":"initialize","arguments":{}}`)
 			readProjectDebugMessage(t, connection)
 			expectedReady := metav1.ConditionFalse
-			if ending != "uninitialized-launch" {
+			startCommand := "launch"
+			expectedReason := "LaunchSucceeded"
+			if ending == "attach-disconnect" || ending == "uninitialized-attach" {
+				startCommand = "attach"
+				expectedReason = "AttachSucceeded"
+			}
+			if ending != "uninitialized-launch" && ending != "uninitialized-attach" {
 				sendProjectProtocolRequest(t, connection, `{"seq":2,"type":"request","command":"reportInitialized","arguments":{}}`)
 				readProjectDebugMessage(t, connection)
 				readProjectDebugMessage(t, connection)
 				expectedReady = metav1.ConditionTrue
+				expectedReason = "DAPInitialized"
 			}
 			waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
 				return current.Status.Phase == apiv2.ProjectPhaseActive && current.Status.Debug != nil && len(current.Status.Debug.Sessions) == 1 &&
@@ -832,23 +840,37 @@ func TestV2ProjectProcessEndpointsFollowLaunchedSession(t *testing.T) {
 			})
 			var endpoints apiv2.ServiceEndpointList
 			require.NoError(t, client.List(ctx, &endpoints, ctrl_client.InNamespace(namespace.Name)))
-			require.Empty(t, endpoints.Items, "endpoints must not be published before launch")
+			require.Empty(t, endpoints.Items, "endpoints must not be published before "+startCommand)
 
-			sendProjectProtocolRequest(t, connection, `{"seq":3,"type":"request","command":"launch","arguments":{"noDebug":true,"_testResponse":"reject"}}`)
+			sendProjectProtocolRequest(t, connection, `{"seq":3,"type":"request","command":"`+startCommand+`","arguments":{"noDebug":true,"_testResponse":"reject"}}`)
 			readProjectDebugMessage(t, connection)
 			waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
-				return current.Status.Debug != nil && len(current.Status.Debug.Sessions) == 1 && current.Status.Debug.Sessions[0].Progress != nil &&
-					current.Status.Debug.Sessions[0].Progress.LaunchRequested && !current.Status.Debug.Sessions[0].Progress.LaunchSucceeded, nil
+				if current.Status.Debug == nil || len(current.Status.Debug.Sessions) != 1 || current.Status.Debug.Sessions[0].Progress == nil {
+					return false, nil
+				}
+				progress := current.Status.Debug.Sessions[0].Progress
+				if startCommand == "attach" {
+					return progress.AttachRequested && !progress.AttachSucceeded && progress.Message != "", nil
+				}
+				return progress.LaunchRequested && !progress.LaunchSucceeded && progress.Message != "", nil
 			})
 			require.NoError(t, client.List(ctx, &endpoints, ctrl_client.InNamespace(namespace.Name)))
-			require.Empty(t, endpoints.Items, "endpoints must not be published after a rejected launch")
+			require.Empty(t, endpoints.Items, "endpoints must not be published after a rejected "+startCommand)
 
-			sendProjectProtocolRequest(t, connection, `{"seq":4,"type":"request","command":"launch","arguments":{"noDebug":true}}`)
+			sendProjectProtocolRequest(t, connection, `{"seq":4,"type":"request","command":"`+startCommand+`","arguments":{"noDebug":true}}`)
 			readProjectDebugMessage(t, connection)
 			require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
 				listErr := client.List(pollCtx, &endpoints, ctrl_client.InNamespace(namespace.Name))
 				return listErr == nil && len(endpoints.Items) == 1, nil
 			}))
+			started := &apiv2.ProjectProcess{}
+			require.NoError(t, client.Get(ctx, project.NamespacedName(), started))
+			startedSession := started.Status.Debug.Sessions[0]
+			require.Equal(t, startCommand == "launch", startedSession.Progress.LaunchSucceeded)
+			require.Equal(t, startCommand == "attach", startedSession.Progress.AttachSucceeded)
+			require.Len(t, startedSession.Conditions, 1)
+			require.Equal(t, metav1.ConditionTrue, startedSession.Conditions[0].Status)
+			require.Equal(t, expectedReason, startedSession.Conditions[0].Reason)
 			endpoint := endpoints.Items[0]
 			require.True(t, metav1.IsControlledBy(&endpoint, prepared))
 			require.Equal(t, prepared.Status.Ports[0].ServiceRef, endpoint.Spec.ServiceRef)

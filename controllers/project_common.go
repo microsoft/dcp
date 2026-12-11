@@ -247,13 +247,15 @@ func prepareProjectValues(
 	return ports, resolvedArgs, resolvedEnv, nil
 }
 
-// projectLaunchedSessionReady reports whether a connected session is ready and its adapter reported a successful launch.
-func projectLaunchedSessionReady(status *apiv2.ProjectCommonStatus) bool {
+// projectStartedSessionReady reports whether a connected session is ready and its adapter reported a successful
+// launch or attach.
+func projectStartedSessionReady(status *apiv2.ProjectCommonStatus) bool {
 	if status.Debug == nil {
 		return false
 	}
 	for _, session := range status.Debug.Sessions {
-		if session.Phase == apiv2.ProjectDebugPhaseRunning && session.Progress != nil && session.Progress.LaunchSucceeded &&
+		if session.Phase == apiv2.ProjectDebugPhaseRunning && session.Progress != nil &&
+			(session.Progress.LaunchSucceeded || session.Progress.AttachSucceeded) &&
 			apimeta.IsStatusConditionTrue(session.Conditions, string(apiv2.ConditionReady)) {
 			return true
 		}
@@ -284,7 +286,7 @@ func projectDebugShutdownInitiated(status *apiv2.ProjectCommonStatus) bool {
 	return false
 }
 
-// syncProjectEndpoints publishes endpoints while a direct application is running or an adapter-launched session is ready.
+// syncProjectEndpoints publishes endpoints while a direct application is running or an adapter-started session is ready.
 func syncProjectEndpoints[Resource apiv2.ProjectObject](
 	ctx context.Context, apiClient ctrl_client.Client, reader ctrl_client.Reader, resource Resource, data *projectData,
 	ports logicalPortDataSource[Resource], requests []logicalPortRequest, ownerUIDField string,
@@ -294,7 +296,7 @@ func syncProjectEndpoints[Resource apiv2.ProjectObject](
 		return noChange
 	}
 	publish := !resource.GetProjectSpec().Stop && resource.GetProjectSpec().ShouldStart() && data.inputsPrepared &&
-		(data.state == projectStateRunning || (data.state == projectStateActive && projectLaunchedSessionReady(resource.GetProjectStatus())))
+		(data.state == projectStateRunning || (data.state == projectStateActive && projectStartedSessionReady(resource.GetProjectStatus())))
 	addressesReady, endpointErr := syncLogicalEndpoints(ctx, apiClient, reader, resource, ports, ownerUIDField,
 		&data.unobservedChildren, publish, mappings...)
 	if endpointErr != nil {
