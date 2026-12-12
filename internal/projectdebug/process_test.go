@@ -42,6 +42,10 @@ func TestProjectDebugProcessFieldOwnership(t *testing.T) {
 	session := &apiv2.ProjectDebugSessionStatus{ID: "session", Phase: apiv2.ProjectDebugPhaseRunning}
 	_, sessionErr := writer.update(ctx, project.NamespacedName(), project.UID, nil, session)
 	require.NoError(t, sessionErr)
+	// A connected session is its group's primary, which history pruning retains after completion.
+	_, progressErr := writer.updateProgress(ctx, project.NamespacedName(), project.UID, session.ID,
+		&apiv2.ProjectDebugSessionProgress{Phase: apiv2.ProjectDebugConnectionConnected, StreamsConnected: true})
+	require.NoError(t, progressErr)
 	unconfirmed, unconfirmedErr := writer.registerProcess(ctx, project.NamespacedName(), project.UID, session.ID, nil)
 	require.NoError(t, unconfirmedErr)
 	require.True(t, unconfirmed.GetProjectStatus().Debug.Sessions[0].ProcessTrackingUnconfirmed)

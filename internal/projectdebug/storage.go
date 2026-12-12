@@ -60,7 +60,15 @@ type projectDebugStorage struct {
 }
 
 // Configure registers debug serving for each Project kind and isolates API-owned status observations.
+// A ParameterCodec that is already configured must use config.ExtraConfig.Scheme to decode debug options.
 func Configure(config *tiltapiserver.Config, ctx context.Context, log logr.Logger) error {
+	if conversionErr := apiv2.RegisterProjectDebugOptionsConversions(config.ExtraConfig.Scheme); conversionErr != nil {
+		return conversionErr
+	}
+	if config.ExtraConfig.ParameterCodec == nil {
+		// The default codec only knows metav1 types, so it cannot decode debug options.
+		config.ExtraConfig.ParameterCodec = runtime.NewParameterCodec(config.ExtraConfig.Scheme)
+	}
 	for _, prototype := range []apiv2.ProjectObject{&apiv2.ProjectProcess{}, &apiv2.ProjectContainer{}} {
 		if configureErr := configureProjectKind(config, ctx, prototype, log); configureErr != nil {
 			return configureErr
@@ -121,7 +129,9 @@ func (storage *projectDebugStorage) New() runtime.Object {
 }
 func (*projectDebugStorage) NamespaceScoped() bool                             { return true }
 func (*projectDebugStorage) ConnectMethods() []string                          { return []string{http.MethodGet} }
-func (*projectDebugStorage) NewConnectOptions() (runtime.Object, bool, string) { return nil, false, "" }
+func (*projectDebugStorage) NewConnectOptions() (runtime.Object, bool, string) {
+	return &apiv2.ProjectDebugOptions{}, false, ""
+}
 
 func (storage *projectDebugStorage) Destroy() {
 	storage.destroy.Do(func() {
@@ -135,8 +145,16 @@ func (storage *projectDebugStorage) Destroy() {
 }
 
 func (storage *projectDebugStorage) Connect(
-	ctx context.Context, name string, _ runtime.Object, responder rest.Responder,
+	ctx context.Context, name string, options runtime.Object, responder rest.Responder,
 ) (http.Handler, error) {
+	debugOptions, validOptions := options.(*apiv2.ProjectDebugOptions)
+	if !validOptions {
+		return nil, apierrors.NewInternalError(fmt.Errorf("unexpected debug options type %T", options))
+	}
+	if optionsErr := debugOptions.Validate(); optionsErr != nil {
+		return nil, apierrors.NewBadRequest(optionsErr.Error())
+	}
+	clientSessionID := debugOptions.ClientSessionID
 	parent, getErr := storage.parent.Get(ctx, name, &metav1.GetOptions{})
 	if getErr != nil {
 		return nil, getErr
@@ -145,8 +163,13 @@ func (storage *projectDebugStorage) Connect(
 	if admissionErr := debugProjectAdmission(project); admissionErr != nil {
 		return nil, admissionErr
 	}
+	// Client session groups distinguish independent sessions that share one adapter instance; other transports give every
+	// stream its own adapter.
+	if clientSessionID != "" && project.GetDebugAdapter().EffectiveMode() != apiv2.DebugAdapterModeTCPConnect {
+		return nil, apierrors.NewBadRequest("clientSessionID requires a tcp-connect debug adapter, whose sessions share one adapter instance")
+	}
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		storage.serve(writer, request, project, responder)
+		storage.serve(writer, request, project, clientSessionID, responder)
 	}), nil
 }
 
@@ -211,8 +234,8 @@ func exitedRunRetainsSessions(project apiv2.ProjectObject) bool {
 }
 
 // validateDebugProjectSnapshot rejects a Project that cannot serve the session; an exited run admits only established
-// sessions that it retains.
-func validateDebugProjectSnapshot(selected, current apiv2.ProjectObject, established bool) error {
+// sessions that it retains, and a client session group whose primary ended admits only its established sessions.
+func validateDebugProjectSnapshot(selected, current apiv2.ProjectObject, clientSessionID string, established bool) error {
 	resource := current.GetGroupVersionResource().GroupResource()
 	if current.GetUID() != selected.GetUID() {
 		return apierrors.NewConflict(resource, current.GetName(), fmt.Errorf("project identity changed"))
@@ -226,6 +249,10 @@ func validateDebugProjectSnapshot(selected, current apiv2.ProjectObject, establi
 	// The run has ended and cannot be resumed.
 	if current.GetProjectStatus().Phase == apiv2.ProjectPhaseExited && !(established && exitedRunRetainsSessions(current)) {
 		return apierrors.NewConflict(resource, current.GetName(), fmt.Errorf("project run has exited"))
+	}
+	// Client session groups are one-shot, like runs; the default group ends only with its run.
+	if !established && clientSessionEnded(current.GetProjectStatus().Debug, clientSessionID) {
+		return clientSessionEndedError(current, clientSessionID)
 	}
 	selectedContainer, selectedIsContainer := selected.(*apiv2.ProjectContainer)
 	currentContainer, currentIsContainer := current.(*apiv2.ProjectContainer)
@@ -246,8 +273,8 @@ func validateDebugProjectSnapshot(selected, current apiv2.ProjectObject, establi
 // monitor watches the parent for prerequisite changes and cancellation for the entire debug request.
 // established reports whether the client stream has been upgraded; only established sessions may outlive the run.
 func (storage *projectDebugStorage) monitor(
-	ctx context.Context, selected apiv2.ProjectObject, ready chan<- apiv2.ProjectObject, established *atomic.Bool,
-	cancel context.CancelCauseFunc,
+	ctx context.Context, selected apiv2.ProjectObject, clientSessionID string, ready chan<- apiv2.ProjectObject,
+	established *atomic.Bool, cancel context.CancelCauseFunc,
 ) {
 	namespaceSource, supportsWatch := storage.namespaces.(rest.Watcher)
 	if !supportsWatch {
@@ -317,7 +344,7 @@ func (storage *projectDebugStorage) monitor(
 				cancel(errors.Join(dap.ErrShutdownRequested, fmt.Errorf("project was deleted")))
 				return
 			}
-			if validationErr := validateDebugProjectSnapshot(selected, snapshot, established.Load()); validationErr != nil {
+			if validationErr := validateDebugProjectSnapshot(selected, snapshot, clientSessionID, established.Load()); validationErr != nil {
 				if apierrors.IsForbidden(validationErr) || snapshot.GetProjectStatus().Phase == apiv2.ProjectPhaseExited {
 					validationErr = errors.Join(dap.ErrShutdownRequested, validationErr)
 				}
@@ -381,7 +408,9 @@ func (storage *projectDebugStorage) monitor(
 	}
 }
 
-func (storage *projectDebugStorage) serve(writer http.ResponseWriter, request *http.Request, project apiv2.ProjectObject, responder rest.Responder) {
+func (storage *projectDebugStorage) serve(
+	writer http.ResponseWriter, request *http.Request, project apiv2.ProjectObject, clientSessionID string, responder rest.Responder,
+) {
 	if !storage.secureTokenConfigured && storage.debugSessionToken == "" {
 		responder.Error(apierrors.NewForbidden(project.GetGroupVersionResource().GroupResource(), project.GetName(),
 			fmt.Errorf("debug requires DCP_SECURE_TOKEN or DCP_DEBUG_SESSION_TOKEN configuration")))
@@ -418,7 +447,7 @@ func (storage *projectDebugStorage) serve(writer http.ResponseWriter, request *h
 		responder.Error(idErr)
 		return
 	}
-	session := &apiv2.ProjectDebugSessionStatus{ID: string(sessionID), Phase: apiv2.ProjectDebugPhasePending}
+	session := &apiv2.ProjectDebugSessionStatus{ID: string(sessionID), ClientSessionID: clientSessionID, Phase: apiv2.ProjectDebugPhasePending}
 	if _, publishErr := storage.runtime.writer.update(ctx, project.NamespacedName(), project.GetUID(), nil, session); publishErr != nil {
 		responder.Error(publishErr)
 		return
@@ -440,7 +469,7 @@ func (storage *projectDebugStorage) serve(writer http.ResponseWriter, request *h
 	monitorDone := make(chan struct{})
 	go func() {
 		defer close(monitorDone)
-		storage.monitor(ctx, project, ready, &established, cancel)
+		storage.monitor(ctx, project, clientSessionID, ready, &established, cancel)
 	}()
 	defer func() { cancel(nil); <-monitorDone }()
 	var prepared apiv2.ProjectObject

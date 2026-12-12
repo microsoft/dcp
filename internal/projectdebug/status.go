@@ -132,6 +132,10 @@ func (writer *projectDebugStatusWriter) update(
 			((executionSnapshot != nil && executionIndex < 0) || (sessionSnapshot != nil && sessionIndex < 0)) {
 			return apierrors.NewForbidden(project.GetGroupVersionResource().GroupResource(), name.Name, fmt.Errorf("cannot add debug entries to a stopping or deleting project"))
 		}
+		// Rejecting here, rather than after the session is recorded, keeps rejected streams out of the retained history.
+		if sessionSnapshot != nil && sessionIndex < 0 && clientSessionEnded(debug, sessionSnapshot.ClientSessionID) {
+			return clientSessionEndedError(project, sessionSnapshot.ClientSessionID)
+		}
 		if executionSnapshot != nil {
 			if executionIndex < 0 {
 				debug.Executions = append(debug.Executions, *executionSnapshot.DeepCopy())
@@ -169,7 +173,57 @@ func (writer *projectDebugStatusWriter) update(
 				debug.Sessions[sessionIndex] = *nextSession
 			}
 		}
+		pruneDebugHistory(debug)
 		return nil
+	})
+}
+
+// clientSessionEnded reports whether a named client session group's primary has ended; the default group ends only
+// with its run.
+func clientSessionEnded(debug *apiv2.ProjectDebugStatus, clientSessionID string) bool {
+	if clientSessionID == "" {
+		return false
+	}
+	primary := debug.GroupPrimary(clientSessionID)
+	return primary != nil && (primary.Phase == apiv2.ProjectDebugPhaseExited || primary.Phase == apiv2.ProjectDebugPhaseFailed)
+}
+
+func clientSessionEndedError(project apiv2.ProjectObject, clientSessionID string) error {
+	return apierrors.NewConflict(project.GetGroupVersionResource().GroupResource(), project.GetName(),
+		fmt.Errorf("debug session %q has ended", clientSessionID))
+}
+
+// pruneDebugHistory bounds finished history. It removes sessions that ended successfully unless they are the primary
+// of their client session group or were ended by DCP-initiated shutdown, and removes successfully finished executions
+// that are not a container's primary adapter, report neither a failed launch nor unconfirmed descendant cleanup, and that
+// no remaining session references. Executions are kept while a session is still acquiring its adapter, because it may yet
+// reference an execution that has already finished.
+func pruneDebugHistory(debug *apiv2.ProjectDebugStatus) {
+	retained := make(map[string]bool, len(debug.Sessions))
+	for index := range debug.Sessions {
+		session := &debug.Sessions[index]
+		retained[session.ID] = session.Phase != apiv2.ProjectDebugPhaseExited ||
+			debug.GroupPrimary(session.ClientSessionID) == session ||
+			// Controllers distinguish a requested stop from a run's natural end by DCP-initiated session shutdown.
+			(session.Progress != nil && session.Progress.ResourceTerminating)
+	}
+	debug.Sessions = slices.DeleteFunc(debug.Sessions, func(session apiv2.ProjectDebugSessionStatus) bool { return !retained[session.ID] })
+	referenced := make(map[string]bool, len(debug.Sessions))
+	for _, session := range debug.Sessions {
+		if session.Phase == apiv2.ProjectDebugPhasePending && session.ExecutionID == "" {
+			return
+		}
+		referenced[session.ExecutionID] = true
+	}
+	debug.Executions = slices.DeleteFunc(debug.Executions, func(execution apiv2.ProjectDebugExecutionStatus) bool {
+		if execution.Phase != apiv2.ProjectDebugPhaseExited || execution.Primary || referenced[execution.ID] {
+			return false
+		}
+		// A container adapter that exited during failed setup stays Exited, because its termination is confirmed, but
+		// no session references it; it is kept like a failure, as is a cleanup warning.
+		ready := apimeta.FindStatusCondition(execution.Conditions, string(apiv2.ConditionReady))
+		return ready == nil || (ready.Reason != string(apiv2.PhysicalProcessReasonLaunchFailed) &&
+			ready.Reason != string(apiv2.PhysicalProcessReasonDescendantCleanupUnconfirmed))
 	})
 }
 

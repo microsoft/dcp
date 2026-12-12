@@ -62,7 +62,9 @@ func TestProjectDebugReleasePreservesDescendantCleanupWarning(t *testing.T) {
 	require.NoError(t, replacementTransport.Close())
 	require.NoError(t, releaseReplacement())
 	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
-	require.Len(t, project.GetProjectStatus().Debug.Executions, 2)
+	// The cleanly exited replacement, referenced by no session, is pruned; the cleanup warning is retained.
+	require.Len(t, project.GetProjectStatus().Debug.Executions, 1)
+	require.Equal(t, execution.status.ID, project.GetProjectStatus().Debug.Executions[0].ID)
 	require.Equal(t, "DescendantCleanupUnconfirmed", project.GetProjectStatus().Debug.Executions[0].Conditions[0].Reason)
 }
 

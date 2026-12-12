@@ -760,6 +760,122 @@ func TestProjectDebugServingAdmission(t *testing.T) {
 	}
 }
 
+// Verifies that projectDebugStorage records the client session ID, rejects an invalid ID before publishing a session or
+// launching an adapter, and rejects a new stream for a client session group whose primary ended without recording it,
+// while other groups, including the default group, keep sharing the tcp-connect adapter.
+func TestProjectDebugServingClientSessionGroups(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	apiClient, config, executor := startDebugServingTest(t, ctx)
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
+	for _, invalid := range []string{"", "tab one", strings.Repeat("x", apiv2.MaxClientSessionIDLength+1)} {
+		connection, connectErr := connectDebugServing(ctx, config, project, invalid)
+		if connection != nil {
+			_ = connection.Close()
+		}
+		require.Error(t, connectErr, "client session ID %q must be rejected", invalid)
+	}
+	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+	require.Nil(t, project.Status.Debug)
+	require.Empty(t, executor.FindAll([]string{"test-adapter"}, "", nil))
+	requireSharedAdapter := func() {
+		t.Helper()
+		require.Len(t, executor.FindAll([]string{"test-adapter"}, "", nil), 1)
+	}
+	currentDebug := func() *apiv2.ProjectDebugStatus {
+		t.Helper()
+		current := &apiv2.ProjectProcess{}
+		require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), current))
+		return current.Status.Debug
+	}
+	waitGroupPrimary := func(clientSessionID string, ended bool) *apiv2.ProjectDebugSessionStatus {
+		t.Helper()
+		var primary *apiv2.ProjectDebugSessionStatus
+		require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
+			current := &apiv2.ProjectProcess{}
+			if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {
+				return false, getErr
+			}
+			primary = current.Status.Debug.GroupPrimary(clientSessionID)
+			return primary != nil && ended == clientSessionEnded(current.Status.Debug, clientSessionID), nil
+		}))
+		return primary
+	}
+
+	tab := strings.Repeat("t", apiv2.MaxClientSessionIDLength-5) + "-1._A"
+	first, firstErr := connectDebugServing(ctx, config, project, tab)
+	require.NoError(t, firstErr)
+	require.Equal(t, tab, waitGroupPrimary(tab, false).ClientSessionID)
+	other, otherErr := connectDebugServing(ctx, config, project, "tab-2")
+	require.NoError(t, otherErr)
+	defer other.Close()
+	exchangeDebugBytes(t, ctx, other)
+	requireSharedAdapter()
+
+	closeDebugServing(t, first)
+	waitGroupPrimary(tab, true)
+	sessions := len(currentDebug().Sessions)
+	ended, endedErr := connectDebugServing(ctx, config, project, tab)
+	if ended != nil {
+		_ = ended.Close()
+	}
+	require.ErrorContains(t, endedErr, "has ended", "a client session group whose primary ended must not admit new streams")
+	require.Len(t, currentDebug().Sessions, sessions, "a rejected stream must not be recorded")
+
+	exchangeDebugBytes(t, ctx, other)
+	unnamed, unnamedErr := connectDebugServing(ctx, config, project)
+	require.NoError(t, unnamedErr)
+	defer unnamed.Close()
+	exchangeDebugBytes(t, ctx, unnamed)
+	require.Empty(t, waitGroupPrimary("", false).ClientSessionID)
+	requireSharedAdapter()
+}
+
+// Verifies that projectDebugStorage rejects a client session ID for every adapter mode other than tcp-connect, on both
+// Project kinds, without recording a session or launching or starting an adapter, while default-group streams are admitted.
+func TestProjectDebugServingRejectsClientSessionIDWithoutSharedAdapter(t *testing.T) {
+	for _, testCase := range []struct {
+		name      string
+		container bool
+		mode      apiv2.DebugAdapterMode
+		command   string
+	}{
+		{"process-stdio", false, apiv2.DebugAdapterModeStdio, "stdio"},
+		{"process-tcp-callback", false, apiv2.DebugAdapterModeTCPCallback, "callback"},
+		{"container-stdio", true, apiv2.DebugAdapterModeStdio, "stdio"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			ctx, cancel := testutil.GetTestContext(t, time.Minute)
+			defer cancel()
+			containerExec := &containerAdapterExecutor{created: true}
+			apiClient, config, executor := startDebugServingTest(t, ctx,
+				func(string) (containerAdapterRuntime, error) { return containerExec, nil })
+			var project apiv2.ProjectObject
+			if testCase.container {
+				project = createDebugServingContainerProject(t, ctx, apiClient, testCase.mode, testCase.command)
+			} else {
+				project = createDebugServingProject(t, ctx, apiClient, testCase.mode, testCase.command)
+			}
+			connection, connectErr := connectDebugServing(ctx, config, project, "tab-1")
+			if connection != nil {
+				_ = connection.Close()
+			}
+			require.ErrorContains(t, connectErr, "clientSessionID requires a tcp-connect debug adapter")
+			current := project.DeepCopyObject().(apiv2.ProjectObject)
+			require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), current))
+			require.Nil(t, current.GetProjectStatus().Debug)
+			require.Empty(t, executor.FindAll([]string{"test-adapter"}, "", nil))
+			require.Empty(t, containerExec.attachedStarts())
+
+			unnamed, unnamedErr := connectDebugServing(ctx, config, project)
+			require.NoError(t, unnamedErr)
+			defer unnamed.Close()
+			exchangeDebugBytes(t, ctx, unnamed)
+			closeDebugServing(t, unnamed)
+		})
+	}
+}
+
 // Verifies that server-lifetime cancellation closes upgraded sockets and stops adapter processes,
 // rather than relying on HTTP shutdown to close hijacked connections.
 func TestProjectDebugServingServerShutdown(t *testing.T) {
@@ -1111,12 +1227,16 @@ func readyDebugServingStatus(generation int64) apiv2.ProjectCommonStatus {
 		Status: metav1.ConditionTrue, Reason: string(apiv2.ProjectReasonPrepared), ObservedGeneration: generation, LastTransitionTime: metav1.Now()}}}
 }
 
-func connectDebugServing(ctx context.Context, config *clientrest.Config, project apiv2.ProjectObject) (*websocket.Conn, error) {
+// connectDebugServing opens a debug stream, naming the optional client session group.
+func connectDebugServing(ctx context.Context, config *clientrest.Config, project apiv2.ProjectObject, clientSessionID ...string) (*websocket.Conn, error) {
 	transport, holder, transportErr := clientwebsocket.RoundTripperFor(config)
 	if transportErr != nil {
 		return nil, transportErr
 	}
 	location := config.Host + "/apis/" + apiv2.GroupVersion.String() + "/namespaces/" + project.GetNamespace() + "/" + project.GetGroupVersionResource().Resource + "/" + project.GetName() + "/debug"
+	if len(clientSessionID) != 0 {
+		location += "?" + url.Values{"clientSessionID": clientSessionID}.Encode()
+	}
 	request, requestErr := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
 	if requestErr != nil {
 		return nil, requestErr

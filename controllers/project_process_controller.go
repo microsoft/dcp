@@ -475,7 +475,9 @@ func handleProjectProcessReady(
 	ctx context.Context, reconciler *ProjectProcessReconciler, resource *apiv2.ProjectProcess,
 	_ projectState, data *projectProcessData, log logr.Logger,
 ) objectChange {
-	if mainSession := projectProcessMainSession(&resource.Status.ProjectCommonStatus); mainSession != nil &&
+	// The main session is the default client session group's primary. Like the primary adapter of a container Project,
+	// its end ends an adapter-mode run; sessions that name a client session group do not end the run.
+	if mainSession := resource.Status.Debug.GroupPrimary(""); mainSession != nil &&
 		(mainSession.Phase == apiv2.ProjectDebugPhaseExited || mainSession.Phase == apiv2.ProjectDebugPhaseFailed) &&
 		!(resource.Spec.Stop && mainSession.Progress != nil && mainSession.Progress.ResourceTerminating) {
 		data.state, data.reason, data.message = projectStateExited, apiv2.ProjectReasonCompleted, "The main debug session has ended."
@@ -487,21 +489,6 @@ func handleProjectProcessReady(
 		data.state, data.message = projectStateActive, "Project has active debug sessions."
 	}
 	return reconciler.syncProjectEndpoints(ctx, resource, data, log)
-}
-
-// projectProcessMainSession returns the earliest-created debug session that connected its adapter transport.
-// Its end ends an adapter-mode run, like the primary adapter of a container Project; sessions that fail setup do not start a run.
-func projectProcessMainSession(status *apiv2.ProjectCommonStatus) *apiv2.ProjectDebugSessionStatus {
-	if status.Debug == nil {
-		return nil
-	}
-	for sessionIndex := range status.Debug.Sessions {
-		session := &status.Debug.Sessions[sessionIndex]
-		if session.Progress != nil && session.Progress.StreamsConnected {
-			return session
-		}
-	}
-	return nil
 }
 
 // handleProjectProcessStopping waits for active debug sessions to end and then forwards stop to any owned physical process.
@@ -520,7 +507,7 @@ func handleProjectProcessStopping(
 		if resource.Status.Debug != nil && len(resource.Status.Debug.Sessions) > 0 {
 			message = "Debug sessions ended after stop was requested."
 		}
-		if mainSession := projectProcessMainSession(&resource.Status.ProjectCommonStatus); mainSession != nil && !mainSession.FinishedAt.IsZero() {
+		if mainSession := resource.Status.Debug.GroupPrimary(""); mainSession != nil && !mainSession.FinishedAt.IsZero() {
 			data.finishedAt = mainSession.FinishedAt
 		}
 		data.state, data.message = projectStateStopped, message
