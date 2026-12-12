@@ -128,7 +128,7 @@ func TestProjectDebugMonitorUsesWatchSnapshots(t *testing.T) {
 			selected := project.DeepCopy()
 			go func() {
 				defer close(done)
-				storage.monitor(lifetime, selected, ready, &established, cancelMonitor)
+				storage.monitor(lifetime, selected, "", ready, &established, cancelMonitor)
 			}()
 			t.Cleanup(func() { cancelMonitor(nil); <-done })
 			if scenario == "deleted-during-subscription" {

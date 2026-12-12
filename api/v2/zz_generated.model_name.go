@@ -536,6 +536,16 @@ func (in ProjectDebugExecutionStatus) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectDebugOptions) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectDebugOptions"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectDebugOptionsList) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectDebugOptionsList"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ProjectDebugProcessObservation) OpenAPIModelName() string {
 	return "github.com/microsoft/dcp/api/v2.ProjectDebugProcessObservation"
 }

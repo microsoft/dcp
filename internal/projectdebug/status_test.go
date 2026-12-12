@@ -18,6 +18,7 @@ import (
 	"github.com/tilt-dev/tilt-apiserver/pkg/server/builder"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	kubeserverfilters "k8s.io/apiserver/pkg/server/filters"
@@ -59,6 +60,8 @@ func startProjectDebugStatusServer(
 	require.NoError(t, configErr)
 	config.GenericConfig.LongRunningFunc = kubeserverfilters.BasicLongRunningRequestCheck(
 		sets.NewString("watch"), sets.NewString(apiv2.DebugSubresourceName))
+	require.NoError(t, apiv2.RegisterProjectDebugOptionsConversions(config.ExtraConfig.Scheme))
+	config.ExtraConfig.ParameterCodec = runtime.NewParameterCodec(config.ExtraConfig.Scheme)
 	writers := []*projectDebugStatusWriter{{prototype: &apiv2.ProjectProcess{}}, {prototype: &apiv2.ProjectContainer{}}}
 	for _, writer := range writers {
 		gvr := writer.prototype.GetGroupVersionResource()
@@ -283,4 +286,79 @@ func TestProjectDebugStatusDeletionAndReplacement(t *testing.T) {
 	require.True(t, apierrors.IsConflict(staleErr), "%v", staleErr)
 	require.NoError(t, apiClient.Get(ctx, replacement.NamespacedName(), replacement))
 	require.Nil(t, replacement.GetProjectStatus().Debug)
+}
+
+// Verifies that pruneDebugHistory removes successfully finished sessions, including those holding reported processes,
+// and successfully finished executions no remaining session references, while keeping active and failed sessions, each
+// client session group's primary, sessions ended by DCP-initiated shutdown, failed, primary and referenced executions,
+// exited executions reporting a failed launch or unconfirmed descendant cleanup, and every execution while a session may
+// still reference one it is acquiring.
+func TestProjectDebugHistoryPruning(t *testing.T) {
+	t.Parallel()
+	connected := &apiv2.ProjectDebugSessionProgress{Phase: apiv2.ProjectDebugConnectionDisconnected, StreamsConnected: true}
+	pid := int64(1234)
+	tracked := apiv2.ProjectDebugProcessStatus{ID: "tracked", PID: &pid, IdentityTimestamp: metav1.NowMicro(),
+		Observation: apiv2.ProjectDebugProcessObservation{Phase: apiv2.ProjectDebugProcessRunning}}
+	untracked := apiv2.ProjectDebugProcessStatus{ID: "untracked", PID: &pid, ContainerID: "container",
+		Observation: apiv2.ProjectDebugProcessObservation{Phase: apiv2.ProjectDebugProcessUnknown}}
+	exited, failed, running := apiv2.ProjectDebugPhaseExited, apiv2.ProjectDebugPhaseFailed, apiv2.ProjectDebugPhaseRunning
+	debug := &apiv2.ProjectDebugStatus{
+		Sessions: []apiv2.ProjectDebugSessionStatus{
+			{ID: "never-connected", Phase: exited, ExecutionID: "setup"},
+			{ID: "main", Phase: exited, Progress: connected, ExecutionID: "main"},
+			{ID: "child", Phase: exited, Progress: connected, ExecutionID: "shared"},
+			{ID: "failed", Phase: failed, Progress: connected, ExecutionID: "failed-session"},
+			{ID: "running", Phase: running, Progress: connected, ExecutionID: "shared"},
+			{ID: "tab-primary", ClientSessionID: "tab", Phase: exited, Progress: connected},
+			{ID: "tab-child", ClientSessionID: "tab", Phase: exited, Progress: connected, ExecutionID: "tab"},
+			{ID: "target", Phase: exited, Progress: connected, ExecutionID: "target",
+				Processes: []apiv2.ProjectDebugProcessStatus{tracked}},
+			{ID: "untracked-target", Phase: exited, Progress: connected, ExecutionID: "container-primary",
+				Processes: []apiv2.ProjectDebugProcessStatus{untracked}},
+			{ID: "failed-execution", Phase: exited, Progress: connected, ExecutionID: "failed"},
+			{ID: "stopped", Phase: exited, Progress: &apiv2.ProjectDebugSessionProgress{
+				Phase: apiv2.ProjectDebugConnectionDisconnected, StreamsConnected: true, ResourceTerminating: true}},
+		},
+		Executions: []apiv2.ProjectDebugExecutionStatus{
+			{ID: "setup", Phase: exited}, {ID: "main", Phase: exited}, {ID: "shared", Phase: exited},
+			{ID: "failed-session", Phase: exited}, {ID: "tab", Phase: exited}, {ID: "target", Phase: exited},
+			{ID: "container-primary", Phase: exited, Primary: true}, {ID: "failed", Phase: failed}, {ID: "unreferenced", Phase: exited},
+			{ID: "descendants", Phase: exited, Conditions: []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: metav1.ConditionFalse,
+				Reason: string(apiv2.PhysicalProcessReasonDescendantCleanupUnconfirmed)}}},
+			{ID: "exited-launch-failure", Phase: exited, Conditions: []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: metav1.ConditionFalse,
+				Reason: string(apiv2.PhysicalProcessReasonLaunchFailed)}}},
+		},
+	}
+	sessionIDs := func() []string {
+		ids := make([]string, 0, len(debug.Sessions))
+		for _, session := range debug.Sessions {
+			ids = append(ids, session.ID)
+		}
+		return ids
+	}
+	executionIDs := func() []string {
+		ids := make([]string, 0, len(debug.Executions))
+		for _, execution := range debug.Executions {
+			ids = append(ids, execution.ID)
+		}
+		return ids
+	}
+
+	pruneDebugHistory(debug)
+	require.Equal(t, []string{"main", "failed", "running", "tab-primary", "stopped"}, sessionIDs())
+	require.Equal(t, []string{"main", "shared", "failed-session", "container-primary", "failed", "descendants", "exited-launch-failure"}, executionIDs())
+
+	// An adapter can finish before the session acquiring it records its execution ID.
+	debug.Sessions = append(debug.Sessions, apiv2.ProjectDebugSessionStatus{ID: "acquiring", Phase: apiv2.ProjectDebugPhasePending})
+	debug.Executions = append(debug.Executions, apiv2.ProjectDebugExecutionStatus{ID: "finished-early", Phase: exited})
+	pruneDebugHistory(debug)
+	require.Equal(t, []string{"main", "shared", "failed-session", "container-primary", "failed", "descendants", "exited-launch-failure", "finished-early"}, executionIDs())
+	acquiring := &debug.Sessions[len(debug.Sessions)-1]
+	acquiring.ExecutionID, acquiring.Phase = "finished-early", running
+	pruneDebugHistory(debug)
+	require.Equal(t, []string{"main", "shared", "failed-session", "container-primary", "failed", "descendants", "exited-launch-failure", "finished-early"}, executionIDs())
+	acquiring.Phase = exited
+	pruneDebugHistory(debug)
+	require.Equal(t, []string{"main", "failed", "running", "tab-primary", "stopped"}, sessionIDs())
+	require.Equal(t, []string{"main", "shared", "failed-session", "container-primary", "failed", "descendants", "exited-launch-failure"}, executionIDs())
 }

@@ -8,11 +8,14 @@ package v2
 import (
 	"context"
 	"io/fs"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	"github.com/microsoft/dcp/pkg/commonapi"
@@ -197,4 +200,48 @@ func TestProjectContainerDebugAdapterImmutability(t *testing.T) {
 	directoryChanged := project.DeepCopy()
 	directoryChanged.Spec.DebugAdapter.ContainerDirectory = "/custom"
 	require.NotEmpty(t, directoryChanged.ValidateUpdate(context.Background(), project))
+}
+
+// Verifies that ProjectDebugOptions decodes an optional single clientSessionID query parameter and validates its length
+// and character set.
+func TestProjectDebugOptionsClientSessionID(t *testing.T) {
+	t.Parallel()
+	scheme := runtime.NewScheme()
+	require.NoError(t, AddToScheme(scheme))
+	codec := runtime.NewParameterCodec(scheme)
+	for _, testCase := range []struct {
+		name     string
+		query    url.Values
+		expected string
+		decode   bool
+		valid    bool
+	}{
+		{name: "omitted", query: url.Values{}, decode: true, valid: true},
+		{name: "guid", query: url.Values{"clientSessionID": {"0F8fad5b-d9cb-469f-a165-70867728950e"}},
+			expected: "0F8fad5b-d9cb-469f-a165-70867728950e", decode: true, valid: true},
+		{name: "maximum length", query: url.Values{"clientSessionID": {strings.Repeat("a", MaxClientSessionIDLength-3) + "._-"}},
+			expected: strings.Repeat("a", MaxClientSessionIDLength-3) + "._-", decode: true, valid: true},
+		{name: "empty", query: url.Values{"clientSessionID": {""}}},
+		{name: "repeated", query: url.Values{"clientSessionID": {"a", "b"}}},
+		{name: "too long", query: url.Values{"clientSessionID": {strings.Repeat("a", MaxClientSessionIDLength+1)}},
+			expected: strings.Repeat("a", MaxClientSessionIDLength+1), decode: true},
+		{name: "whitespace", query: url.Values{"clientSessionID": {"tab 1"}}, expected: "tab 1", decode: true},
+		{name: "separator", query: url.Values{"clientSessionID": {"tab/1"}}, expected: "tab/1", decode: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			options := &ProjectDebugOptions{}
+			decodeErr := codec.DecodeParameters(testCase.query, GroupVersion, options)
+			if !testCase.decode {
+				require.Error(t, decodeErr)
+				return
+			}
+			require.NoError(t, decodeErr)
+			require.Equal(t, testCase.expected, options.ClientSessionID)
+			if testCase.valid {
+				require.NoError(t, options.Validate())
+			} else {
+				require.Error(t, options.Validate())
+			}
+		})
+	}
 }

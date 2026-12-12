@@ -218,7 +218,7 @@ func (execution *projectDebugExecution) stopExecution() error {
 		}
 		if errors.Is(stopErr, process.ErrIncompleteProcessTree) {
 			execution.status.Phase = apiv2.ProjectDebugPhaseExited
-			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("DescendantCleanupUnconfirmed",
+			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition(string(apiv2.PhysicalProcessReasonDescendantCleanupUnconfirmed),
 				fmt.Sprintf("The adapter root exited, but descendant cleanup could not be confirmed: %v", stopErr),
 				false, execution.generation))
 			publishCompletion = true
@@ -281,7 +281,7 @@ func (runtime *projectDebugRuntime) launch(
 		if execution.handle.Pid > 0 && !process.IsProcessGoneErr(runtime.executor.CheckProcessRunning(execution.handle)) {
 			execution.status.FinishedAt = metav1.MicroTime{}
 		}
-		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("LaunchFailed", launchErr.Error(), false, project.GetGeneration()))
+		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition(string(apiv2.PhysicalProcessReasonLaunchFailed), launchErr.Error(), false, project.GetGeneration()))
 		publishErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil)
 		execution.statusMu.Unlock()
 		if execution.handle.Pid > 0 {
@@ -447,7 +447,7 @@ func (runtime *projectDebugRuntime) launchContainer(
 		if !started {
 			execution.status.FinishedAt = metav1.NowMicro()
 		}
-		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("LaunchFailed", launchErr.Error(), false, project.GetGeneration()))
+		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition(string(apiv2.PhysicalProcessReasonLaunchFailed), launchErr.Error(), false, project.GetGeneration()))
 		publishErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil)
 		execution.statusMu.Unlock()
 		if started {

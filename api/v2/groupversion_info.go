@@ -54,5 +54,6 @@ var (
 	AdditionalTypes = []apiserver_resource.Object{
 		&ResourceLogOptions{},
 		&ResourceLogResponse{},
+		&ProjectDebugOptions{},
 	}
 )

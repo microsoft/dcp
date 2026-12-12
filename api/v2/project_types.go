@@ -50,7 +50,8 @@ const (
 	// ProjectReasonApplicationRunning indicates that a directly launched application is running.
 	ProjectReasonApplicationRunning ConditionReason = "ApplicationRunning"
 	// ProjectReasonCompleted indicates that the run has ended: the directly launched application or the
-	// container's primary adapter exited, or the main debug session of an adapter-mode ProjectProcess ended.
+	// container's primary adapter exited, or the main debug session (the primary of the default client session group)
+	// of an adapter-mode ProjectProcess ended.
 	// Runs are one-shot; recreate the Project to run again.
 	ProjectReasonCompleted ConditionReason = "Completed"
 	// ProjectReasonDebugSessionsActive indicates that the prepared context has active debug sessions.
@@ -282,7 +283,11 @@ const (
 )
 
 // ProjectDebugStatus reports adapter executions and sessions independently of application status.
-// Entries are retained until Project deletion; active provider references are not reconstructed from this history.
+// Finished history is bounded: a session that ended successfully is removed unless it is the primary of its client
+// session group or was ended by DCP-initiated shutdown, along with its reported processes, and an execution that finished
+// successfully is removed once no remaining session references it, unless it is a container's primary adapter or reports
+// a failed launch or unconfirmed descendant cleanup. Other entries are retained until Project deletion. Active provider
+// references are not reconstructed from this history.
 // +k8s:openapi-gen=true
 type ProjectDebugStatus struct {
 	// Executions contains DCP-owned adapter process and shared provider observations.
@@ -293,6 +298,21 @@ type ProjectDebugStatus struct {
 	// +listType=map
 	// +listMapKey=id
 	Sessions []ProjectDebugSessionStatus `json:"sessions,omitempty"`
+}
+
+// GroupPrimary returns the earliest-created session of a client session group whose client and adapter streams
+// connected, or nil if none has; sessions that fail setup do not become a primary.
+func (status *ProjectDebugStatus) GroupPrimary(clientSessionID string) *ProjectDebugSessionStatus {
+	if status == nil {
+		return nil
+	}
+	for index := range status.Sessions {
+		session := &status.Sessions[index]
+		if session.ClientSessionID == clientSessionID && session.Progress != nil && session.Progress.StreamsConnected {
+			return session
+		}
+	}
+	return nil
 }
 
 // ProjectDebugExecutionStatus reports a host adapter process or attached container execution.
@@ -326,6 +346,9 @@ type ProjectDebugExecutionStatus struct {
 type ProjectDebugSessionStatus struct {
 	// ID identifies this stream independently of other sessions using the same adapter provider.
 	ID string `json:"id"`
+	// ClientSessionID is the client-provided logical debug session that this stream belongs to; empty for the default
+	// group. The group's primary is its earliest-created stream whose client and adapter streams connected.
+	ClientSessionID string `json:"clientSessionID,omitempty"`
 	// ExecutionID references an entry in debug.executions when DCP owns its adapter process.
 	ExecutionID string `json:"executionID,omitempty"`
 	// Progress reports bridge-owned connection state and established DAP milestones.

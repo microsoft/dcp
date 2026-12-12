@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"net"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -76,4 +77,35 @@ func TestDAPModeRequestOutcomes(t *testing.T) {
 	event, eventErr := dap.ReadMessage(reader)
 	require.NoError(t, eventErr)
 	require.JSONEq(t, `"terminated"`, string(event["event"]))
+}
+
+// Verifies that serveDAPListener serves concurrent connections independently, ending each after its own disconnect.
+func TestDAPListenerServesConcurrentSessions(t *testing.T) {
+	t.Parallel()
+	listener, listenErr := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, listenErr)
+	served := make(chan error, 1)
+	go func() { served <- serveDAPListener(listener) }()
+	first, firstErr := net.Dial("tcp", listener.Addr().String())
+	require.NoError(t, firstErr)
+	defer first.Close()
+	second, secondErr := net.Dial("tcp", listener.Addr().String())
+	require.NoError(t, secondErr)
+	defer second.Close()
+	for index, connection := range []net.Conn{first, second} {
+		require.NoError(t, dap.WriteMessage(connection, dap.Message{
+			"seq": json.RawMessage("1"), "type": json.RawMessage(`"request"`), "command": json.RawMessage(`"disconnect"`),
+		}))
+		reader := bufio.NewReader(connection)
+		response, responseErr := dap.ReadMessage(reader)
+		require.NoError(t, responseErr, "connection %d", index)
+		require.JSONEq(t, `"disconnect"`, string(response["command"]))
+		event, eventErr := dap.ReadMessage(reader)
+		require.NoError(t, eventErr)
+		require.JSONEq(t, `"terminated"`, string(event["event"]))
+		_, closedErr := dap.ReadMessage(reader)
+		require.Error(t, closedErr, "the connection must close after disconnect")
+	}
+	require.NoError(t, listener.Close())
+	require.Error(t, <-served)
 }

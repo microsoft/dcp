@@ -228,6 +228,10 @@ func TestProjectDebugCompletionDoesNotWaitForForwarding(t *testing.T) {
 				}
 				execution, adapterStream, launchErr := debugRuntime.launch(ctx, project, apiv2.DebugAdapterModeStdio)
 				require.NoError(t, launchErr)
+				// As in serving, a session references the execution, so its completion stays in debug history.
+				_, sessionErr := statusWriter.update(ctx, project.NamespacedName(), project.GetUID(), nil,
+					&apiv2.ProjectDebugSessionStatus{ID: "session", ExecutionID: execution.status.ID, Phase: apiv2.ProjectDebugPhaseRunning})
+				require.NoError(t, sessionErr)
 				adapterStream = bufferProjectDebugTransport(adapterStream)
 				if placement == "host" {
 					adapterHandle = execution.handle
