@@ -58,10 +58,15 @@ import (
 // adapterServingExecutor injects echo-adapter behavior only at the process-executor boundary.
 type adapterServingExecutor struct {
 	*internaltest.TestProcessExecutor
+	lifetime       context.Context
 	mu             sync.Mutex
 	stops          map[process.Pid_t]func()
+	exitGates      map[process.Pid_t]func()
 	unconfirmed    atomic.Bool
 	incompleteTree atomic.Bool
+	// gateExitCallbacks holds each adapter's exit callback until StopProcess is called for it, modeling an exit callback
+	// that runs only after DCP has requested the adapter's termination.
+	gateExitCallbacks atomic.Bool
 }
 
 type adapterRunningStatusInterceptor struct {
@@ -918,6 +923,20 @@ func (executor *adapterServingExecutor) StartProcess(
 	if len(cmd.Args) > 1 && cmd.Args[1] == "fail" {
 		return process.ProcessHandle{}, nil, errors.New("injected adapter launch failure")
 	}
+	releaseExit := func() {}
+	if executor.gateExitCallbacks.Load() && handler != nil {
+		gate := make(chan struct{})
+		var gateOnce sync.Once
+		releaseExit = func() { gateOnce.Do(func() { close(gate) }) }
+		gated := handler
+		handler = process.ProcessExitHandlerFunc(func(pid process.Pid_t, code int32, exitErr error) {
+			select {
+			case <-gate:
+				gated.OnProcessExited(pid, code, exitErr)
+			case <-executor.lifetime.Done():
+			}
+		})
+	}
 	handle, startWait, startErr := executor.TestProcessExecutor.StartProcess(ctx, cmd, handler, flags, creator)
 	if startErr != nil {
 		return handle, startWait, startErr
@@ -984,6 +1003,7 @@ func (executor *adapterServingExecutor) StartProcess(
 	}
 	executor.mu.Lock()
 	executor.stops[handle.Pid] = func() { once.Do(closeResources) }
+	executor.exitGates[handle.Pid] = releaseExit
 	executor.mu.Unlock()
 	context.AfterFunc(ctx, func() { _ = executor.StopProcess(context.WithoutCancel(ctx), handle) })
 	return handle, startWait, nil
@@ -1015,10 +1035,13 @@ func serveTestDebugAdapter(input io.Reader, output io.Writer, terminate func()) 
 
 func (executor *adapterServingExecutor) StopProcess(ctx context.Context, handle process.ProcessHandle, options ...process.ProcessStopOption) error {
 	executor.mu.Lock()
-	stop := executor.stops[handle.Pid]
+	stop, releaseExit := executor.stops[handle.Pid], executor.exitGates[handle.Pid]
 	executor.mu.Unlock()
 	if stop != nil {
 		stop()
+	}
+	if releaseExit != nil {
+		releaseExit()
 	}
 	stopErr := executor.TestProcessExecutor.StopProcess(ctx, handle, options...)
 	if executor.incompleteTree.Load() {
@@ -1030,11 +1053,23 @@ func (executor *adapterServingExecutor) StopProcess(ctx context.Context, handle 
 	return stopErr
 }
 
+// exitAdapter simulates an adapter exiting on its own with the given code, closing its transport resources first.
+func (executor *adapterServingExecutor) exitAdapter(t *testing.T, pid process.Pid_t, code int32) {
+	t.Helper()
+	executor.mu.Lock()
+	stop := executor.stops[pid]
+	executor.mu.Unlock()
+	require.NotNil(t, stop)
+	stop()
+	executor.SimulateProcessExit(t, pid, code)
+}
+
 // newAdapterServingExecutor creates a test executor whose exit callbacks outlive ctx, so they remain deliverable
 // during server shutdown cleanup.
 func newAdapterServingExecutor(ctx context.Context) *adapterServingExecutor {
 	dcppaths.EnableTestPathProbing()
-	executor := &adapterServingExecutor{TestProcessExecutor: internaltest.NewTestProcessExecutor(context.WithoutCancel(ctx)), stops: make(map[process.Pid_t]func())}
+	executor := &adapterServingExecutor{TestProcessExecutor: internaltest.NewTestProcessExecutor(context.WithoutCancel(ctx)), lifetime: ctx,
+		stops: make(map[process.Pid_t]func()), exitGates: make(map[process.Pid_t]func())}
 	// Windows stops adapters through the dcp stop-process-tree subcommand, which this executor simulates.
 	executor.InstallAutoExecution(internaltest.AutoExecution{
 		Condition:  internaltest.ProcessSearchCriteria{Command: []string{"dcp", "stop-process-tree"}},
@@ -1330,6 +1365,42 @@ func TestProjectDebugServingAdapterCompletion(t *testing.T) {
 		require.Equal(t, int32(7), *debug.Executions[0].ExitCode)
 		return true, nil
 	}))
+}
+
+// Verifies that a shared tcp-connect adapter that exits on its own before DCP releases it records its own outcome, rather
+// than DCP-initiated termination, even when its exit callback runs only after DCP's stop request, so pruning keeps its
+// nonzero exit code.
+func TestProjectDebugServingSharedAdapterExitBeforeRelease(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	apiClient, config, executor := startDebugServingTest(t, ctx)
+	executor.gateExitCallbacks.Store(true)
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
+	connection, connectErr := connectDebugServing(ctx, config, project)
+	require.NoError(t, connectErr)
+	defer connection.Close()
+	exchangeDebugBytes(t, ctx, connection)
+	executions := executor.FindAll([]string{"test-adapter"}, "", nil)
+	require.Len(t, executions, 1)
+	executor.exitAdapter(t, executions[0].PID, 7)
+	// The session's final write follows the adapter's release, which waits for the adapter's exit to be recorded.
+	var debug *apiv2.ProjectDebugStatus
+	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
+		current := &apiv2.ProjectProcess{}
+		if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {
+			return false, getErr
+		}
+		debug = current.GetProjectStatus().Debug
+		record := debug.ClientSession("")
+		return record != nil && record.Phase != apiv2.ProjectDebugPhaseRunning, nil
+	}))
+	require.Len(t, debug.Executions, 1, "an adapter's own nonzero exit must not be pruned")
+	exited := debug.Executions[0]
+	require.NotNil(t, exited.ExitCode)
+	require.Equal(t, int32(7), *exited.ExitCode)
+	ready := apimeta.FindStatusCondition(exited.Conditions, string(apiv2.ConditionReady))
+	require.NotNil(t, ready)
+	require.NotEqual(t, adapterStoppedReason, ready.Reason, "an adapter that already exited was not terminated by DCP")
 }
 
 // Verifies that unconfirmed provider cleanup fails the session without a false execution finish time.

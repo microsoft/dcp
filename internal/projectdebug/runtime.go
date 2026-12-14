@@ -101,7 +101,7 @@ type projectDebugExecution struct {
 	containerID string
 	// primary reports whether the adapter is the container's primary process rather than an exec'd command.
 	primary bool
-	// stopRequested reports that DCP initiated termination of a host adapter process.
+	// stopRequested reports that DCP initiated termination of a host adapter process that was still running.
 	stopRequested atomic.Bool
 	stopOnce      sync.Once
 	stopErr       error
@@ -185,7 +185,10 @@ func (execution *projectDebugExecution) stopExecution() error {
 	var cleanupCtx context.Context
 	var cancel context.CancelFunc
 	var stopErr error
-	execution.stopRequested.Store(true)
+	// An adapter that already exited ended on its own, even if its asynchronous exit callback has not run yet.
+	if !process.IsProcessGoneErr(execution.runtime.executor.CheckProcessRunning(execution.handle)) {
+		execution.stopRequested.Store(true)
+	}
 	if osutil.IsWindows() {
 		// Windows stops through an out-of-process monitor so it can attach to the adapter's console.
 		cleanupCtx, cancel = process.WithDetachedMonitoredProcessStopTimeout(execution.runtime.ctx)
