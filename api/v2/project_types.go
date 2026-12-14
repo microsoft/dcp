@@ -50,8 +50,8 @@ const (
 	// ProjectReasonApplicationRunning indicates that a directly launched application is running.
 	ProjectReasonApplicationRunning ConditionReason = "ApplicationRunning"
 	// ProjectReasonCompleted indicates that the run has ended: the directly launched application or the
-	// container's primary adapter exited, or the main debug session (the primary of the default client session group)
-	// of an adapter-mode ProjectProcess ended.
+	// container's primary adapter exited, or the last pending or running stream of the main debug session (the default
+	// client session group) of an adapter-mode ProjectProcess ended.
 	// Runs are one-shot; recreate the Project to run again.
 	ProjectReasonCompleted ConditionReason = "Completed"
 	// ProjectReasonDebugSessionsActive indicates that the prepared context has active debug sessions.
@@ -285,7 +285,8 @@ const (
 // ProjectDebugStatus reports adapter executions and sessions independently of application status.
 // Finished history is bounded: a session that ended successfully is removed, along with its reported processes, unless it
 // was ended by DCP-initiated shutdown, and an execution that finished successfully is removed once no remaining session
-// references it, unless it is a container's primary adapter or reports a failed launch or unconfirmed descendant cleanup.
+// references it, unless it is a container's primary adapter, reports a failed launch or unconfirmed descendant cleanup, or
+// reports a nonzero exit code from an adapter that DCP did not stop.
 // Other entries are retained until Project deletion. The lifetime of each client session group is recorded in
 // clientSessions, which is not pruned. Active provider references are not reconstructed from this history.
 // +k8s:openapi-gen=true

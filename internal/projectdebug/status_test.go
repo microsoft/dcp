@@ -292,8 +292,8 @@ func TestProjectDebugStatusDeletionAndReplacement(t *testing.T) {
 // Verifies that pruneDebugHistory removes successfully finished sessions, including client session group streams and
 // sessions holding reported processes, and successfully finished executions no remaining session references, while keeping active
 // and failed sessions, sessions ended by DCP-initiated shutdown, client session records, failed, primary and referenced
-// executions, exited executions reporting a failed launch or unconfirmed descendant cleanup, and every execution while a
-// session may still reference one it is acquiring.
+// executions, exited executions reporting a failed launch, unconfirmed descendant cleanup or a nonzero exit code of their
+// own, and every execution while a session may still reference one it is acquiring.
 func TestProjectDebugHistoryPruning(t *testing.T) {
 	t.Parallel()
 	connected := &apiv2.ProjectDebugSessionProgress{Phase: apiv2.ProjectDebugConnectionDisconnected, StreamsConnected: true}
@@ -301,6 +301,7 @@ func TestProjectDebugHistoryPruning(t *testing.T) {
 	tracked := apiv2.ProjectDebugProcessStatus{ID: "tracked", PID: &pid, IdentityTimestamp: metav1.NowMicro(),
 		Observation: apiv2.ProjectDebugProcessObservation{Phase: apiv2.ProjectDebugProcessRunning}}
 	exited, failed, running := apiv2.ProjectDebugPhaseExited, apiv2.ProjectDebugPhaseFailed, apiv2.ProjectDebugPhaseRunning
+	failureCode, stopCode, successCode := int32(3), int32(1), int32(0)
 	condition := func(reason apiv2.ConditionReason) []metav1.Condition {
 		return []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: metav1.ConditionFalse, Reason: string(reason)}}
 	}
@@ -321,6 +322,9 @@ func TestProjectDebugHistoryPruning(t *testing.T) {
 			{ID: "container-primary", Phase: exited, Primary: true}, {ID: "failed", Phase: failed}, {ID: "unreferenced", Phase: exited},
 			{ID: "descendants", Phase: exited, Conditions: condition(apiv2.PhysicalProcessReasonDescendantCleanupUnconfirmed)},
 			{ID: "exited-launch-failure", Phase: exited, Conditions: condition(apiv2.PhysicalProcessReasonLaunchFailed)},
+			{ID: "nonzero", Phase: exited, ExitCode: &failureCode, Conditions: condition("AdapterExited")},
+			{ID: "stopped-nonzero", Phase: exited, ExitCode: &stopCode, Conditions: condition(adapterStoppedReason)},
+			{ID: "zero", Phase: exited, ExitCode: &successCode, Conditions: condition("AdapterExited")},
 		},
 		ClientSessions: []apiv2.ProjectDebugClientSessionStatus{
 			{Phase: exited}, {ClientSessionID: "tab", Phase: exited},
@@ -340,7 +344,7 @@ func TestProjectDebugHistoryPruning(t *testing.T) {
 		}
 		return ids
 	}
-	retainedExecutions := []string{"shared", "failed-session", "container-primary", "failed", "descendants", "exited-launch-failure"}
+	retainedExecutions := []string{"shared", "failed-session", "container-primary", "failed", "descendants", "exited-launch-failure", "nonzero"}
 
 	pruneDebugHistory(debug)
 	require.Equal(t, []string{"failed", "running", "stopped"}, sessionIDs())
@@ -364,7 +368,8 @@ func TestProjectDebugHistoryPruning(t *testing.T) {
 
 // Verifies that projectDebugStatusWriter starts a client session group's record when its first stream connects, keeps
 // the group running while any of its streams is pending or running, records the outcome of its last stream to end, does
-// not restart an ended group, and rejects new streams for an ended named group.
+// not restart an ended group, rejects new streams for an ended named group, and records DCP-initiated shutdown when the
+// group's last stream ends before its bridge published progress.
 func TestProjectDebugClientSessionRecords(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -439,4 +444,17 @@ func TestProjectDebugClientSessionRecords(t *testing.T) {
 	require.Len(t, debug.ClientSessions, 2)
 	require.Len(t, debug.Sessions, 2, "group records outlive their pruned session entries")
 	require.Equal(t, []string{"child", "after"}, []string{debug.Sessions[0].ID, debug.Sessions[1].ID})
+
+	stopParent, stopChild := register("stop-parent", "stopped", running), register("stop-child", "stopped", pending)
+	connect(stopParent, connected)
+	finish(stopParent, apiv2.ProjectDebugPhaseExited)
+	stopChild.Progress = &apiv2.ProjectDebugSessionProgress{Phase: apiv2.ProjectDebugConnectionDisconnected, ResourceTerminating: true}
+	debug = finish(stopChild, apiv2.ProjectDebugPhaseFailed)
+	require.True(t, debug.ClientSession("stopped").ResourceTerminating,
+		"a pending stream that DCP shut down records the shutdown when it ends its group")
+	stoppedIndex := slices.IndexFunc(debug.Sessions, func(session apiv2.ProjectDebugSessionStatus) bool { return session.ID == "stop-child" })
+	require.GreaterOrEqual(t, stoppedIndex, 0, "a session ended by DCP-initiated shutdown is retained")
+	stopped := debug.Sessions[stoppedIndex]
+	require.True(t, stopped.Progress.ResourceTerminating)
+	require.False(t, stopped.Progress.StreamsConnected)
 }

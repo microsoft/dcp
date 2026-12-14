@@ -419,8 +419,9 @@ func TestProjectDebugServingSetupTimeout(t *testing.T) {
 	}
 }
 
-// Verifies that simultaneous TCP-connect requests share one provider, keep sibling sessions usable,
-// and a new request after final release launches a new execution rather than reusing a stopped provider.
+// Verifies that simultaneous TCP-connect requests share one provider, keep sibling sessions usable, record that DCP
+// stopped the provider on final release, and a new request after final release launches a new execution rather than
+// reusing a stopped provider.
 func TestProjectDebugServingConcurrentProviderAcquisition(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -464,8 +465,13 @@ func TestProjectDebugServingConcurrentProviderAcquisition(t *testing.T) {
 				return false, nil
 			}
 		}
-		return true, nil
+		executions := current.GetProjectStatus().Debug.Executions
+		return len(executions) == 1 && executions[0].Phase == apiv2.ProjectDebugPhaseExited, nil
 	}))
+	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+	stopped := apimeta.FindStatusCondition(project.GetProjectStatus().Debug.Executions[0].Conditions, string(apiv2.ConditionReady))
+	require.NotNil(t, stopped)
+	require.Equal(t, adapterStoppedReason, stopped.Reason)
 	fresh, freshErr := connectDebugServing(ctx, config, project)
 	require.NoError(t, freshErr)
 	defer fresh.Close()
@@ -625,8 +631,8 @@ func TestProjectDebugServingDirectApplicationExit(t *testing.T) {
 	}
 }
 
-// Verifies that caller cancellation during prerequisite waiting leaves a terminal session observation
-// and never launches an adapter after the request has gone away.
+// Verifies that caller cancellation during prerequisite waiting leaves a terminal session observation that does not
+// record DCP-initiated shutdown, and never launches an adapter after the request has gone away.
 func TestProjectDebugServingCancelsPendingSession(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -674,11 +680,14 @@ func TestProjectDebugServingCancelsPendingSession(t *testing.T) {
 		}
 		return current.GetProjectStatus().Debug.Sessions[0].Phase == apiv2.ProjectDebugPhaseFailed, nil
 	}))
+	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+	require.Nil(t, project.GetProjectStatus().Debug.Sessions[0].Progress, "caller cancellation is not DCP-initiated shutdown")
 	require.Empty(t, executor.FindAll([]string{"test-adapter"}, "", nil))
 }
 
 // Verifies that stopping a Project while its debug adapter transport is being set up reports the shutdown cause,
-// rather than the cancelled setup, to the client and in the session's terminal observation.
+// rather than the cancelled setup, to the client and in the session's terminal observation, which records the
+// DCP-initiated shutdown even though the session never reached its bridge.
 func TestProjectDebugServingStopDuringSetupReportsCause(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -721,6 +730,10 @@ func TestProjectDebugServingStopDuringSetupReportsCause(t *testing.T) {
 	require.NotNil(t, failure)
 	require.Contains(t, failure.Message, dap.ErrShutdownRequested.Error())
 	require.NotContains(t, failure.Message, context.Canceled.Error())
+	progress := project.GetProjectStatus().Debug.Sessions[0].Progress
+	require.NotNil(t, progress)
+	require.True(t, progress.ResourceTerminating)
+	require.False(t, progress.StreamsConnected)
 }
 
 // Verifies that stopping Projects and non-upgrade requests fail explicitly without creating adapter executions.
@@ -1274,8 +1287,8 @@ func closeDebugServing(t *testing.T, connection *websocket.Conn) {
 }
 
 // Verifies that adapter completion drains its final DAP bytes before ending the stream with a normal close frame, records
-// the ended main session in its client session record while pruning its entries, and leaves independently observed
-// application status unchanged.
+// the ended main session in its client session record while pruning its session entry, keeps the execution that reports
+// the adapter's own nonzero exit code, and leaves independently observed application status unchanged.
 func TestProjectDebugServingAdapterCompletion(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -1309,10 +1322,12 @@ func TestProjectDebugServingAdapterCompletion(t *testing.T) {
 		}
 		debug := current.GetProjectStatus().Debug
 		if record := debug.ClientSession(""); record == nil || record.Phase != apiv2.ProjectDebugPhaseExited ||
-			len(debug.Sessions) != 0 || len(debug.Executions) != 0 {
+			len(debug.Sessions) != 0 || len(debug.Executions) != 1 {
 			return false, nil
 		}
 		require.Equal(t, apiv2.ProjectPhaseReady, current.GetProjectStatus().Phase)
+		require.NotNil(t, debug.Executions[0].ExitCode)
+		require.Equal(t, int32(7), *debug.Executions[0].ExitCode)
 		return true, nil
 	}))
 }

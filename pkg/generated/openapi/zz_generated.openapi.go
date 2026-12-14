@@ -11214,7 +11214,7 @@ func schema_microsoft_dcp_api_v2_ProjectDebugStatus(ref common.ReferenceCallback
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "ProjectDebugStatus reports adapter executions and sessions independently of application status. Finished history is bounded: a session that ended successfully is removed, along with its reported processes, unless it was ended by DCP-initiated shutdown, and an execution that finished successfully is removed once no remaining session references it, unless it is a container's primary adapter or reports a failed launch or unconfirmed descendant cleanup. Other entries are retained until Project deletion. The lifetime of each client session group is recorded in clientSessions, which is not pruned. Active provider references are not reconstructed from this history.",
+				Description: "ProjectDebugStatus reports adapter executions and sessions independently of application status. Finished history is bounded: a session that ended successfully is removed, along with its reported processes, unless it was ended by DCP-initiated shutdown, and an execution that finished successfully is removed once no remaining session references it, unless it is a container's primary adapter, reports a failed launch or unconfirmed descendant cleanup, or reports a nonzero exit code from an adapter that DCP did not stop. Other entries are retained until Project deletion. The lifetime of each client session group is recorded in clientSessions, which is not pruned. Active provider references are not reconstructed from this history.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"executions": {

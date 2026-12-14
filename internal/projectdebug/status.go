@@ -154,6 +154,14 @@ func (writer *projectDebugStatusWriter) update(
 			} else {
 				storedSession := &debug.Sessions[sessionIndex]
 				nextSession.Progress = storedSession.Progress.DeepCopy()
+				// A stream that DCP shut down before its bridge published progress records that shutdown with its outcome.
+				if debugSessionFinished(nextSession) && !debugSessionFinished(storedSession) &&
+					sessionSnapshot.Progress != nil && sessionSnapshot.Progress.ResourceTerminating {
+					if nextSession.Progress == nil {
+						nextSession.Progress = &apiv2.ProjectDebugSessionProgress{Phase: apiv2.ProjectDebugConnectionDisconnected}
+					}
+					nextSession.Progress.ResourceTerminating = true
+				}
 				if storedSession.Phase == apiv2.ProjectDebugPhaseExited || storedSession.Phase == apiv2.ProjectDebugPhaseFailed {
 					nextSession.Phase, nextSession.FinishedAt = storedSession.Phase, storedSession.FinishedAt
 					nextSession.Conditions = slices.Clone(storedSession.Conditions)
@@ -227,7 +235,8 @@ func clientSessionEndedError(project apiv2.ProjectObject, clientSessionID string
 
 // pruneDebugHistory bounds finished history. It removes sessions that ended successfully unless they were ended by
 // DCP-initiated shutdown, and removes successfully finished executions that are not a container's primary adapter, report
-// neither a failed launch nor unconfirmed descendant cleanup, and that no remaining session references. Executions are
+// neither a failed launch, unconfirmed descendant cleanup, nor a nonzero exit code of their own, and that no remaining
+// session references. Executions are
 // kept while a session is still acquiring its adapter, because it may yet reference an execution that has already
 // finished. Client session records are never pruned.
 func pruneDebugHistory(debug *apiv2.ProjectDebugStatus) {
@@ -249,8 +258,12 @@ func pruneDebugHistory(debug *apiv2.ProjectDebugStatus) {
 		// A container adapter that exited during failed setup stays Exited, because its termination is confirmed, but
 		// no session references it; it is kept like a failure, as is a cleanup warning.
 		ready := apimeta.FindStatusCondition(execution.Conditions, string(apiv2.ConditionReady))
-		return ready == nil || (ready.Reason != string(apiv2.PhysicalProcessReasonLaunchFailed) &&
-			ready.Reason != string(apiv2.PhysicalProcessReasonDescendantCleanupUnconfirmed))
+		if ready != nil && (ready.Reason == string(apiv2.PhysicalProcessReasonLaunchFailed) ||
+			ready.Reason == string(apiv2.PhysicalProcessReasonDescendantCleanupUnconfirmed)) {
+			return false
+		}
+		// A nonzero exit code is a failure diagnostic unless DCP stopped the adapter, which can leave one on Windows.
+		return execution.ExitCode == nil || *execution.ExitCode == 0 || (ready != nil && ready.Reason == adapterStoppedReason)
 	})
 }
 

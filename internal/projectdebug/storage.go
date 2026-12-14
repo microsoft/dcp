@@ -455,6 +455,10 @@ func (storage *projectDebugStorage) serve(
 	var sessionErr error
 	defer func() {
 		session.Phase, session.FinishedAt = apiv2.ProjectDebugPhaseExited, metav1.NowMicro()
+		if errors.Is(context.Cause(ctx), dap.ErrShutdownRequested) {
+			// The bridge records DCP-initiated shutdown only for streams it serves, so a stream ended during setup records it here.
+			session.Progress = &apiv2.ProjectDebugSessionProgress{Phase: apiv2.ProjectDebugConnectionDisconnected, ResourceTerminating: true}
+		}
 		apimeta.SetStatusCondition(&session.Conditions, debugCondition("SessionClosed", "The debug session closed.", false, project.GetGeneration()))
 		if sessionErr != nil {
 			session.Phase = apiv2.ProjectDebugPhaseFailed
