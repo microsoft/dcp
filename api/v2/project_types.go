@@ -283,11 +283,11 @@ const (
 )
 
 // ProjectDebugStatus reports adapter executions and sessions independently of application status.
-// Finished history is bounded: a session that ended successfully is removed unless it is the primary of its client
-// session group or was ended by DCP-initiated shutdown, along with its reported processes, and an execution that finished
-// successfully is removed once no remaining session references it, unless it is a container's primary adapter or reports
-// a failed launch or unconfirmed descendant cleanup. Other entries are retained until Project deletion. Active provider
-// references are not reconstructed from this history.
+// Finished history is bounded: a session that ended successfully is removed, along with its reported processes, unless it
+// was ended by DCP-initiated shutdown, and an execution that finished successfully is removed once no remaining session
+// references it, unless it is a container's primary adapter or reports a failed launch or unconfirmed descendant cleanup.
+// Other entries are retained until Project deletion. The lifetime of each client session group is recorded in
+// clientSessions, which is not pruned. Active provider references are not reconstructed from this history.
 // +k8s:openapi-gen=true
 type ProjectDebugStatus struct {
 	// Executions contains DCP-owned adapter process and shared provider observations.
@@ -298,21 +298,41 @@ type ProjectDebugStatus struct {
 	// +listType=map
 	// +listMapKey=id
 	Sessions []ProjectDebugSessionStatus `json:"sessions,omitempty"`
+	// ClientSessions records the lifetime of each client session group, including the default group, independently of
+	// session history.
+	// +listType=map
+	// +listMapKey=clientSessionID
+	ClientSessions []ProjectDebugClientSessionStatus `json:"clientSessions,omitempty"`
 }
 
-// GroupPrimary returns the earliest-created session of a client session group whose client and adapter streams
-// connected, or nil if none has; sessions that fail setup do not become a primary.
-func (status *ProjectDebugStatus) GroupPrimary(clientSessionID string) *ProjectDebugSessionStatus {
+// ClientSession returns the record of a client session group, or nil before any of its streams connected.
+func (status *ProjectDebugStatus) ClientSession(clientSessionID string) *ProjectDebugClientSessionStatus {
 	if status == nil {
 		return nil
 	}
-	for index := range status.Sessions {
-		session := &status.Sessions[index]
-		if session.ClientSessionID == clientSessionID && session.Progress != nil && session.Progress.StreamsConnected {
-			return session
+	for index := range status.ClientSessions {
+		if status.ClientSessions[index].ClientSessionID == clientSessionID {
+			return &status.ClientSessions[index]
 		}
 	}
 	return nil
+}
+
+// ProjectDebugClientSessionStatus records a client session group's lifetime. The group starts when the first of its
+// streams has both client and adapter streams connected, and ends when none of its streams remains pending or running.
+// The record outlives the group's session entries, so the group's outcome remains available.
+// +k8s:openapi-gen=true
+type ProjectDebugClientSessionStatus struct {
+	// ClientSessionID identifies the group; empty for the default group.
+	ClientSessionID string `json:"clientSessionID"`
+	// Phase is Running until the group ends, then the terminal phase of its last stream to end. An ended group does not
+	// start again; an ended named group admits no new streams.
+	// +kubebuilder:validation:Enum=Running;Exited;Failed
+	Phase ProjectDebugPhase `json:"phase"`
+	// FinishedAt is when the group's last stream ended.
+	FinishedAt metav1.MicroTime `json:"finishedAt,omitempty"`
+	// ResourceTerminating records that DCP initiated the shutdown of the group's last stream.
+	ResourceTerminating bool `json:"resourceTerminating,omitempty"`
 }
 
 // ProjectDebugExecutionStatus reports a host adapter process or attached container execution.
@@ -347,7 +367,7 @@ type ProjectDebugSessionStatus struct {
 	// ID identifies this stream independently of other sessions using the same adapter provider.
 	ID string `json:"id"`
 	// ClientSessionID is the client-provided logical debug session that this stream belongs to; empty for the default
-	// group. The group's primary is its earliest-created stream whose client and adapter streams connected.
+	// group. The group's lifetime is recorded in debug.clientSessions.
 	ClientSessionID string `json:"clientSessionID,omitempty"`
 	// ExecutionID references an entry in debug.executions when DCP owns its adapter process.
 	ExecutionID string `json:"executionID,omitempty"`

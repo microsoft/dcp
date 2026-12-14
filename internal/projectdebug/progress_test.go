@@ -62,15 +62,16 @@ func TestProjectDebugSessionProgressOwnership(t *testing.T) {
 	progress.ClientDisconnected, progress.AdapterDisconnected = true, true
 	_, disconnectErr := writer.updateProgress(ctx, project.NamespacedName(), project.UID, session.ID, progress)
 	require.NoError(t, disconnectErr)
-	session.Phase, session.FinishedAt = apiv2.ProjectDebugPhaseExited, metav1.NowMicro()
-	apimeta.SetStatusCondition(&session.Conditions, debugCondition("SessionClosed", "Session closed.", false, project.Generation))
+	// A failed session is retained in history, so a stale write meets its completed entry.
+	session.Phase, session.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.NowMicro()
+	apimeta.SetStatusCondition(&session.Conditions, debugCondition("SessionFailed", "Session failed.", false, project.Generation))
 	completed, completionErr := writer.update(ctx, project.NamespacedName(), project.UID, nil, session)
 	require.NoError(t, completionErr)
 	require.Equal(t, progress, completed.GetProjectStatus().Debug.Sessions[0].Progress)
 	session.Phase, session.FinishedAt = apiv2.ProjectDebugPhaseRunning, metav1.MicroTime{}
 	stillCompleted, oldWriteErr := writer.update(ctx, project.NamespacedName(), project.UID, nil, session)
 	require.NoError(t, oldWriteErr)
-	require.Equal(t, apiv2.ProjectDebugPhaseExited, stillCompleted.GetProjectStatus().Debug.Sessions[0].Phase)
+	require.Equal(t, apiv2.ProjectDebugPhaseFailed, stillCompleted.GetProjectStatus().Debug.Sessions[0].Phase)
 	require.WithinDuration(t, completed.GetProjectStatus().Debug.Sessions[0].FinishedAt.Time,
 		stillCompleted.GetProjectStatus().Debug.Sessions[0].FinishedAt.Time, time.Microsecond)
 	require.Equal(t, progress, stillCompleted.GetProjectStatus().Debug.Sessions[0].Progress)

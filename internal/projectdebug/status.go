@@ -171,6 +171,7 @@ func (writer *projectDebugStatusWriter) update(
 				nextSession.ProcessTrackingUnconfirmed = storedSession.ProcessTrackingUnconfirmed
 				nextSession.ProcessTrackingMessage = storedSession.ProcessTrackingMessage
 				debug.Sessions[sessionIndex] = *nextSession
+				recordClientSession(debug, nextSession)
 			}
 		}
 		pruneDebugHistory(debug)
@@ -178,14 +179,45 @@ func (writer *projectDebugStatusWriter) update(
 	})
 }
 
-// clientSessionEnded reports whether a named client session group's primary has ended; the default group ends only
-// with its run.
+// recordClientSession starts the session's client session group when the session is the group's first stream to connect,
+// and ends the group, recording the session's outcome, when the session is the group's last pending or running stream to
+// end. An ended group does not start again.
+func recordClientSession(debug *apiv2.ProjectDebugStatus, session *apiv2.ProjectDebugSessionStatus) {
+	record := debug.ClientSession(session.ClientSessionID)
+	if record == nil {
+		if session.Progress == nil || !session.Progress.StreamsConnected {
+			return
+		}
+		debug.ClientSessions = append(debug.ClientSessions, apiv2.ProjectDebugClientSessionStatus{
+			ClientSessionID: session.ClientSessionID, Phase: apiv2.ProjectDebugPhaseRunning,
+		})
+		record = &debug.ClientSessions[len(debug.ClientSessions)-1]
+	}
+	if record.Phase != apiv2.ProjectDebugPhaseRunning || !debugSessionFinished(session) {
+		return
+	}
+	// Pending streams keep the group alive, so a child session that is still connecting is not rejected as its parent ends.
+	if slices.ContainsFunc(debug.Sessions, func(other apiv2.ProjectDebugSessionStatus) bool {
+		return other.ClientSessionID == session.ClientSessionID && !debugSessionFinished(&other)
+	}) {
+		return
+	}
+	record.Phase, record.FinishedAt = session.Phase, session.FinishedAt
+	record.ResourceTerminating = session.Progress != nil && session.Progress.ResourceTerminating
+}
+
+func debugSessionFinished(session *apiv2.ProjectDebugSessionStatus) bool {
+	return session.Phase == apiv2.ProjectDebugPhaseExited || session.Phase == apiv2.ProjectDebugPhaseFailed
+}
+
+// clientSessionEnded reports whether a named client session group has ended; the default group admits streams until its
+// run ends.
 func clientSessionEnded(debug *apiv2.ProjectDebugStatus, clientSessionID string) bool {
 	if clientSessionID == "" {
 		return false
 	}
-	primary := debug.GroupPrimary(clientSessionID)
-	return primary != nil && (primary.Phase == apiv2.ProjectDebugPhaseExited || primary.Phase == apiv2.ProjectDebugPhaseFailed)
+	record := debug.ClientSession(clientSessionID)
+	return record != nil && record.Phase != apiv2.ProjectDebugPhaseRunning
 }
 
 func clientSessionEndedError(project apiv2.ProjectObject, clientSessionID string) error {
@@ -193,21 +225,16 @@ func clientSessionEndedError(project apiv2.ProjectObject, clientSessionID string
 		fmt.Errorf("debug session %q has ended", clientSessionID))
 }
 
-// pruneDebugHistory bounds finished history. It removes sessions that ended successfully unless they are the primary
-// of their client session group or were ended by DCP-initiated shutdown, and removes successfully finished executions
-// that are not a container's primary adapter, report neither a failed launch nor unconfirmed descendant cleanup, and that
-// no remaining session references. Executions are kept while a session is still acquiring its adapter, because it may yet
-// reference an execution that has already finished.
+// pruneDebugHistory bounds finished history. It removes sessions that ended successfully unless they were ended by
+// DCP-initiated shutdown, and removes successfully finished executions that are not a container's primary adapter, report
+// neither a failed launch nor unconfirmed descendant cleanup, and that no remaining session references. Executions are
+// kept while a session is still acquiring its adapter, because it may yet reference an execution that has already
+// finished. Client session records are never pruned.
 func pruneDebugHistory(debug *apiv2.ProjectDebugStatus) {
-	retained := make(map[string]bool, len(debug.Sessions))
-	for index := range debug.Sessions {
-		session := &debug.Sessions[index]
-		retained[session.ID] = session.Phase != apiv2.ProjectDebugPhaseExited ||
-			debug.GroupPrimary(session.ClientSessionID) == session ||
-			// Controllers distinguish a requested stop from a run's natural end by DCP-initiated session shutdown.
-			(session.Progress != nil && session.Progress.ResourceTerminating)
-	}
-	debug.Sessions = slices.DeleteFunc(debug.Sessions, func(session apiv2.ProjectDebugSessionStatus) bool { return !retained[session.ID] })
+	// Controllers distinguish a requested stop from a run's natural end by DCP-initiated session shutdown.
+	debug.Sessions = slices.DeleteFunc(debug.Sessions, func(session apiv2.ProjectDebugSessionStatus) bool {
+		return session.Phase == apiv2.ProjectDebugPhaseExited && (session.Progress == nil || !session.Progress.ResourceTerminating)
+	})
 	referenced := make(map[string]bool, len(debug.Sessions))
 	for _, session := range debug.Sessions {
 		if session.Phase == apiv2.ProjectDebugPhasePending && session.ExecutionID == "" {

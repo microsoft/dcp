@@ -234,7 +234,7 @@ func exitedRunRetainsSessions(project apiv2.ProjectObject) bool {
 }
 
 // validateDebugProjectSnapshot rejects a Project that cannot serve the session; an exited run admits only established
-// sessions that it retains, and a client session group whose primary ended admits only its established sessions.
+// sessions that it retains, and an ended client session group admits only its established sessions.
 func validateDebugProjectSnapshot(selected, current apiv2.ProjectObject, clientSessionID string, established bool) error {
 	resource := current.GetGroupVersionResource().GroupResource()
 	if current.GetUID() != selected.GetUID() {

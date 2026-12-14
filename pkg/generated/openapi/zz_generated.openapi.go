@@ -180,6 +180,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v2.ProjectContainerSpec{}.OpenAPIModelName():                    schema_microsoft_dcp_api_v2_ProjectContainerSpec(ref),
 		v2.ProjectContainerStatus{}.OpenAPIModelName():                  schema_microsoft_dcp_api_v2_ProjectContainerStatus(ref),
 		v2.ProjectContainerTemplate{}.OpenAPIModelName():                schema_microsoft_dcp_api_v2_ProjectContainerTemplate(ref),
+		v2.ProjectDebugClientSessionStatus{}.OpenAPIModelName():         schema_microsoft_dcp_api_v2_ProjectDebugClientSessionStatus(ref),
 		v2.ProjectDebugExecutionStatus{}.OpenAPIModelName():             schema_microsoft_dcp_api_v2_ProjectDebugExecutionStatus(ref),
 		v2.ProjectDebugOptions{}.OpenAPIModelName():                     schema_microsoft_dcp_api_v2_ProjectDebugOptions(ref),
 		v2.ProjectDebugProcessObservation{}.OpenAPIModelName():          schema_microsoft_dcp_api_v2_ProjectDebugProcessObservation(ref),
@@ -10674,6 +10675,51 @@ func schema_microsoft_dcp_api_v2_ProjectContainerTemplate(ref common.ReferenceCa
 	}
 }
 
+func schema_microsoft_dcp_api_v2_ProjectDebugClientSessionStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectDebugClientSessionStatus records a client session group's lifetime. The group starts when the first of its streams has both client and adapter streams connected, and ends when none of its streams remains pending or running. The record outlives the group's session entries, so the group's outcome remains available.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"clientSessionID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ClientSessionID identifies the group; empty for the default group.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Phase is Running until the group ends, then the terminal phase of its last stream to end. An ended group does not start again; an ended named group admits no new streams.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"finishedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "FinishedAt is when the group's last stream ended.",
+							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
+						},
+					},
+					"resourceTerminating": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ResourceTerminating records that DCP initiated the shutdown of the group's last stream.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"clientSessionID", "phase"},
+			},
+		},
+		Dependencies: []string{
+			metav1.MicroTime{}.OpenAPIModelName()},
+	}
+}
+
 func schema_microsoft_dcp_api_v2_ProjectDebugExecutionStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -10789,7 +10835,7 @@ func schema_microsoft_dcp_api_v2_ProjectDebugOptions(ref common.ReferenceCallbac
 					},
 					"clientSessionID": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ClientSessionID groups this debug stream with others that name the same ID into one logical debug session whose primary is its earliest-created stream that connects; streams of that session's child sessions supply the same ID. Omitted streams form the default group. It is 1-128 characters of letters, digits, '.', '_' and '-', and requires a tcp-connect adapter, whose streams share one adapter instance.",
+							Description: "ClientSessionID groups this debug stream with others that name the same ID into one logical debug session. The session starts when its first stream connects and ends when none of its streams remains pending or running; streams of that session's child sessions supply the same ID. An ended session admits no new streams. Omitted streams form the default group. It is 1-128 characters of letters, digits, '.', '_' and '-', and requires a tcp-connect adapter, whose streams share one adapter instance.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -11067,7 +11113,7 @@ func schema_microsoft_dcp_api_v2_ProjectDebugSessionStatus(ref common.ReferenceC
 					},
 					"clientSessionID": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ClientSessionID is the client-provided logical debug session that this stream belongs to; empty for the default group. The group's primary is its earliest-created stream whose client and adapter streams connected.",
+							Description: "ClientSessionID is the client-provided logical debug session that this stream belongs to; empty for the default group. The group's lifetime is recorded in debug.clientSessions.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -11168,7 +11214,7 @@ func schema_microsoft_dcp_api_v2_ProjectDebugStatus(ref common.ReferenceCallback
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "ProjectDebugStatus reports adapter executions and sessions independently of application status. Finished history is bounded: a session that ended successfully is removed unless it is the primary of its client session group or was ended by DCP-initiated shutdown, along with its reported processes, and an execution that finished successfully is removed once no remaining session references it, unless it is a container's primary adapter or reports a failed launch or unconfirmed descendant cleanup. Other entries are retained until Project deletion. Active provider references are not reconstructed from this history.",
+				Description: "ProjectDebugStatus reports adapter executions and sessions independently of application status. Finished history is bounded: a session that ended successfully is removed, along with its reported processes, unless it was ended by DCP-initiated shutdown, and an execution that finished successfully is removed once no remaining session references it, unless it is a container's primary adapter or reports a failed launch or unconfirmed descendant cleanup. Other entries are retained until Project deletion. The lifetime of each client session group is recorded in clientSessions, which is not pruned. Active provider references are not reconstructed from this history.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"executions": {
@@ -11213,11 +11259,32 @@ func schema_microsoft_dcp_api_v2_ProjectDebugStatus(ref common.ReferenceCallback
 							},
 						},
 					},
+					"clientSessions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"clientSessionID",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "ClientSessions records the lifetime of each client session group, including the default group, independently of session history.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.ProjectDebugClientSessionStatus{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
 				},
 			},
 		},
 		Dependencies: []string{
-			v2.ProjectDebugExecutionStatus{}.OpenAPIModelName(), v2.ProjectDebugSessionStatus{}.OpenAPIModelName()},
+			v2.ProjectDebugClientSessionStatus{}.OpenAPIModelName(), v2.ProjectDebugExecutionStatus{}.OpenAPIModelName(), v2.ProjectDebugSessionStatus{}.OpenAPIModelName()},
 	}
 }
 

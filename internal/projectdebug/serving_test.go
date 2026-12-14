@@ -761,7 +761,7 @@ func TestProjectDebugServingAdmission(t *testing.T) {
 }
 
 // Verifies that projectDebugStorage records the client session ID, rejects an invalid ID before publishing a session or
-// launching an adapter, and rejects a new stream for a client session group whose primary ended without recording it,
+// launching an adapter, and rejects a new stream for a client session group whose only stream ended without recording it,
 // while other groups, including the default group, keep sharing the tcp-connect adapter.
 func TestProjectDebugServingClientSessionGroups(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
@@ -788,24 +788,24 @@ func TestProjectDebugServingClientSessionGroups(t *testing.T) {
 		require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), current))
 		return current.Status.Debug
 	}
-	waitGroupPrimary := func(clientSessionID string, ended bool) *apiv2.ProjectDebugSessionStatus {
+	waitClientSession := func(clientSessionID string, ended bool) *apiv2.ProjectDebugClientSessionStatus {
 		t.Helper()
-		var primary *apiv2.ProjectDebugSessionStatus
+		var record *apiv2.ProjectDebugClientSessionStatus
 		require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
 			current := &apiv2.ProjectProcess{}
 			if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {
 				return false, getErr
 			}
-			primary = current.Status.Debug.GroupPrimary(clientSessionID)
-			return primary != nil && ended == clientSessionEnded(current.Status.Debug, clientSessionID), nil
+			record = current.Status.Debug.ClientSession(clientSessionID)
+			return record != nil && ended == (record.Phase != apiv2.ProjectDebugPhaseRunning), nil
 		}))
-		return primary
+		return record
 	}
 
 	tab := strings.Repeat("t", apiv2.MaxClientSessionIDLength-5) + "-1._A"
 	first, firstErr := connectDebugServing(ctx, config, project, tab)
 	require.NoError(t, firstErr)
-	require.Equal(t, tab, waitGroupPrimary(tab, false).ClientSessionID)
+	require.Equal(t, tab, waitClientSession(tab, false).ClientSessionID)
 	other, otherErr := connectDebugServing(ctx, config, project, "tab-2")
 	require.NoError(t, otherErr)
 	defer other.Close()
@@ -813,13 +813,13 @@ func TestProjectDebugServingClientSessionGroups(t *testing.T) {
 	requireSharedAdapter()
 
 	closeDebugServing(t, first)
-	waitGroupPrimary(tab, true)
+	waitClientSession(tab, true)
 	sessions := len(currentDebug().Sessions)
 	ended, endedErr := connectDebugServing(ctx, config, project, tab)
 	if ended != nil {
 		_ = ended.Close()
 	}
-	require.ErrorContains(t, endedErr, "has ended", "a client session group whose primary ended must not admit new streams")
+	require.ErrorContains(t, endedErr, "has ended", "an ended client session group must not admit new streams")
 	require.Len(t, currentDebug().Sessions, sessions, "a rejected stream must not be recorded")
 
 	exchangeDebugBytes(t, ctx, other)
@@ -827,7 +827,7 @@ func TestProjectDebugServingClientSessionGroups(t *testing.T) {
 	require.NoError(t, unnamedErr)
 	defer unnamed.Close()
 	exchangeDebugBytes(t, ctx, unnamed)
-	require.Empty(t, waitGroupPrimary("", false).ClientSessionID)
+	require.Empty(t, waitClientSession("", false).ClientSessionID)
 	requireSharedAdapter()
 }
 
@@ -1273,8 +1273,9 @@ func closeDebugServing(t *testing.T, connection *websocket.Conn) {
 	require.NoError(t, connection.Close())
 }
 
-// Verifies that adapter completion drains its final DAP bytes before ending the stream with a normal close frame,
-// records the adapter exit code, and leaves independently observed application status unchanged.
+// Verifies that adapter completion drains its final DAP bytes before ending the stream with a normal close frame, records
+// the ended main session in its client session record while pruning its entries, and leaves independently observed
+// application status unchanged.
 func TestProjectDebugServingAdapterCompletion(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -1306,15 +1307,12 @@ func TestProjectDebugServingAdapterCompletion(t *testing.T) {
 		if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {
 			return false, getErr
 		}
-		if current.GetProjectStatus().Debug == nil || len(current.GetProjectStatus().Debug.Executions) != 1 || len(current.GetProjectStatus().Debug.Sessions) != 1 {
-			return false, nil
-		}
-		if current.GetProjectStatus().Debug.Sessions[0].Phase != apiv2.ProjectDebugPhaseExited {
+		debug := current.GetProjectStatus().Debug
+		if record := debug.ClientSession(""); record == nil || record.Phase != apiv2.ProjectDebugPhaseExited ||
+			len(debug.Sessions) != 0 || len(debug.Executions) != 0 {
 			return false, nil
 		}
 		require.Equal(t, apiv2.ProjectPhaseReady, current.GetProjectStatus().Phase)
-		require.NotNil(t, current.GetProjectStatus().Debug.Executions[0].ExitCode)
-		require.Equal(t, int32(7), *current.GetProjectStatus().Debug.Executions[0].ExitCode)
 		return true, nil
 	}))
 }

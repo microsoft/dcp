@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -288,45 +289,41 @@ func TestProjectDebugStatusDeletionAndReplacement(t *testing.T) {
 	require.Nil(t, replacement.GetProjectStatus().Debug)
 }
 
-// Verifies that pruneDebugHistory removes successfully finished sessions, including those holding reported processes,
-// and successfully finished executions no remaining session references, while keeping active and failed sessions, each
-// client session group's primary, sessions ended by DCP-initiated shutdown, failed, primary and referenced executions,
-// exited executions reporting a failed launch or unconfirmed descendant cleanup, and every execution while a session may
-// still reference one it is acquiring.
+// Verifies that pruneDebugHistory removes successfully finished sessions, including client session group streams and
+// sessions holding reported processes, and successfully finished executions no remaining session references, while keeping active
+// and failed sessions, sessions ended by DCP-initiated shutdown, client session records, failed, primary and referenced
+// executions, exited executions reporting a failed launch or unconfirmed descendant cleanup, and every execution while a
+// session may still reference one it is acquiring.
 func TestProjectDebugHistoryPruning(t *testing.T) {
 	t.Parallel()
 	connected := &apiv2.ProjectDebugSessionProgress{Phase: apiv2.ProjectDebugConnectionDisconnected, StreamsConnected: true}
 	pid := int64(1234)
 	tracked := apiv2.ProjectDebugProcessStatus{ID: "tracked", PID: &pid, IdentityTimestamp: metav1.NowMicro(),
 		Observation: apiv2.ProjectDebugProcessObservation{Phase: apiv2.ProjectDebugProcessRunning}}
-	untracked := apiv2.ProjectDebugProcessStatus{ID: "untracked", PID: &pid, ContainerID: "container",
-		Observation: apiv2.ProjectDebugProcessObservation{Phase: apiv2.ProjectDebugProcessUnknown}}
 	exited, failed, running := apiv2.ProjectDebugPhaseExited, apiv2.ProjectDebugPhaseFailed, apiv2.ProjectDebugPhaseRunning
+	condition := func(reason apiv2.ConditionReason) []metav1.Condition {
+		return []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: metav1.ConditionFalse, Reason: string(reason)}}
+	}
 	debug := &apiv2.ProjectDebugStatus{
 		Sessions: []apiv2.ProjectDebugSessionStatus{
 			{ID: "never-connected", Phase: exited, ExecutionID: "setup"},
 			{ID: "main", Phase: exited, Progress: connected, ExecutionID: "main"},
-			{ID: "child", Phase: exited, Progress: connected, ExecutionID: "shared"},
 			{ID: "failed", Phase: failed, Progress: connected, ExecutionID: "failed-session"},
 			{ID: "running", Phase: running, Progress: connected, ExecutionID: "shared"},
-			{ID: "tab-primary", ClientSessionID: "tab", Phase: exited, Progress: connected},
-			{ID: "tab-child", ClientSessionID: "tab", Phase: exited, Progress: connected, ExecutionID: "tab"},
-			{ID: "target", Phase: exited, Progress: connected, ExecutionID: "target",
-				Processes: []apiv2.ProjectDebugProcessStatus{tracked}},
-			{ID: "untracked-target", Phase: exited, Progress: connected, ExecutionID: "container-primary",
-				Processes: []apiv2.ProjectDebugProcessStatus{untracked}},
-			{ID: "failed-execution", Phase: exited, Progress: connected, ExecutionID: "failed"},
+			{ID: "tab-parent", ClientSessionID: "tab", Phase: exited, Progress: connected, ExecutionID: "shared"},
+			{ID: "target", Phase: exited, Progress: connected, ExecutionID: "target", Processes: []apiv2.ProjectDebugProcessStatus{tracked}},
 			{ID: "stopped", Phase: exited, Progress: &apiv2.ProjectDebugSessionProgress{
 				Phase: apiv2.ProjectDebugConnectionDisconnected, StreamsConnected: true, ResourceTerminating: true}},
 		},
 		Executions: []apiv2.ProjectDebugExecutionStatus{
 			{ID: "setup", Phase: exited}, {ID: "main", Phase: exited}, {ID: "shared", Phase: exited},
-			{ID: "failed-session", Phase: exited}, {ID: "tab", Phase: exited}, {ID: "target", Phase: exited},
+			{ID: "failed-session", Phase: exited}, {ID: "target", Phase: exited},
 			{ID: "container-primary", Phase: exited, Primary: true}, {ID: "failed", Phase: failed}, {ID: "unreferenced", Phase: exited},
-			{ID: "descendants", Phase: exited, Conditions: []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: metav1.ConditionFalse,
-				Reason: string(apiv2.PhysicalProcessReasonDescendantCleanupUnconfirmed)}}},
-			{ID: "exited-launch-failure", Phase: exited, Conditions: []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: metav1.ConditionFalse,
-				Reason: string(apiv2.PhysicalProcessReasonLaunchFailed)}}},
+			{ID: "descendants", Phase: exited, Conditions: condition(apiv2.PhysicalProcessReasonDescendantCleanupUnconfirmed)},
+			{ID: "exited-launch-failure", Phase: exited, Conditions: condition(apiv2.PhysicalProcessReasonLaunchFailed)},
+		},
+		ClientSessions: []apiv2.ProjectDebugClientSessionStatus{
+			{Phase: exited}, {ClientSessionID: "tab", Phase: exited},
 		},
 	}
 	sessionIDs := func() []string {
@@ -343,22 +340,103 @@ func TestProjectDebugHistoryPruning(t *testing.T) {
 		}
 		return ids
 	}
+	retainedExecutions := []string{"shared", "failed-session", "container-primary", "failed", "descendants", "exited-launch-failure"}
 
 	pruneDebugHistory(debug)
-	require.Equal(t, []string{"main", "failed", "running", "tab-primary", "stopped"}, sessionIDs())
-	require.Equal(t, []string{"main", "shared", "failed-session", "container-primary", "failed", "descendants", "exited-launch-failure"}, executionIDs())
+	require.Equal(t, []string{"failed", "running", "stopped"}, sessionIDs())
+	require.Equal(t, retainedExecutions, executionIDs())
+	require.Len(t, debug.ClientSessions, 2)
 
 	// An adapter can finish before the session acquiring it records its execution ID.
 	debug.Sessions = append(debug.Sessions, apiv2.ProjectDebugSessionStatus{ID: "acquiring", Phase: apiv2.ProjectDebugPhasePending})
 	debug.Executions = append(debug.Executions, apiv2.ProjectDebugExecutionStatus{ID: "finished-early", Phase: exited})
 	pruneDebugHistory(debug)
-	require.Equal(t, []string{"main", "shared", "failed-session", "container-primary", "failed", "descendants", "exited-launch-failure", "finished-early"}, executionIDs())
+	require.Equal(t, append(slices.Clone(retainedExecutions), "finished-early"), executionIDs())
 	acquiring := &debug.Sessions[len(debug.Sessions)-1]
 	acquiring.ExecutionID, acquiring.Phase = "finished-early", running
 	pruneDebugHistory(debug)
-	require.Equal(t, []string{"main", "shared", "failed-session", "container-primary", "failed", "descendants", "exited-launch-failure", "finished-early"}, executionIDs())
+	require.Equal(t, append(slices.Clone(retainedExecutions), "finished-early"), executionIDs())
 	acquiring.Phase = exited
 	pruneDebugHistory(debug)
-	require.Equal(t, []string{"main", "failed", "running", "tab-primary", "stopped"}, sessionIDs())
-	require.Equal(t, []string{"main", "shared", "failed-session", "container-primary", "failed", "descendants", "exited-launch-failure"}, executionIDs())
+	require.Equal(t, []string{"failed", "running", "stopped"}, sessionIDs())
+	require.Equal(t, retainedExecutions, executionIDs())
+}
+
+// Verifies that projectDebugStatusWriter starts a client session group's record when its first stream connects, keeps
+// the group running while any of its streams is pending or running, records the outcome of its last stream to end, does
+// not restart an ended group, and rejects new streams for an ended named group.
+func TestProjectDebugClientSessionRecords(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	apiClient, writer := startProjectDebugStatusServer(t, ctx)
+	project := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "client-sessions"},
+		Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Process: apiv2.ProjectProcessTemplate{
+			LogicalProcessConfig: apiv2.LogicalProcessConfig{ExecutablePath: "unused"},
+		}, DebugAdapter: &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}
+	require.NoError(t, apiClient.Create(ctx, project))
+	connected := &apiv2.ProjectDebugSessionProgress{Phase: apiv2.ProjectDebugConnectionConnected, StreamsConnected: true}
+	register := func(id, clientSessionID string, phase apiv2.ProjectDebugPhase) *apiv2.ProjectDebugSessionStatus {
+		t.Helper()
+		session := &apiv2.ProjectDebugSessionStatus{ID: id, ClientSessionID: clientSessionID, Phase: phase}
+		_, registerErr := writer.update(ctx, project.NamespacedName(), project.UID, nil, session)
+		require.NoError(t, registerErr)
+		return session
+	}
+	connect := func(session *apiv2.ProjectDebugSessionStatus, progress *apiv2.ProjectDebugSessionProgress) *apiv2.ProjectDebugStatus {
+		t.Helper()
+		updated, progressErr := writer.updateProgress(ctx, project.NamespacedName(), project.UID, session.ID, progress)
+		require.NoError(t, progressErr)
+		return updated.GetProjectStatus().Debug
+	}
+	finish := func(session *apiv2.ProjectDebugSessionStatus, phase apiv2.ProjectDebugPhase) *apiv2.ProjectDebugStatus {
+		t.Helper()
+		session.Phase, session.FinishedAt = phase, metav1.NowMicro()
+		updated, finishErr := writer.update(ctx, project.NamespacedName(), project.UID, nil, session)
+		require.NoError(t, finishErr)
+		return updated.GetProjectStatus().Debug
+	}
+
+	running, pending := apiv2.ProjectDebugPhaseRunning, apiv2.ProjectDebugPhasePending
+	terminating := connected.DeepCopy()
+	terminating.Phase, terminating.ResourceTerminating = apiv2.ProjectDebugConnectionTerminating, true
+
+	parent, child := register("parent", "tab", running), register("child", "tab", pending)
+	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+	require.Nil(t, project.Status.Debug.ClientSession("tab"), "a group starts only when one of its streams connects")
+	debug := connect(parent, connected)
+	require.Equal(t, []apiv2.ProjectDebugClientSessionStatus{{ClientSessionID: "tab", Phase: running}}, debug.ClientSessions)
+	debug = finish(parent, apiv2.ProjectDebugPhaseExited)
+	require.Equal(t, running, debug.ClientSession("tab").Phase, "a pending child stream keeps its group running")
+
+	child.Phase = running
+	_, childErr := writer.update(ctx, project.NamespacedName(), project.UID, nil, child)
+	require.NoError(t, childErr)
+	debug = connect(child, terminating)
+	require.False(t, debug.ClientSession("tab").ResourceTerminating, "the outcome is recorded only when the group ends")
+	debug = finish(child, apiv2.ProjectDebugPhaseFailed)
+	record := debug.ClientSession("tab")
+	require.Equal(t, apiv2.ProjectDebugPhaseFailed, record.Phase, "the group ends with its last stream's outcome")
+	require.True(t, record.ResourceTerminating)
+	require.Equal(t, child.FinishedAt.Time.Truncate(time.Microsecond), record.FinishedAt.Time.Truncate(time.Microsecond))
+	_, endedErr := writer.update(ctx, project.NamespacedName(), project.UID, nil,
+		&apiv2.ProjectDebugSessionStatus{ID: "late-child", ClientSessionID: "tab", Phase: pending})
+	require.True(t, apierrors.IsConflict(endedErr), "%v", endedErr)
+
+	main, attached := register("main", "", running), register("attached", "", running)
+	connect(main, connected)
+	connect(attached, connected)
+	debug = finish(main, apiv2.ProjectDebugPhaseExited)
+	require.Equal(t, running, debug.ClientSession("").Phase, "the default group runs while any of its streams runs")
+	debug = finish(attached, apiv2.ProjectDebugPhaseExited)
+	record = debug.ClientSession("")
+	require.Equal(t, apiv2.ProjectDebugPhaseExited, record.Phase)
+	require.False(t, record.ResourceTerminating)
+	require.Equal(t, attached.FinishedAt.Time.Truncate(time.Microsecond), record.FinishedAt.Time.Truncate(time.Microsecond))
+
+	// The default group admits streams until its run ends, but an ended group does not start again.
+	debug = connect(register("after", "", running), connected)
+	require.Equal(t, apiv2.ProjectDebugPhaseExited, debug.ClientSession("").Phase)
+	require.Len(t, debug.ClientSessions, 2)
+	require.Len(t, debug.Sessions, 2, "group records outlive their pruned session entries")
+	require.Equal(t, []string{"child", "after"}, []string{debug.Sessions[0].ID, debug.Sessions[1].ID})
 }

@@ -25,8 +25,9 @@ const MaxClientSessionIDLength = 128
 type ProjectDebugOptions struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
-	// ClientSessionID groups this debug stream with others that name the same ID into one logical debug session whose
-	// primary is its earliest-created stream that connects; streams of that session's child sessions supply the same ID.
+	// ClientSessionID groups this debug stream with others that name the same ID into one logical debug session. The
+	// session starts when its first stream connects and ends when none of its streams remains pending or running; streams
+	// of that session's child sessions supply the same ID. An ended session admits no new streams.
 	// Omitted streams form the default group. It is 1-128 characters of letters, digits, '.', '_' and '-', and requires a
 	// tcp-connect adapter, whose streams share one adapter instance.
 	ClientSessionID string `json:"clientSessionID,omitempty"`

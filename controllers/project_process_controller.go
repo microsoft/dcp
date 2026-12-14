@@ -475,11 +475,10 @@ func handleProjectProcessReady(
 	ctx context.Context, reconciler *ProjectProcessReconciler, resource *apiv2.ProjectProcess,
 	_ projectState, data *projectProcessData, log logr.Logger,
 ) objectChange {
-	// The main session is the default client session group's primary. Like the primary adapter of a container Project,
-	// its end ends an adapter-mode run; sessions that name a client session group do not end the run.
-	if mainSession := resource.Status.Debug.GroupPrimary(""); mainSession != nil &&
-		(mainSession.Phase == apiv2.ProjectDebugPhaseExited || mainSession.Phase == apiv2.ProjectDebugPhaseFailed) &&
-		!(resource.Spec.Stop && mainSession.Progress != nil && mainSession.Progress.ResourceTerminating) {
+	// The main session is the default client session group. Like the primary adapter of a container Project, its end ends
+	// an adapter-mode run; sessions that name a client session group do not end the run.
+	if mainSession := resource.Status.Debug.ClientSession(""); mainSession != nil &&
+		mainSession.Phase != apiv2.ProjectDebugPhaseRunning && !(resource.Spec.Stop && mainSession.ResourceTerminating) {
 		data.state, data.reason, data.message = projectStateExited, apiv2.ProjectReasonCompleted, "The main debug session has ended."
 		data.finishedAt = mainSession.FinishedAt
 		return reconciler.syncProjectEndpoints(ctx, resource, data, log)
@@ -507,7 +506,7 @@ func handleProjectProcessStopping(
 		if resource.Status.Debug != nil && len(resource.Status.Debug.Sessions) > 0 {
 			message = "Debug sessions ended after stop was requested."
 		}
-		if mainSession := resource.Status.Debug.GroupPrimary(""); mainSession != nil && !mainSession.FinishedAt.IsZero() {
+		if mainSession := resource.Status.Debug.ClientSession(""); mainSession != nil && !mainSession.FinishedAt.IsZero() {
 			data.finishedAt = mainSession.FinishedAt
 		}
 		data.state, data.message = projectStateStopped, message

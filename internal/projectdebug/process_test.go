@@ -42,10 +42,6 @@ func TestProjectDebugProcessFieldOwnership(t *testing.T) {
 	session := &apiv2.ProjectDebugSessionStatus{ID: "session", Phase: apiv2.ProjectDebugPhaseRunning}
 	_, sessionErr := writer.update(ctx, project.NamespacedName(), project.UID, nil, session)
 	require.NoError(t, sessionErr)
-	// A connected session is its group's primary, which history pruning retains after completion.
-	_, progressErr := writer.updateProgress(ctx, project.NamespacedName(), project.UID, session.ID,
-		&apiv2.ProjectDebugSessionProgress{Phase: apiv2.ProjectDebugConnectionConnected, StreamsConnected: true})
-	require.NoError(t, progressErr)
 	unconfirmed, unconfirmedErr := writer.registerProcess(ctx, project.NamespacedName(), project.UID, session.ID, nil)
 	require.NoError(t, unconfirmedErr)
 	require.True(t, unconfirmed.GetProjectStatus().Debug.Sessions[0].ProcessTrackingUnconfirmed)
@@ -71,7 +67,8 @@ func TestProjectDebugProcessFieldOwnership(t *testing.T) {
 	registered.GetProjectStatus().Debug.Sessions[0].Processes[0].Name = "forged"
 	registered.GetProjectStatus().Debug.Sessions[0].Processes[0].Observation = apiv2.ProjectDebugProcessObservation{Phase: apiv2.ProjectDebugProcessRunning}
 	require.NoError(t, apiClient.Status().Update(ctx, registered))
-	session.Phase = apiv2.ProjectDebugPhaseExited
+	// A failed session is retained in history, so its completion can be inspected.
+	session.Phase = apiv2.ProjectDebugPhaseFailed
 	completed, completionErr := writer.update(ctx, project.NamespacedName(), project.UID, nil, session)
 	require.NoError(t, completionErr)
 	require.Len(t, completed.GetProjectStatus().Debug.Sessions[0].Processes, 2)
