@@ -503,14 +503,10 @@ func handleProjectProcessStopping(
 		return change | additionalReconciliationNeeded
 	}
 	if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeAdapter {
-		message := "Stop was requested before a debug session started."
-		if resource.Status.Debug != nil && len(resource.Status.Debug.Sessions) > 0 {
-			message = "Debug sessions ended after stop was requested."
-		}
 		if mainSession := resource.Status.Debug.ClientSession(""); mainSession != nil && !mainSession.FinishedAt.IsZero() {
 			data.finishedAt = mainSession.FinishedAt
 		}
-		data.state, data.message = projectStateStopped, message
+		data.state, data.message = projectStateStopped, "Stop was requested."
 		return change | additionalReconciliationNeeded
 	}
 	physical, lookupErr := reconciler.findProjectProcess(ctx, resource, data)
