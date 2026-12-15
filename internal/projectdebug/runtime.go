@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -99,9 +100,11 @@ type projectDebugExecution struct {
 	status      apiv2.ProjectDebugExecutionStatus
 	containerID string
 	// primary reports whether the adapter is the container's primary process rather than an exec'd command.
-	primary  bool
-	stopOnce sync.Once
-	stopErr  error
+	primary bool
+	// stopRequested reports that DCP initiated termination of a host adapter process that was still running.
+	stopRequested atomic.Bool
+	stopOnce      sync.Once
+	stopErr       error
 }
 
 type projectDebugTransport struct {
@@ -182,6 +185,10 @@ func (execution *projectDebugExecution) stopExecution() error {
 	var cleanupCtx context.Context
 	var cancel context.CancelFunc
 	var stopErr error
+	// An adapter that already exited ended on its own, even if its asynchronous exit callback has not run yet.
+	if !process.IsProcessGoneErr(execution.runtime.executor.CheckProcessRunning(execution.handle)) {
+		execution.stopRequested.Store(true)
+	}
 	if osutil.IsWindows() {
 		// Windows stops through an out-of-process monitor so it can attach to the adapter's console.
 		cleanupCtx, cancel = process.WithDetachedMonitoredProcessStopTimeout(execution.runtime.ctx)
@@ -363,14 +370,17 @@ func (runtime *projectDebugRuntime) launch(
 		if exitErr == nil && code != process.UnknownExitCode {
 			execution.status.ExitCode = &code
 		}
+		reason, message := "AdapterExited", "The adapter process exited."
+		if execution.stopRequested.Load() {
+			reason, message = adapterStoppedReason, "The adapter process exited after DCP requested its termination."
+		}
 		if exitErr != nil && !errors.Is(exitErr, context.Canceled) {
 			if code == process.UnknownExitCode {
 				execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.MicroTime{}
 			}
-			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("AdapterExited", exitErr.Error(), false, project.GetGeneration()))
-		} else {
-			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("AdapterExited", "The adapter process exited.", false, project.GetGeneration()))
+			message = exitErr.Error()
 		}
+		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition(reason, message, false, project.GetGeneration()))
 		close(execution.done)
 		publishErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil)
 		// The Project terminates retained adapters before its deletion completes, but their completion can be observed after it.
@@ -1205,6 +1215,10 @@ func (runtime *projectDebugRuntime) forgetOnExit(uid types.UID, provider *projec
 		provider.markStopped()
 	}
 }
+
+// adapterStoppedReason marks a host adapter execution that exited after DCP requested its termination, so a nonzero
+// exit code it reports is not an adapter failure.
+const adapterStoppedReason = "AdapterStopped"
 
 // debugCondition describes debug entry readiness; apply it with apimeta.SetStatusCondition so the transition
 // time changes only when readiness changes.

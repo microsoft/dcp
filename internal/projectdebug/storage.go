@@ -453,8 +453,14 @@ func (storage *projectDebugStorage) serve(
 		return
 	}
 	var sessionErr error
+	// bridged reports that dap.Bridge served the stream and therefore recorded its shutdown provenance.
+	var bridged bool
 	defer func() {
 		session.Phase, session.FinishedAt = apiv2.ProjectDebugPhaseExited, metav1.NowMicro()
+		if !bridged && errors.Is(context.Cause(ctx), dap.ErrShutdownRequested) {
+			// The bridge records DCP-initiated shutdown only for streams it serves, so a stream ended during setup records it here.
+			session.Progress = &apiv2.ProjectDebugSessionProgress{Phase: apiv2.ProjectDebugConnectionDisconnected, ResourceTerminating: true}
+		}
 		apimeta.SetStatusCondition(&session.Conditions, debugCondition("SessionClosed", "The debug session closed.", false, project.GetGeneration()))
 		if sessionErr != nil {
 			session.Phase = apiv2.ProjectDebugPhaseFailed
@@ -552,6 +558,7 @@ func (storage *projectDebugStorage) serve(
 			time.Now().Add(100*time.Millisecond))
 		return connection.Close()
 	}
+	bridged = true
 	sessionErr = dap.Bridge(ctx,
 		&debugDAPTransport{reader: bufio.NewReader(stream), writer: stream, close: closeClient},
 		&debugDAPTransport{reader: bufio.NewReader(transport), writer: transport, close: transport.Close},
