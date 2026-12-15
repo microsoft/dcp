@@ -295,7 +295,7 @@ type ProjectDebugStatus struct {
 	// +listType=map
 	// +listMapKey=id
 	Executions []ProjectDebugExecutionStatus `json:"executions,omitempty"`
-	// Sessions contains pending, active, and completed debug stream observations.
+	// Sessions contains pending, active, and failed debug stream observations; sessions that ended successfully are pruned.
 	// +listType=map
 	// +listMapKey=id
 	Sessions []ProjectDebugSessionStatus `json:"sessions,omitempty"`
@@ -372,7 +372,8 @@ type ProjectDebugSessionStatus struct {
 	ExecutionID string `json:"executionID,omitempty"`
 	// Progress reports bridge-owned connection state and established DAP milestones.
 	Progress *ProjectDebugSessionProgress `json:"progress,omitempty"`
-	// Processes retains adapter-reported targets independently of the stream and adapter lifetimes.
+	// Processes reports adapter-reported targets independently of the adapter lifetime; they are removed with the session
+	// entry when it is pruned.
 	// +listType=map
 	// +listMapKey=id
 	Processes []ProjectDebugProcessStatus `json:"processes,omitempty"`

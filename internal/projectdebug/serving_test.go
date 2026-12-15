@@ -65,7 +65,8 @@ type adapterServingExecutor struct {
 	unconfirmed    atomic.Bool
 	incompleteTree atomic.Bool
 	// gateExitCallbacks holds each adapter's exit callback until StopProcess is called for it, modeling an exit callback
-	// that runs only after DCP has requested the adapter's termination.
+	// that runs only after DCP has requested the adapter's termination. Like OSExecutor, the held callback reports the
+	// cancellation of the adapter's context together with its exit code.
 	gateExitCallbacks atomic.Bool
 }
 
@@ -950,7 +951,7 @@ func (executor *adapterServingExecutor) StartProcess(
 		handler = process.ProcessExitHandlerFunc(func(pid process.Pid_t, code int32, exitErr error) {
 			select {
 			case <-gate:
-				gated.OnProcessExited(pid, code, exitErr)
+				gated.OnProcessExited(pid, code, errors.Join(exitErr, context.Canceled))
 			case <-executor.lifetime.Done():
 			}
 		})
@@ -1400,7 +1401,8 @@ func TestProjectDebugServingAdapterCompletion(t *testing.T) {
 
 // Verifies that an adapter that exits on its own records its own outcome, rather than DCP-initiated termination, so
 // pruning keeps its nonzero exit code: a per-stream adapter whose exit callback runs only after the release of its stream
-// requested its termination, and a retained shared tcp-connect adapter, which the release of its last stream does not stop.
+// requested its termination and reports that cancellation with its exit code, and a retained shared tcp-connect adapter,
+// which the release of its last stream does not stop.
 func TestProjectDebugServingAdapterOwnExitKeepsOutcome(t *testing.T) {
 	for _, testCase := range []struct {
 		mode    apiv2.DebugAdapterMode

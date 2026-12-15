@@ -127,8 +127,8 @@ func newProjectDebugStorage(
 func (storage *projectDebugStorage) New() runtime.Object {
 	return storage.runtime.writer.prototype.DeepCopyObject()
 }
-func (*projectDebugStorage) NamespaceScoped() bool                             { return true }
-func (*projectDebugStorage) ConnectMethods() []string                          { return []string{http.MethodGet} }
+func (*projectDebugStorage) NamespaceScoped() bool    { return true }
+func (*projectDebugStorage) ConnectMethods() []string { return []string{http.MethodGet} }
 func (*projectDebugStorage) NewConnectOptions() (runtime.Object, bool, string) {
 	return &apiv2.ProjectDebugOptions{}, false, ""
 }
@@ -234,8 +234,8 @@ func exitedRunRetainsSessions(project apiv2.ProjectObject) bool {
 }
 
 // validateDebugProjectSnapshot rejects a Project that cannot serve the session; an exited run admits only established
-// sessions that it retains, and an ended client session group admits only its established sessions.
-func validateDebugProjectSnapshot(selected, current apiv2.ProjectObject, clientSessionID string, established bool) error {
+// sessions that it retains.
+func validateDebugProjectSnapshot(selected, current apiv2.ProjectObject, established bool) error {
 	resource := current.GetGroupVersionResource().GroupResource()
 	if current.GetUID() != selected.GetUID() {
 		return apierrors.NewConflict(resource, current.GetName(), fmt.Errorf("project identity changed"))
@@ -249,10 +249,6 @@ func validateDebugProjectSnapshot(selected, current apiv2.ProjectObject, clientS
 	// The run has ended and cannot be resumed.
 	if current.GetProjectStatus().Phase == apiv2.ProjectPhaseExited && !(established && exitedRunRetainsSessions(current)) {
 		return apierrors.NewConflict(resource, current.GetName(), fmt.Errorf("project run has exited"))
-	}
-	// Client session groups are one-shot, like runs; the default group ends only with its run.
-	if !established && clientSessionEnded(current.GetProjectStatus().Debug, clientSessionID) {
-		return clientSessionEndedError(current, clientSessionID)
 	}
 	selectedContainer, selectedIsContainer := selected.(*apiv2.ProjectContainer)
 	currentContainer, currentIsContainer := current.(*apiv2.ProjectContainer)
@@ -273,8 +269,8 @@ func validateDebugProjectSnapshot(selected, current apiv2.ProjectObject, clientS
 // monitor watches the parent for prerequisite changes and cancellation for the entire debug request.
 // established reports whether the client stream has been upgraded; only established sessions may outlive the run.
 func (storage *projectDebugStorage) monitor(
-	ctx context.Context, selected apiv2.ProjectObject, clientSessionID string, ready chan<- apiv2.ProjectObject,
-	established *atomic.Bool, cancel context.CancelCauseFunc,
+	ctx context.Context, selected apiv2.ProjectObject, ready chan<- apiv2.ProjectObject, established *atomic.Bool,
+	cancel context.CancelCauseFunc,
 ) {
 	namespaceSource, supportsWatch := storage.namespaces.(rest.Watcher)
 	if !supportsWatch {
@@ -344,7 +340,7 @@ func (storage *projectDebugStorage) monitor(
 				cancel(errors.Join(dap.ErrShutdownRequested, fmt.Errorf("project was deleted")))
 				return
 			}
-			if validationErr := validateDebugProjectSnapshot(selected, snapshot, clientSessionID, established.Load()); validationErr != nil {
+			if validationErr := validateDebugProjectSnapshot(selected, snapshot, established.Load()); validationErr != nil {
 				if apierrors.IsForbidden(validationErr) || snapshot.GetProjectStatus().Phase == apiv2.ProjectPhaseExited {
 					validationErr = errors.Join(dap.ErrShutdownRequested, validationErr)
 				}
@@ -469,7 +465,7 @@ func (storage *projectDebugStorage) serve(
 	monitorDone := make(chan struct{})
 	go func() {
 		defer close(monitorDone)
-		storage.monitor(ctx, project, clientSessionID, ready, &established, cancel)
+		storage.monitor(ctx, project, ready, &established, cancel)
 	}()
 	defer func() { cancel(nil); <-monitorDone }()
 	var prepared apiv2.ProjectObject

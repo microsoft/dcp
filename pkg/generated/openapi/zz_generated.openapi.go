@@ -11141,7 +11141,7 @@ func schema_microsoft_dcp_api_v2_ProjectDebugSessionStatus(ref common.ReferenceC
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "Processes retains adapter-reported targets independently of the stream and adapter lifetimes.",
+							Description: "Processes reports adapter-reported targets independently of the adapter lifetime; they are removed with the session entry when it is pruned.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -11248,7 +11248,7 @@ func schema_microsoft_dcp_api_v2_ProjectDebugStatus(ref common.ReferenceCallback
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "Sessions contains pending, active, and completed debug stream observations.",
+							Description: "Sessions contains pending, active, and failed debug stream observations; sessions that ended successfully are pruned.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
