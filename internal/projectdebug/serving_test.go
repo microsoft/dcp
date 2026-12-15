@@ -1605,7 +1605,7 @@ func TestProjectDebugServingLaunchFailure(t *testing.T) {
 }
 
 // Verifies that ProjectDebugStorage refuses a TCP container adapter when the container is already running without a
-// claimed primary adapter, because only the attached primary start can bring up the shared TCP provider.
+// claimed primary adapter, because only the attached primary start can bring up the primary TCP adapter.
 func TestProjectDebugServingRejectsUnclaimedRunningTCPContainer(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
