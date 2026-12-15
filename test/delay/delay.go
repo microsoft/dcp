@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -132,6 +133,9 @@ func runMain(log logr.Logger) error {
 	}
 	if flags.childIgnoreSig && flags.childSpec == "" {
 		return fmt.Errorf("the %s flag requires %s", childIgnoreSigFlag, childSpecFlag)
+	}
+	if flags.childIgnoreSig && flags.holdPipe {
+		return fmt.Errorf("the %s and %s flags cannot be used together", childIgnoreSigFlag, holdPipeFlag)
 	}
 	if flags.stderrBytes < 0 {
 		return fmt.Errorf("the %s value cannot be negative", stderrBytesFlag)
@@ -280,7 +284,12 @@ func runChildrenAsNeeded() error {
 		childExecArgs = append(childExecArgs, "--"+reportReadyFlag)
 	}
 	if flags.childIgnoreSig {
+		// Children report readiness only after installing their signal handling, so a stop that follows cannot reach them
+		// before they ignore SIGTERM.
 		childExecArgs = append(childExecArgs, "--"+ignoreSigtermFlag)
+		if !flags.reportReady {
+			childExecArgs = append(childExecArgs, "--"+reportReadyFlag)
+		}
 		if len(descendantCounts) > 0 {
 			childExecArgs = append(childExecArgs, "--"+childIgnoreSigFlag)
 		}
@@ -295,6 +304,15 @@ func runChildrenAsNeeded() error {
 			cmd.Stdout = os.Stdout
 			cmd.Stderr = os.Stderr
 		}
+		var readyReader, readyWriter *os.File
+		if flags.childIgnoreSig {
+			var pipeErr error
+			readyReader, readyWriter, pipeErr = os.Pipe()
+			if pipeErr != nil {
+				return fmt.Errorf("could not create a child readiness pipe: %w", pipeErr)
+			}
+			cmd.Stdout = readyWriter
+		}
 
 		if flags.forkChildren {
 			process.ForkFromParent(cmd)
@@ -303,7 +321,14 @@ func runChildrenAsNeeded() error {
 		}
 
 		err = cmd.Start()
+		if readyWriter != nil {
+			// The child holds its own copy of the write end, so the reader sees EOF if it exits without reporting readiness.
+			_ = readyWriter.Close()
+		}
 		if err != nil {
+			if readyReader != nil {
+				_ = readyReader.Close()
+			}
 			return fmt.Errorf("could not start a child process: %w", err)
 		}
 
@@ -311,9 +336,35 @@ func runChildrenAsNeeded() error {
 		go func(cmd *exec.Cmd) {
 			_ = cmd.Wait()
 		}(cmd)
+
+		if readyReader != nil {
+			if readyErr := awaitChildReady(readyReader); readyErr != nil {
+				return readyErr
+			}
+		}
 	}
 
 	return nil
+}
+
+// awaitChildReady reads a child's output until it reports readiness, then discards the rest so the child never blocks
+// on a full pipe.
+func awaitChildReady(output *os.File) error {
+	reader := bufio.NewReader(output)
+	for {
+		line, readErr := reader.ReadString('\n')
+		if strings.HasPrefix(line, "Ready: ") {
+			go func() {
+				_, _ = io.Copy(io.Discard, reader)
+				_ = output.Close()
+			}()
+			return nil
+		}
+		if readErr != nil {
+			_ = output.Close()
+			return fmt.Errorf("child process exited before reporting readiness: %w", readErr)
+		}
+	}
 }
 
 // writeStderrOutput writes at least size bytes of output to stderr, in lines of stderrLineSize bytes.

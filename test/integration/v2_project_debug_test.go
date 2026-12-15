@@ -1136,11 +1136,11 @@ func TestV2ProjectProcessClientSessionGroups(t *testing.T) {
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, project)
 }
 
-// sharedProjectAdapter returns the identity of the single shared tcp-connect adapter execution recorded on a Project.
+// sharedProjectAdapter returns the identity of the single tcp-connect-shared adapter execution recorded on a Project.
 func sharedProjectAdapter(t *testing.T, project *apiv2.ProjectProcess) (string, process.ProcessHandle) {
 	t.Helper()
 	require.NotNil(t, project.Status.Debug)
-	require.Len(t, project.Status.Debug.Executions, 1, "tcp-connect sessions must share one adapter execution")
+	require.Len(t, project.Status.Debug.Executions, 1, "tcp-connect-shared sessions must share one adapter execution")
 	execution := project.Status.Debug.Executions[0]
 	require.NotNil(t, execution.PID)
 	pid, pidErr := process.Int64_ToPidT(*execution.PID)
@@ -1148,7 +1148,7 @@ func sharedProjectAdapter(t *testing.T, project *apiv2.ProjectProcess) (string, 
 	return execution.ID, process.NewHandle(pid, execution.IdentityTimestamp.Time)
 }
 
-// Verifies that the API server keeps a ProjectProcess's shared tcp-connect adapter running after its last stream ends
+// Verifies that the API server keeps a ProjectProcess's tcp-connect-shared adapter running after its last stream ends
 // and after the run ends, reusing it for new client session groups, and that the ProjectProcess controller terminates
 // it on stop only after the remaining sessions were shut down, without rewriting the exited outcome.
 func TestV2ProjectProcessRetainsSharedAdapterUntilStop(t *testing.T) {
@@ -1227,7 +1227,7 @@ func TestV2ProjectProcessRetainsSharedAdapterUntilStop(t *testing.T) {
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, project)
 }
 
-// Verifies that the ProjectProcess controller terminates an idle shared tcp-connect adapter before it reports Stopped on
+// Verifies that the ProjectProcess controller terminates an idle tcp-connect-shared adapter before it reports Stopped on
 // stop, and before it releases the Project on deletion, in both launch modes.
 func TestV2ProjectProcessTerminatesIdleAdapter(t *testing.T) {
 	t.Parallel()

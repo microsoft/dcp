@@ -156,11 +156,14 @@ func (r *ProjectProcessReconciler) stopProjectAdapter(
 			message:    fmt.Sprintf("Failed to stop debug adapter process %d: %v", handle.Pid, terminationErr),
 			retryAfter: time.Now().Add(r.ReconciliationDelay(LongDelay)),
 		}
-	} else if errors.Is(stopErr, process.ErrIncompleteProcessTree) {
+	} else if stopErr != nil && !process.IsProcessGoneErr(stopErr) {
+		// The root exited, but the tree stop failed or timed out, so its descendants may still be running.
 		log.Info("Debug adapter exited, but descendant cleanup could not be confirmed", "PID", handle.Pid, "Error", stopErr.Error())
 		termination.cleanupWarning = fmt.Sprintf("Debug adapter process %d exited, but cleanup of its descendant processes could not be confirmed: %v",
 			handle.Pid, stopErr)
 	}
+	// A root that was already gone when this stop began no longer identifies its descendants.
+	rootGoneBeforeStop := process.IsProcessGoneErr(stopErr)
 	queued := r.projects.QueueDeferredOpForStateKey(name, uid, func(current types.NamespacedName, stateKey types.UID, _ *apiv2.ProjectProcess) {
 		_, data := r.projects.BorrowByNamespacedName(current)
 		if data == nil {
@@ -169,6 +172,13 @@ func (r *ProjectProcessReconciler) stopProjectAdapter(
 		updated := data.Clone()
 		if updated.adapters == nil {
 			updated.adapters = make(map[process.ProcessHandle]projectAdapterTermination)
+		}
+		// After a failed attempt, the root may have exited while its descendants survived, as PhysicalProcess assumes.
+		if previous := updated.adapters[handle]; termination.confirmed && termination.cleanupWarning == "" &&
+			previous.message != "" && rootGoneBeforeStop {
+			termination.cleanupWarning = fmt.Sprintf(
+				"Debug adapter process %d exited after a failed stop attempt, so cleanup of its descendant processes could not be confirmed.",
+				handle.Pid)
 		}
 		updated.adapters[handle] = termination
 		_ = r.projects.Update(current, stateKey, updated)

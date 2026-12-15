@@ -10,16 +10,15 @@ package integration_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"syscall"
 	"testing"
-	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
@@ -137,13 +136,12 @@ func TestV2ProjectProcessWaitsForAdapterDescendantCleanup(t *testing.T) {
 			} else {
 				require.NoError(t, client.Patch(ctx, project, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
 			}
-			require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(context.Context) (bool, error) {
-				return process.IsProcessGoneErr(observer.CheckProcessRunning(adapter)), nil
-			}))
+			// Once the adapter's exit is recorded, only the queued stop of its descendants can keep the Project from finishing.
+			current := waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
+				return process.IsProcessGoneErr(observer.CheckProcessRunning(adapter)) && !slices.ContainsFunc(current.Status.Debug.Executions,
+					func(execution apiv2.ProjectDebugExecutionStatus) bool { return execution.FinishedAt.IsZero() }), nil
+			})
 			require.NoError(t, observer.CheckProcessRunning(child), "the child must outlive the adapter's own exit")
-			current := &apiv2.ProjectProcess{}
-			require.NoError(t, client.Get(ctx, project.NamespacedName(), current),
-				"the Project must keep its finalizer while the adapter's descendants are being stopped")
 			if !deleteProject {
 				require.Equal(t, apiv2.ProjectPhaseStopping, current.Status.Phase,
 					"the Project must stay Stopping while the adapter's descendants are being stopped")
