@@ -520,17 +520,10 @@ func handleProjectProcessStopping(
 		if !adaptersTerminated {
 			return change | additionalReconciliationNeeded
 		}
-		message := "Stop was requested before a debug session started."
-		if debug := resource.Status.Debug; debug != nil && len(debug.Sessions) > 0 {
-			message = "Debug sessions ended after stop was requested."
-		} else if debug != nil && (len(debug.ClientSessions) > 0 || len(debug.Executions) > 0) {
-			// Finished sessions are pruned, but no history is recorded once stop is requested, so a session started before stop.
-			message = "Stop was requested after a debug session started."
-		}
 		if mainSession := resource.Status.Debug.ClientSession(""); mainSession != nil && !mainSession.FinishedAt.IsZero() {
 			data.finishedAt = mainSession.FinishedAt
 		}
-		data.state, data.message = projectStateStopped, message
+		data.state, data.message = projectStateStopped, "Stop was requested."
 		return change | additionalReconciliationNeeded
 	}
 	physical, lookupErr := reconciler.findProjectProcess(ctx, resource, data)

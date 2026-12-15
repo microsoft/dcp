@@ -644,7 +644,7 @@ func TestV2ProjectPreparedEnvironmentSnapshot(t *testing.T) {
 }
 
 // Verifies that explicit stop moves Ready to Stopped without launching an application or discarding the prepared
-// input snapshot, and reports that stop was requested before any debug session started.
+// input snapshot.
 func TestV2ProjectProcessReadyStopsWithoutApplication(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -659,7 +659,7 @@ func TestV2ProjectProcessReadyStopsWithoutApplication(t *testing.T) {
 	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
 	stopped := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseStopped)
 	requireReadyCondition(t, stopped.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonStopped)
-	require.Equal(t, "Stop was requested before a debug session started.", stopped.Status.Conditions[0].Message)
+	require.Equal(t, "Stop was requested.", stopped.Status.Conditions[0].Message)
 	require.Equal(t, []string{"prepared"}, stopped.Status.EffectiveArgs)
 	require.Empty(t, testProcessExecutor.FindAll([]string{resource.Spec.Process.ExecutablePath}, "", nil))
 }

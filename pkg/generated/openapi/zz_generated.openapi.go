@@ -10656,7 +10656,7 @@ func schema_microsoft_dcp_api_v2_ProjectContainerTemplate(ref common.ReferenceCa
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "Ports declares named service-backed endpoints for the container. Endpoints are published while a direct application is running or a ready debug session's launch succeeded.",
+							Description: "Ports declares named service-backed endpoints for the container. Endpoints are published while a direct application is running or a ready debug session's launch or attach succeeded.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -10994,6 +10994,13 @@ func schema_microsoft_dcp_api_v2_ProjectDebugSessionProgress(ref common.Referenc
 					"attachRequested": {
 						SchemaProps: spec.SchemaProps{
 							Description: "AttachRequested records a client attach request, not successful target attachment.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"attachSucceeded": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AttachSucceeded records the adapter's successful attach response.",
 							Type:        []string{"boolean"},
 							Format:      "",
 						},
@@ -11666,7 +11673,7 @@ func schema_microsoft_dcp_api_v2_ProjectProcessTemplate(ref common.ReferenceCall
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "Ports declares named service-backed endpoints for the process. Endpoints are published while a direct application is running or a ready debug session's launch succeeded.",
+							Description: "Ports declares named service-backed endpoints for the process. Endpoints are published while a direct application is running or a ready debug session's launch or attach succeeded.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{

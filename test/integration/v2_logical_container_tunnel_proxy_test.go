@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/watch"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
@@ -422,6 +423,63 @@ func TestV2LogicalContainerTunnelProxyLifecycle(t *testing.T) {
 	require.NoFileExists(t, clientSecurityPath)
 	require.NoDirExists(t, filepath.Dir(clientSecurityPath))
 	require.NoError(t, client.Get(ctx, clientService.NamespacedName(), &apiv2.LogicalService{}))
+}
+
+// Verifies that LogicalContainerTunnelProxy does not rewrite the status of a running proxy when a reconciliation finds
+// nothing changed, so watchers do not receive a stream of modification events.
+func TestV2LogicalContainerTunnelProxyStatusSettlesWhenRunning(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	application, proxy := startLogicalTunnelApplication(t, ctx)
+	createRunningLogicalTunnelProxy(t, ctx, application, proxy)
+	waitObjectAssumesStateEx(t, ctx, client, logicalTunnelEndpointName(proxy), func(current *apiv2.ServiceEndpoint) (bool, error) {
+		return len(current.Spec.Addresses) > 0, nil
+	})
+	watchClient, watchClientErr := ctrl_client.NewWithWatch(clientConfig, ctrl_client.Options{Scheme: client.Scheme()})
+	require.NoError(t, watchClientErr)
+	// The API server does not filter watches by namespace, so events are matched by proxy UID.
+	watcher, watchErr := watchClient.Watch(ctx, &apiv2.LogicalContainerTunnelProxyList{})
+	require.NoError(t, watchErr)
+	defer watcher.Stop()
+	for observed := false; !observed; {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for the watch to report the tunnel proxy: %v", ctx.Err())
+		case event, isOpen := <-watcher.ResultChan():
+			require.True(t, isOpen, "the tunnel proxy watch closed before reporting the proxy")
+			require.NotEqual(t, watch.Error, event.Type, "the tunnel proxy watch failed: %v", event.Object)
+			current, isProxy := event.Object.(*apiv2.LogicalContainerTunnelProxy)
+			observed = isProxy && current.UID == proxy.UID && event.Type == watch.Added
+		}
+	}
+	// Updating a referenced service reconciles the running proxy without changing anything it reports.
+	hostName := types.NamespacedName{Namespace: proxy.Namespace, Name: proxy.Spec.Tunnels[0].ServerServiceRef}
+	require.NoError(t, retryOnConflictEx(ctx, client, hostName, func(updateCtx context.Context, current *apiv2.LogicalService) error {
+		if current.Annotations == nil {
+			current.Annotations = map[string]string{}
+		}
+		current.Annotations["tests.dcp.microsoft.com/reconcile"] = "true"
+		return client.Update(updateCtx, current)
+	}))
+	quietPeriod := time.NewTimer(2 * time.Second)
+	defer quietPeriod.Stop()
+	for settled := false; !settled; {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out observing the running tunnel proxy: %v", ctx.Err())
+		case <-quietPeriod.C:
+			settled = true
+		case event, isOpen := <-watcher.ResultChan():
+			require.True(t, isOpen, "the tunnel proxy watch closed while observing the running proxy")
+			require.NotEqual(t, watch.Error, event.Type, "the tunnel proxy watch failed: %v", event.Object)
+			current, isProxy := event.Object.(*apiv2.LogicalContainerTunnelProxy)
+			require.False(t, isProxy && current.UID == proxy.UID && event.Type == watch.Modified,
+				"a running tunnel proxy must not rewrite an unchanged status")
+		}
+	}
+	require.NoError(t, client.Delete(ctx, proxy))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, proxy)
 }
 
 // Verifies that LogicalContainerTunnelProxy prepares and deletes tunnels over authenticated gRPC and rejects a wrong-role token.

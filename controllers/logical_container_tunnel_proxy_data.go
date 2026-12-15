@@ -181,7 +181,7 @@ func (data *logicalTunnelProxyData) applyTo(proxy *apiv2.LogicalContainerTunnelP
 		return strings.Compare(left.Name, right.Name)
 	})
 	change := noChange
-	if !reflect.DeepEqual(proxy.Status.TunnelStatuses, statuses) {
+	if !slices.EqualFunc(proxy.Status.TunnelStatuses, statuses, apiv2.LogicalContainerTunnelStatus.Equal) {
 		proxy.Status.TunnelStatuses = statuses
 		change |= statusChanged
 	}
