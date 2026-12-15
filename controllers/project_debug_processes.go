@@ -45,37 +45,42 @@ type projectAdapterTermination struct {
 func (r *ProjectProcessReconciler) terminateProjectAdapters(
 	resource *apiv2.ProjectProcess, data *projectProcessData, log logr.Logger,
 ) (bool, string) {
-	terminated := true
-	// The adapter's finish time is recorded once its root exits, while the queued stop may still be stopping its
-	// descendants, so the stop must settle regardless of the recorded execution.
-	for _, termination := range data.adapters {
-		if termination.inProgress {
-			terminated = false
-		}
-	}
-	if resource.Status.Debug == nil {
-		if terminated {
-			return true, ""
-		}
-		return false, "Waiting for debug adapters to stop."
-	}
 	if data.adapters == nil {
 		data.adapters = make(map[process.ProcessHandle]projectAdapterTermination)
 	}
+	// A finish time confirms termination; container executions and failed launches have no host process identity.
+	var unfinished []process.ProcessHandle
+	if resource.Status.Debug != nil {
+		for _, execution := range resource.Status.Debug.Executions {
+			if !execution.FinishedAt.IsZero() || execution.PID == nil || execution.IdentityTimestamp.IsZero() {
+				continue
+			}
+			pid, pidErr := process.Int64_ToPidT(*execution.PID)
+			if pidErr != nil {
+				continue
+			}
+			handle := process.NewHandle(pid, execution.IdentityTimestamp.Time)
+			if handle.Validate() == nil {
+				unfinished = append(unfinished, handle)
+			}
+		}
+	}
+
+	terminated := true
+	for handle, termination := range data.adapters {
+		switch {
+		case termination.inProgress:
+			// The adapter's finish time is recorded once its root exits, while the queued stop may still be stopping its
+			// descendants, so the stop must settle regardless of the recorded execution.
+			terminated = false
+		case !termination.confirmed && !slices.Contains(unfinished, handle):
+			// The adapter exited after a failed stop attempt, before a retry ran, so its descendants were not stopped.
+			data.adapters[handle] = projectAdapterTermination{confirmed: true, cleanupWarning: adapterExitedAfterFailedStop(handle)}
+		}
+	}
+
 	var failures []string
-	for _, execution := range resource.Status.Debug.Executions {
-		// A finish time confirms termination; container executions and failed launches have no host process identity.
-		if !execution.FinishedAt.IsZero() || execution.PID == nil || execution.IdentityTimestamp.IsZero() {
-			continue
-		}
-		pid, pidErr := process.Int64_ToPidT(*execution.PID)
-		if pidErr != nil {
-			continue
-		}
-		handle := process.NewHandle(pid, execution.IdentityTimestamp.Time)
-		if handle.Validate() != nil {
-			continue
-		}
+	for _, handle := range unfinished {
 		termination := data.adapters[handle]
 		if termination.confirmed {
 			continue
@@ -105,6 +110,13 @@ func (r *ProjectProcessReconciler) terminateProjectAdapters(
 		return false, strings.Join(failures, " ")
 	}
 	return false, "Waiting for debug adapters to stop."
+}
+
+// adapterExitedAfterFailedStop describes an adapter whose root exited after a failed stop attempt, which leaves its
+// descendants unidentifiable and their cleanup unconfirmed.
+func adapterExitedAfterFailedStop(handle process.ProcessHandle) string {
+	return fmt.Sprintf("Debug adapter process %d exited after a failed stop attempt, so cleanup of its descendant processes could not be confirmed.",
+		handle.Pid)
 }
 
 // adapterRetryPending reports whether a failed debug adapter termination is waiting out its retry backoff.
@@ -176,9 +188,7 @@ func (r *ProjectProcessReconciler) stopProjectAdapter(
 		// After a failed attempt, the root may have exited while its descendants survived, as PhysicalProcess assumes.
 		if previous := updated.adapters[handle]; termination.confirmed && termination.cleanupWarning == "" &&
 			previous.message != "" && rootGoneBeforeStop {
-			termination.cleanupWarning = fmt.Sprintf(
-				"Debug adapter process %d exited after a failed stop attempt, so cleanup of its descendant processes could not be confirmed.",
-				handle.Pid)
+			termination.cleanupWarning = adapterExitedAfterFailedStop(handle)
 		}
 		updated.adapters[handle] = termination
 		_ = r.projects.Update(current, stateKey, updated)
