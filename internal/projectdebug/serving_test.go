@@ -118,8 +118,8 @@ func TestProjectDebugMonitorsAdapterBeforeRunningPublication(t *testing.T) {
 	require.True(t, process.IsProcessGoneErr(executor.CheckProcessRunning(execution.handle)))
 }
 
-// Verifies that unread adapter output fails the real debug endpoint at the backlog limit,
-// closes a non-reading client's connection, and releases stdio and TCP adapter executions.
+// Verifies that unread adapter output fails the real debug endpoint at the backlog limit, closes a non-reading client's
+// connection, stops per-stream stdio and TCP-callback adapters, and keeps the shared TCP-connect adapter running.
 func TestProjectDebugServingDisconnectsSlowClient(t *testing.T) {
 	for _, mode := range []apiv2.DebugAdapterMode{
 		apiv2.DebugAdapterModeStdio, apiv2.DebugAdapterModeTCPConnect, apiv2.DebugAdapterModeTCPCallback,
@@ -185,8 +185,12 @@ func TestProjectDebugServingDisconnectsSlowClient(t *testing.T) {
 			}
 			executions := executor.FindAll([]string{"test-adapter"}, "", nil)
 			require.Len(t, executions, 1)
+			handle := process.NewHandle(executions[0].PID, executions[0].StartedAt)
+			if mode == apiv2.DebugAdapterModeTCPConnect {
+				require.NoError(t, executor.CheckProcessRunning(handle), "the shared adapter must outlive its failed stream")
+				return
+			}
 			require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(context.Context) (bool, error) {
-				handle := process.NewHandle(executions[0].PID, executions[0].StartedAt)
 				return process.IsProcessGoneErr(executor.CheckProcessRunning(handle)), nil
 			}))
 		})
@@ -419,8 +423,9 @@ func TestProjectDebugServingSetupTimeout(t *testing.T) {
 	}
 }
 
-// Verifies that simultaneous TCP-connect requests share one provider, keep sibling sessions usable,
-// and a new request after final release launches a new execution rather than reusing a stopped provider.
+// Verifies that simultaneous TCP-connect requests share one provider and keep sibling sessions usable, that a new
+// request after final release reuses the retained provider, and that a request after the provider exits on its own
+// launches a new execution.
 func TestProjectDebugServingConcurrentProviderAcquisition(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -465,6 +470,23 @@ func TestProjectDebugServingConcurrentProviderAcquisition(t *testing.T) {
 			}
 		}
 		return true, nil
+	}))
+	reused, reusedErr := connectDebugServing(ctx, config, project)
+	require.NoError(t, reusedErr)
+	defer reused.Close()
+	executions := executor.FindAll([]string{"test-adapter"}, "", nil)
+	require.Len(t, executions, 1, "a new request must reuse the idle retained provider")
+	exchangeDebugBytes(t, ctx, reused)
+	closeDebugServing(t, reused)
+
+	executor.SimulateProcessExit(t, executions[0].PID, 0)
+	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
+		current := &apiv2.ProjectProcess{}
+		if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {
+			return false, getErr
+		}
+		return len(current.GetProjectStatus().Debug.Executions) == 1 &&
+			current.GetProjectStatus().Debug.Executions[0].Phase == apiv2.ProjectDebugPhaseExited, nil
 	}))
 	fresh, freshErr := connectDebugServing(ctx, config, project)
 	require.NoError(t, freshErr)
@@ -1317,12 +1339,12 @@ func TestProjectDebugServingAdapterCompletion(t *testing.T) {
 	}))
 }
 
-// Verifies that unconfirmed provider cleanup fails the session without a false execution finish time.
+// Verifies that unconfirmed adapter cleanup fails the session without a false execution finish time.
 func TestProjectDebugServingReportsUnconfirmedCleanup(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
 	apiClient, config, executor := startDebugServingTest(t, ctx)
-	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeStdio, "stdio")
 	connection, connectErr := connectDebugServing(ctx, config, project)
 	require.NoError(t, connectErr)
 	exchangeDebugBytes(t, ctx, connection)
@@ -1341,8 +1363,8 @@ func TestProjectDebugServingReportsUnconfirmedCleanup(t *testing.T) {
 	require.Len(t, executor.FindAll([]string{"test-adapter"}, "", nil), 1)
 }
 
-// Verifies that closing one shared-provider TCP connection bounds final output to a slow client
-// without stopping the provider or disrupting a sibling session.
+// Verifies that closing one shared-provider TCP connection bounds final output to a slow client without stopping the
+// provider or disrupting a sibling session, and that the provider stays running after its last session ends.
 func TestProjectDebugServingSharedConnectionEOFBoundsDrain(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, 0)
 	defer cancel()
@@ -1404,13 +1426,25 @@ func TestProjectDebugServingSharedConnectionEOFBoundsDrain(t *testing.T) {
 	handle := process.NewHandle(executions[0].PID, executions[0].StartedAt)
 	require.NoError(t, executor.CheckProcessRunning(handle))
 	closeDebugServing(t, second)
-	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(context.Context) (bool, error) {
-		return process.IsProcessGoneErr(executor.CheckProcessRunning(handle)), nil
+	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
+		current := &apiv2.ProjectProcess{}
+		if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {
+			return false, getErr
+		}
+		return !projectDebugSessionRunning(current.GetProjectStatus().Debug), nil
 	}))
+	require.NoError(t, executor.CheckProcessRunning(handle))
 }
 
-// Verifies that the actual debug subresource launches per-stream stdio/callback adapters or one
-// shared TCP-connect provider, relays unmodified DAP bytes, and cleans the provider only on final release.
+// projectDebugSessionRunning reports whether any recorded session is still pending or running.
+func projectDebugSessionRunning(debug *apiv2.ProjectDebugStatus) bool {
+	return debug != nil && slices.ContainsFunc(debug.Sessions, func(session apiv2.ProjectDebugSessionStatus) bool {
+		return !debugSessionFinished(&session)
+	})
+}
+
+// Verifies that the actual debug subresource launches per-stream stdio/callback adapters, stopped with their streams,
+// or one shared TCP-connect provider that stays running after its last stream ends, and relays unmodified DAP bytes.
 func TestProjectDebugServingTransportsAndSharing(t *testing.T) {
 	for _, testCase := range []struct {
 		mode       apiv2.DebugAdapterMode
@@ -1452,8 +1486,12 @@ func TestProjectDebugServingTransportsAndSharing(t *testing.T) {
 						return false, nil
 					}
 				}
+				expected := apiv2.ProjectDebugPhaseExited
+				if testCase.mode == apiv2.DebugAdapterModeTCPConnect {
+					expected = apiv2.ProjectDebugPhaseRunning
+				}
 				for _, execution := range current.GetProjectStatus().Debug.Executions {
-					if execution.Phase != apiv2.ProjectDebugPhaseExited {
+					if execution.Phase != expected {
 						return false, nil
 					}
 				}

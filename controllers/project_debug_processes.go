@@ -6,15 +6,156 @@
 package controllers
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
+	"github.com/microsoft/dcp/internal/dcpproc"
+	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
 )
+
+// projectAdapterTermination records a Project's termination of one recorded host debug adapter process.
+type projectAdapterTermination struct {
+	// inProgress reports that a queued stop has not reported its outcome yet.
+	inProgress bool
+	// confirmed reports that the adapter process is gone; it is never stopped again, because its PID may be reused.
+	confirmed bool
+	// message describes the last failed stop attempt.
+	message string
+	// retryAfter delays the next stop attempt after a failure.
+	retryAfter time.Time
+}
+
+// terminateProjectAdapters stops the recorded host debug adapters whose termination is unconfirmed and reports whether
+// none remains, with a message describing the wait. Callers wait for debug sessions to end first, so sessions can
+// disconnect gracefully, and no new adapter can be recorded once stop or deletion has begun.
+func (r *ProjectProcessReconciler) terminateProjectAdapters(
+	resource *apiv2.ProjectProcess, data *projectProcessData, log logr.Logger,
+) (bool, string) {
+	terminated := true
+	// The adapter's finish time is recorded once its root exits, while the queued stop may still be stopping its
+	// descendants, so the stop must settle regardless of the recorded execution.
+	for _, termination := range data.adapters {
+		if termination.inProgress {
+			terminated = false
+		}
+	}
+	if resource.Status.Debug == nil {
+		if terminated {
+			return true, ""
+		}
+		return false, "Waiting for debug adapters to stop."
+	}
+	if data.adapters == nil {
+		data.adapters = make(map[process.ProcessHandle]projectAdapterTermination)
+	}
+	var failures []string
+	for _, execution := range resource.Status.Debug.Executions {
+		// A finish time confirms termination; container executions and failed launches have no host process identity.
+		if !execution.FinishedAt.IsZero() || execution.PID == nil || execution.IdentityTimestamp.IsZero() {
+			continue
+		}
+		pid, pidErr := process.Int64_ToPidT(*execution.PID)
+		if pidErr != nil {
+			continue
+		}
+		handle := process.NewHandle(pid, execution.IdentityTimestamp.Time)
+		if handle.Validate() != nil {
+			continue
+		}
+		termination := data.adapters[handle]
+		if termination.confirmed {
+			continue
+		}
+		terminated = false
+		if termination.message != "" {
+			failures = append(failures, termination.message)
+		}
+		if termination.inProgress || time.Now().Before(termination.retryAfter) {
+			continue
+		}
+		name, uid := resource.NamespacedName(), resource.UID
+		enqueueErr := r.operationQueue.Enqueue(func(operationCtx context.Context) {
+			r.stopProjectAdapter(operationCtx, name, uid, handle, log)
+		})
+		if enqueueErr != nil {
+			log.Error(enqueueErr, "Failed to queue debug adapter termination", "PID", handle.Pid)
+			continue
+		}
+		termination.inProgress = true
+		data.adapters[handle] = termination
+	}
+	if terminated {
+		return true, ""
+	}
+	if len(failures) > 0 {
+		return false, strings.Join(failures, " ")
+	}
+	return false, "Waiting for debug adapters to stop."
+}
+
+// adapterRetryPending reports whether a failed debug adapter termination is waiting out its retry backoff.
+func (data *projectProcessData) adapterRetryPending() bool {
+	for _, termination := range data.adapters {
+		if !termination.inProgress && !termination.confirmed && time.Now().Before(termination.retryAfter) {
+			return true
+		}
+	}
+	return false
+}
+
+// stopProjectAdapter stops a recorded host debug adapter process tree and queues the outcome for reconciliation.
+func (r *ProjectProcessReconciler) stopProjectAdapter(
+	ctx context.Context, name types.NamespacedName, uid types.UID, handle process.ProcessHandle, log logr.Logger,
+) {
+	var stopErr error
+	if osutil.IsWindows() {
+		// Windows stops through an out-of-process monitor so it can attach to the adapter's console.
+		cleanupCtx, cleanupCancel := process.WithDetachedMonitoredProcessStopTimeout(ctx)
+		defer cleanupCancel()
+		stopErr = dcpproc.StopProcessTree(cleanupCtx, r.processExecutor, handle, log)
+	} else {
+		cleanupCtx, cleanupCancel := process.WithDetachedStopTimeout(ctx)
+		defer cleanupCancel()
+		stopErr = r.processExecutor.StopProcess(cleanupCtx, handle)
+	}
+	termination := projectAdapterTermination{confirmed: true}
+	runningErr := r.processExecutor.CheckProcessRunning(handle)
+	if !process.IsProcessGoneErr(runningErr) {
+		terminationErr := errors.Join(stopErr, runningErr, fmt.Errorf("adapter termination could not be confirmed"))
+		log.Error(terminationErr, "Failed to stop debug adapter", "PID", handle.Pid)
+		termination = projectAdapterTermination{
+			message:    fmt.Sprintf("Failed to stop debug adapter process %d: %v", handle.Pid, terminationErr),
+			retryAfter: time.Now().Add(r.ReconciliationDelay(LongDelay)),
+		}
+	} else if errors.Is(stopErr, process.ErrIncompleteProcessTree) {
+		log.Info("Debug adapter exited, but descendant cleanup could not be confirmed", "PID", handle.Pid, "Error", stopErr.Error())
+	}
+	queued := r.projects.QueueDeferredOpForStateKey(name, uid, func(current types.NamespacedName, stateKey types.UID, _ *apiv2.ProjectProcess) {
+		_, data := r.projects.BorrowByNamespacedName(current)
+		if data == nil {
+			return
+		}
+		updated := data.Clone()
+		if updated.adapters == nil {
+			updated.adapters = make(map[process.ProcessHandle]projectAdapterTermination)
+		}
+		updated.adapters[handle] = termination
+		_ = r.projects.Update(current, stateKey, updated)
+	})
+	if queued {
+		r.ScheduleReconciliation(name)
+	}
+}
 
 func registeredProjectProcess(entry apiv2.ProjectDebugProcessStatus) (process.ProcessHandle, error) {
 	if entry.ContainerID != "" || entry.TrackingError != "" || entry.PID == nil || entry.IdentityTimestamp.IsZero() {

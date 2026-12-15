@@ -28,6 +28,7 @@ import (
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/logger"
 	"github.com/microsoft/dcp/pkg/process"
+	"github.com/microsoft/dcp/pkg/resiliency"
 )
 
 const projectProcessOwnerUIDField = ".metadata.projectProcessOwnerUID"
@@ -61,6 +62,8 @@ type ProjectProcessReconciler struct {
 	*ReconcilerBase[apiv2.ProjectProcess, *apiv2.ProjectProcess]
 	projects        *ObjectStateMap[types.UID, projectProcessData, *projectProcessData, *apiv2.ProjectProcess]
 	processExecutor process.Executor
+	// operationQueue runs blocking debug adapter terminations outside reconciliation.
+	operationQueue *resiliency.WorkQueue
 }
 
 func NewProjectProcessReconciler(
@@ -70,6 +73,7 @@ func NewProjectProcessReconciler(
 		ReconcilerBase:  NewReconcilerBase[apiv2.ProjectProcess](client, reader, log, ctx),
 		projects:        NewObjectStateMap[types.UID, projectProcessData, *projectProcessData, *apiv2.ProjectProcess](),
 		processExecutor: executor,
+		operationQueue:  resiliency.NewWorkQueue(ctx, MaxConcurrentReconciles),
 	}
 }
 
@@ -92,6 +96,7 @@ func (r *ProjectProcessReconciler) SetupWithManager(mgr ctrl.Manager, name strin
 		Owns(&apiv2.PhysicalProcess{}).
 		Owns(&apiv2.ServiceEndpoint{}, builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
 		Watches(&apiv2.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToReconcileRequests(&apiv2.ProjectProcessList{}))).
+		WatchesRawSource(r.GetReconciliationEventSource()).
 		Named(name).Complete(r)
 }
 
@@ -115,6 +120,7 @@ func (r *ProjectProcessReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 	}
 
 	log = log.WithValues(logger.RESOURCE_LOG_STREAM_ID, resource.GetResourceId())
+	r.projects.RunDeferredOps(req.NamespacedName, &resource)
 	if !resource.DeletionTimestamp.IsZero() && !hasFinalizer(&resource, projectProcessFinalizer) {
 		r.projects.DeleteByNamespacedName(req.NamespacedName)
 		logger.ReleaseResourceLog(resource.GetResourceId())
@@ -174,6 +180,9 @@ func (r *ProjectProcessReconciler) manageProject(
 	if activeTargets && combined&additionalReconciliationNeeded == 0 {
 		combined |= additionalReconciliationNeeded
 		delay = MonitoringDelay
+	}
+	if combined&additionalReconciliationNeeded != 0 && data.adapterRetryPending() {
+		delay = LongDelay
 	}
 	return combined, delay
 }
@@ -490,7 +499,8 @@ func handleProjectProcessReady(
 	return reconciler.syncProjectEndpoints(ctx, resource, data, log)
 }
 
-// handleProjectProcessStopping waits for active debug sessions to end and then forwards stop to any owned physical process.
+// handleProjectProcessStopping waits for active debug sessions to end, then terminates the recorded debug adapters and
+// forwards stop to any owned physical process.
 func handleProjectProcessStopping(
 	ctx context.Context, reconciler *ProjectProcessReconciler, resource *apiv2.ProjectProcess,
 	_ projectState, data *projectProcessData, log logr.Logger,
@@ -501,10 +511,20 @@ func handleProjectProcessStopping(
 		data.reason, data.message = apiv2.ProjectReasonStopping, "Waiting for debug sessions and adapter cleanup to finish."
 		return change | additionalReconciliationNeeded
 	}
+	adaptersTerminated, adapterMessage := reconciler.terminateProjectAdapters(resource, data, log)
+	if !adaptersTerminated {
+		data.reason, data.message = apiv2.ProjectReasonStopping, adapterMessage
+	}
 	if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeAdapter {
+		if !adaptersTerminated {
+			return change | additionalReconciliationNeeded
+		}
 		message := "Stop was requested before a debug session started."
-		if resource.Status.Debug != nil && len(resource.Status.Debug.Sessions) > 0 {
+		if debug := resource.Status.Debug; debug != nil && len(debug.Sessions) > 0 {
 			message = "Debug sessions ended after stop was requested."
+		} else if debug != nil && (len(debug.ClientSessions) > 0 || len(debug.Executions) > 0) {
+			// Sessions shut down by stop are retained, so pruned history means every session ended before stop.
+			message = "Stop was requested after debug sessions ended."
 		}
 		if mainSession := resource.Status.Debug.ClientSession(""); mainSession != nil && !mainSession.FinishedAt.IsZero() {
 			data.finishedAt = mainSession.FinishedAt
@@ -518,14 +538,18 @@ func handleProjectProcessStopping(
 		return change | additionalReconciliationNeeded
 	}
 	if physical == nil {
-		data.state, data.message = projectStateStopped, "Stop was requested before a process was created."
+		if adaptersTerminated {
+			data.state, data.message = projectStateStopped, "Stop was requested before a process was created."
+		}
 		return change | additionalReconciliationNeeded
 	}
 	data.observePhysical(physical)
 	message := physicalStatusMessage("PhysicalProcess", physical.Status.Conditions)
 	switch logicalProcessPhysicalState(physical) {
 	case logicalProcessStateExited:
-		data.state, data.message = projectStateStopped, message
+		if adaptersTerminated {
+			data.state, data.message = projectStateStopped, message
+		}
 	case logicalProcessStateMissing, logicalProcessStateRuntimeFailed:
 		data.failMissing(message)
 	default:
@@ -541,6 +565,15 @@ func handleProjectProcessTerminal(
 	_ projectState, data *projectProcessData, log logr.Logger,
 ) objectChange {
 	change := reconciler.syncProjectEndpoints(ctx, resource, data, log)
+	// A run that ended keeps its idle debug adapters until stop is requested. Termination failures are only logged here,
+	// so the run's outcome message is preserved.
+	if resource.Spec.Stop {
+		if projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) {
+			change |= additionalReconciliationNeeded
+		} else if adaptersTerminated, _ := reconciler.terminateProjectAdapters(resource, data, log); !adaptersTerminated {
+			change |= additionalReconciliationNeeded
+		}
+	}
 	if data.physicalUID != "" {
 		// The lookup copy keeps lookup failures from replacing the terminal outcome.
 		lookupData := data.Clone()
@@ -599,8 +632,12 @@ func (r *ProjectProcessReconciler) handleDeletionRequest(
 		return additionalReconciliationNeeded, delay
 	}
 	_ = observeProjectProcesses(r.processExecutor, &resource.Status.ProjectCommonStatus, data, log)
+	adaptersTerminated, _ := r.terminateProjectAdapters(resource, data, log)
 	cleaned, cleanupErr := r.cleanupProjectProcesses(ctx, resource, data, log)
-	if !cleaned || cleanupErr != nil || !endpointsDeleted || endpointDeleteErr != nil {
+	if !adaptersTerminated || !cleaned || cleanupErr != nil || !endpointsDeleted || endpointDeleteErr != nil {
+		if data.adapterRetryPending() {
+			delay = LongDelay
+		}
 		return additionalReconciliationNeeded, delay
 	}
 	r.discardProjectData(resource.NamespacedName())
@@ -625,6 +662,8 @@ type projectProcessData struct {
 	physicalStatus *apiv2.PhysicalProcessStatus
 	runtimeLogs    *apiv2.LogSource
 	processes      map[process.ProcessHandle]apiv2.ProjectDebugProcessObservation
+	// adapters records the termination of recorded host debug adapter processes on stop or deletion.
+	adapters map[process.ProcessHandle]projectAdapterTermination
 }
 
 func (data *projectProcessData) Clone() *projectProcessData {
@@ -633,6 +672,7 @@ func (data *projectProcessData) Clone() *projectProcessData {
 	cloned.physicalStatus = data.physicalStatus.DeepCopy()
 	cloned.runtimeLogs = data.runtimeLogs.DeepCopy()
 	cloned.processes = maps.Clone(data.processes)
+	cloned.adapters = maps.Clone(data.adapters)
 	return &cloned
 }
 

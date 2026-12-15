@@ -51,7 +51,7 @@ type projectDebugRuntime struct {
 	containerRuntimes    map[string]containerAdapterRuntime
 	findContainerRuntime func(string) (containerAdapterRuntime, error)
 	// background tracks goroutines that can outlive the debug request that started them, such as the completion
-	// observation of a retained container adapter, so shutdown can wait for them before disposing the executor.
+	// observation of a retained adapter, so shutdown can wait for them before disposing the executor.
 	background sync.WaitGroup
 }
 
@@ -372,7 +372,9 @@ func (runtime *projectDebugRuntime) launch(
 			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("AdapterExited", "The adapter process exited.", false, project.GetGeneration()))
 		}
 		close(execution.done)
-		if publishErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil); publishErr != nil {
+		publishErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil)
+		// The Project terminates retained adapters before its deletion completes, but their completion can be observed after it.
+		if publishErr != nil && !apierrors.IsNotFound(publishErr) {
 			runtime.log.Error(publishErr, "Failed to publish debug adapter completion")
 		}
 	})
@@ -1017,6 +1019,17 @@ func (runtime *projectDebugRuntime) acquire(
 				return nil, nil, nil, ctx.Err()
 			}
 		}
+		if provider != nil && provider.completed() {
+			// A completed adapter is settled by forgetOnExit when idle, or by the release of its last stream, whose bridge
+			// ends with the adapter; a new session must not join it.
+			runtime.mu.Unlock()
+			select {
+			case <-provider.stopped:
+				continue
+			case <-ctx.Done():
+				return nil, nil, nil, ctx.Err()
+			}
+		}
 		first := provider == nil
 		if first {
 			startCtx, startCancel := context.WithTimeout(runtime.ctx, project.GetDebugAdapterConnectionTimeout())
@@ -1027,7 +1040,7 @@ func (runtime *projectDebugRuntime) acquire(
 				active.execution, active.initial, active.err = runtime.launch(startCtx, project, apiv2.DebugAdapterModeTCPConnect)
 				close(active.ready)
 				startCancel()
-				if active.err == nil && active.execution.containerID != "" {
+				if active.err == nil {
 					runtime.background.Go(func() { runtime.forgetOnExit(project.GetUID(), active) })
 				}
 			})
@@ -1055,7 +1068,12 @@ func (runtime *projectDebugRuntime) acquire(
 		}
 		connection, connectErr := provider.execution.connect(ctx)
 		if connectErr != nil {
-			return nil, nil, nil, errors.Join(connectErr, release())
+			releaseErr := release()
+			if !first && releaseErr == nil && ctx.Err() == nil && provider.completed() {
+				// The reused adapter exited while this session connected; its release settled it, so launch a new one.
+				continue
+			}
+			return nil, nil, nil, errors.Join(connectErr, releaseErr)
 		}
 		return provider.execution, &projectDebugTransport{Reader: connection, Writer: connection, close: connection.Close}, release, nil
 	}
@@ -1069,7 +1087,9 @@ func (runtime *projectDebugRuntime) release(uid types.UID, provider *projectDebu
 		return nil
 	}
 	if provider.retained() {
-		// Container runtimes cannot terminate an exec'd process, so the adapter stays available until it exits on its own.
+		// A shared adapter outlives its streams so clients can reconnect to it; it stays available until it exits on its
+		// own or its Project terminates it on stop or deletion. Container runtimes cannot terminate an exec'd process
+		// anyway, so a container adapter ends with its container.
 		initial := provider.initial
 		provider.initial = nil
 		runtime.mu.Unlock()
@@ -1111,14 +1131,15 @@ func (runtime *projectDebugRuntime) release(uid types.UID, provider *projectDebu
 	return stopErr
 }
 
-// retained reports whether an idle provider is a still-running container adapter; callers must hold runtime.mu.
+// retained reports whether an idle provider is a launched, still-running adapter; callers must hold runtime.mu.
+// A provider whose launch is still in flight is not retained, so abandoning its only acquisition stops it.
 func (provider *projectDebugProvider) retained() bool {
 	select {
 	case <-provider.ready:
 	default:
 		return false
 	}
-	if provider.err != nil || provider.execution.containerID == "" {
+	if provider.err != nil {
 		return false
 	}
 	select {
@@ -1126,6 +1147,24 @@ func (provider *projectDebugProvider) retained() bool {
 		return false
 	default:
 		return true
+	}
+}
+
+// completed reports whether a launched provider's adapter has completed; callers must hold runtime.mu.
+func (provider *projectDebugProvider) completed() bool {
+	select {
+	case <-provider.ready:
+	default:
+		return false
+	}
+	if provider.err != nil {
+		return false
+	}
+	select {
+	case <-provider.execution.done:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1142,12 +1181,17 @@ func (provider *projectDebugProvider) markStopped() {
 	provider.stopOnce.Do(func() { close(provider.stopped) })
 }
 
-// forgetOnExit removes an idle container provider once its adapter completes on its own.
+// forgetOnExit removes an idle provider once its adapter completes on its own or is terminated by its Project.
 func (runtime *projectDebugRuntime) forgetOnExit(uid types.UID, provider *projectDebugProvider) {
 	<-provider.execution.done
-	provider.execution.statusMu.Lock()
-	confirmed := provider.execution.status.Phase == apiv2.ProjectDebugPhaseExited && !provider.execution.status.FinishedAt.IsZero()
-	provider.execution.statusMu.Unlock()
+	confirmed := false
+	if provider.execution.containerID != "" {
+		provider.execution.statusMu.Lock()
+		confirmed = provider.execution.status.Phase == apiv2.ProjectDebugPhaseExited && !provider.execution.status.FinishedAt.IsZero()
+		provider.execution.statusMu.Unlock()
+	} else {
+		confirmed = process.IsProcessGoneErr(runtime.executor.CheckProcessRunning(provider.execution.handle))
+	}
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
 	if provider.refs != 0 || provider.stopping {

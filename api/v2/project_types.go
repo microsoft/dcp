@@ -83,7 +83,8 @@ type DebugAdapterMode string
 const (
 	// DebugAdapterModeStdio uses a separate adapter's stdin/stdout for each debug stream.
 	DebugAdapterModeStdio DebugAdapterMode = "stdio"
-	// DebugAdapterModeTCPConnect connects debug streams to a shared listening adapter provider.
+	// DebugAdapterModeTCPConnect connects debug streams to a shared listening adapter provider. The provider stays
+	// running between streams until it exits on its own or its Project is stopped or deleted.
 	// The adapter's listener is unauthenticated and reachable by any local process that can reach loopback.
 	DebugAdapterModeTCPConnect DebugAdapterMode = "tcp-connect"
 	// DebugAdapterModeTCPCallback accepts an outbound adapter connection on a separate listener per stream.
