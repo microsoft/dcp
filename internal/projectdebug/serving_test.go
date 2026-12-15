@@ -517,16 +517,23 @@ func TestProjectDebugServingParentStop(t *testing.T) {
 	require.NoError(t, apiClient.Patch(ctx, project, ctrlclient.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
 	_, _, readErr := connection.ReadMessage()
 	require.Error(t, readErr)
+	// The adapter ends itself on the injected disconnect, racing DCP's own stop on release. If DCP's stop wins, the
+	// execution records AdapterStopped and is pruned with its session; otherwise the adapter's own exit is kept.
+	var remaining []apiv2.ProjectDebugExecutionStatus
 	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
 		current := &apiv2.ProjectProcess{}
 		if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {
 			return false, getErr
 		}
-		// An adapter that DCP stopped is pruned from history once its session ends, so only its outcome is observed.
-		return !slices.ContainsFunc(current.GetProjectStatus().Debug.Executions, func(execution apiv2.ProjectDebugExecutionStatus) bool {
-			return execution.Phase != apiv2.ProjectDebugPhaseExited
-		}), nil
+		remaining = current.GetProjectStatus().Debug.Executions
+		return !slices.ContainsFunc(current.GetProjectStatus().Debug.Sessions, debugSessionActive) &&
+			!slices.ContainsFunc(remaining, func(execution apiv2.ProjectDebugExecutionStatus) bool {
+				return execution.Phase == apiv2.ProjectDebugPhasePending || execution.Phase == apiv2.ProjectDebugPhaseRunning
+			}), nil
 	}))
+	for _, execution := range remaining {
+		require.Equal(t, apiv2.ProjectDebugPhaseExited, execution.Phase)
+	}
 	executions := executor.FindAll([]string{"test-adapter"}, "", nil)
 	require.Len(t, executions, 1)
 	require.True(t, process.IsProcessGoneErr(executor.CheckProcessRunning(process.NewHandle(executions[0].PID, executions[0].StartedAt))))
