@@ -1106,12 +1106,7 @@ func (runtime *projectDebugRuntime) acquire(
 		}
 		connection, connectErr := provider.execution.connect(ctx)
 		if connectErr != nil {
-			releaseErr := release()
-			if !first && releaseErr == nil && ctx.Err() == nil && provider.completed() {
-				// The reused adapter exited while this session connected; its release settled it, so launch a new one.
-				continue
-			}
-			return nil, nil, nil, errors.Join(connectErr, releaseErr)
+			return nil, nil, nil, errors.Join(connectErr, release())
 		}
 		return provider.execution, &projectDebugTransport{Reader: connection, Writer: connection, close: connection.Close}, release, nil
 	}
@@ -1206,25 +1201,6 @@ func (provider *projectDebugProvider) retained() bool {
 		return false
 	default:
 		return true
-	}
-}
-
-// completed reports whether a launched provider's adapter has completed. It reads only fields set before the provider is
-// ready, so it does not require runtime.mu.
-func (provider *projectDebugProvider) completed() bool {
-	select {
-	case <-provider.ready:
-	default:
-		return false
-	}
-	if provider.err != nil {
-		return false
-	}
-	select {
-	case <-provider.execution.done:
-		return true
-	default:
-		return false
 	}
 }
 

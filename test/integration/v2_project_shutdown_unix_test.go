@@ -8,15 +8,18 @@
 package integration_test
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
@@ -85,4 +88,74 @@ func TestV2ProjectProcessCleansAdapterWithoutStoppingReportedTarget(t *testing.T
 	require.Equal(t, apiv2.ProjectDebugProcessRunning, stopped.Status.Debug.Sessions[0].Processes[0].Observation.Phase)
 	require.NoError(t, client.Delete(ctx, project))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, project)
+}
+
+// Verifies that the ProjectProcess controller keeps a Project Stopping on stop, and keeps its finalizer on deletion,
+// until the termination of an idle tcp-connect-shared adapter has stopped the adapter's descendants, even though the
+// adapter's own exit is recorded first.
+func TestV2ProjectProcessWaitsForAdapterDescendantCleanup(t *testing.T) {
+	t.Parallel()
+	for _, deleteProject := range []bool{false, true} {
+		name := "stop"
+		if deleteProject {
+			name = "delete"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+			t.Cleanup(cancel)
+			namespace := createV2ExecNamespace(t, ctx, client, "v2-project-adapter-descendants-"+name)
+			tool, toolErr := internaltest.GetTestToolPath("delay")
+			require.NoError(t, toolErr)
+			observer := process.NewOSExecutor(logr.Discard())
+			t.Cleanup(observer.Dispose)
+			project := serviceProjectProcess("project", namespace.Name, t.TempDir(), nil, nil)
+			// The adapter exits on SIGTERM, while its child ignores it until the stop's graceful deadline force-kills it.
+			project.Spec.DebugAdapter = &apiv2.DebugAdapterConfig{Directory: t.TempDir(),
+				Args: []string{tool, "--dap-listen", "{{port}}", "--child-spec", "1", "--child-ignore-sigterm", "--delay", "2m"},
+				Mode: apiv2.DebugAdapterModeTCPConnectShared}
+			require.NoError(t, client.Create(ctx, project))
+			waitProjectPhase(t, ctx, client, project, apiv2.ProjectPhaseReady)
+			connection, connectErr := connectProjectDebug(t, ctx, clientConfig, project, "tab")
+			require.NoError(t, connectErr)
+			t.Cleanup(func() { _ = connection.Close() })
+			sendProjectProtocolRequest(t, connection, `{"seq":1,"type":"request","command":"disconnect","arguments":{}}`)
+			readProjectDebugMessage(t, connection)
+			idle := waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
+				record := current.Status.Debug.ClientSession("tab")
+				return record != nil && record.Phase != apiv2.ProjectDebugPhaseRunning, nil
+			})
+			_, adapter := sharedProjectAdapter(t, idle)
+			tree, treeErr := process.GetProcessTree(ctx, adapter)
+			require.NoError(t, treeErr)
+			require.Len(t, tree, 2, "the adapter must have started its child")
+			child := tree[1]
+			t.Cleanup(func() { _ = observer.StopProcess(context.Background(), child) })
+
+			if deleteProject {
+				require.NoError(t, client.Delete(ctx, project))
+			} else {
+				require.NoError(t, client.Patch(ctx, project, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
+			}
+			require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(context.Context) (bool, error) {
+				return process.IsProcessGoneErr(observer.CheckProcessRunning(adapter)), nil
+			}))
+			require.NoError(t, observer.CheckProcessRunning(child), "the child must outlive the adapter's own exit")
+			current := &apiv2.ProjectProcess{}
+			require.NoError(t, client.Get(ctx, project.NamespacedName(), current),
+				"the Project must keep its finalizer while the adapter's descendants are being stopped")
+			if !deleteProject {
+				require.Equal(t, apiv2.ProjectPhaseStopping, current.Status.Phase,
+					"the Project must stay Stopping while the adapter's descendants are being stopped")
+			}
+
+			if deleteProject {
+				ctrl_testutil.WaitObjectDeleted(t, ctx, client, project)
+			} else {
+				waitProjectPhase(t, ctx, client, project, apiv2.ProjectPhaseStopped)
+			}
+			require.True(t, process.IsProcessGoneErr(observer.CheckProcessRunning(child)),
+				"the adapter's descendants must be stopped before the Project finishes stopping or is released")
+		})
+	}
 }

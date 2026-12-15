@@ -44,6 +44,7 @@ type delayFlagData struct {
 	exitCode       int
 	childSpec      string
 	ignoreSigTerm  bool
+	childIgnoreSig bool
 	holdPipe       bool
 	coupleChildren bool
 	forkChildren   bool
@@ -64,6 +65,7 @@ const (
 	exitCodeFlag       = "exit-code"
 	childSpecFlag      = "child-spec"
 	ignoreSigtermFlag  = "ignore-sigterm"
+	childIgnoreSigFlag = "child-ignore-sigterm"
 	holdPipeFlag       = "hold-pipe"
 	coupleChildrenFlag = "couple-children"
 	forkChildrenFlag   = "fork-children"
@@ -96,6 +98,7 @@ You can also ask it to exit with a specific exit code.`,
 	cmd.Flags().IntVarP(&flags.exitCode, exitCodeFlag, "e", 0, "The exit code to return when the program exits. If omitted, the program will exit with code 0.")
 	cmd.Flags().StringVar(&flags.childSpec, childSpecFlag, "", "How many child, grandchild, etc. processes to run. For example, the value '2,1' will result in running 2 child processes, each of which will run 1 child on their own (two children, and two grandchildren total). The children will use the same values for delay and exit code as the parent process. The parent process will NOT pass any signals to the children, so if signals are used to stop the program, they have to be sent to each descendant separately.")
 	cmd.Flags().BoolVar(&flags.ignoreSigTerm, ignoreSigtermFlag, false, "If specified, the program will ignore SIGTERM signal. SIGINT will still work as an early exit request.")
+	cmd.Flags().BoolVar(&flags.childIgnoreSig, childIgnoreSigFlag, false, "If specified with --child-spec, child processes and their descendants ignore SIGTERM, while this process keeps its own signal handling.")
 	cmd.Flags().BoolVar(&flags.holdPipe, holdPipeFlag, false, "If specified with --child-spec, children inherit stdout and stderr and keep those pipes open after the parent exits.")
 	cmd.Flags().BoolVar(&flags.coupleChildren, coupleChildrenFlag, false, "If specified, child processes stay in the parent's process group instead of being decoupled.")
 	cmd.Flags().BoolVar(&flags.forkChildren, forkChildrenFlag, false, "If specified, child processes are started in a separate process group; on Windows they are also started in a separate console.")
@@ -127,13 +130,20 @@ func runMain(log logr.Logger) error {
 	if flags.holdPipe && flags.childSpec == "" {
 		return fmt.Errorf("the %s flag requires %s", holdPipeFlag, childSpecFlag)
 	}
+	if flags.childIgnoreSig && flags.childSpec == "" {
+		return fmt.Errorf("the %s flag requires %s", childIgnoreSigFlag, childSpecFlag)
+	}
 	if flags.stderrBytes < 0 {
 		return fmt.Errorf("the %s value cannot be negative", stderrBytesFlag)
 	}
 	if flags.dapStdio || flags.dapListen != 0 {
-		if flags.childSpec != "" || flags.reportReady || flags.readyFile != "" || flags.echoStdio || flags.stderrBytes != 0 ||
+		if flags.reportReady || flags.readyFile != "" || flags.echoStdio || flags.stderrBytes != 0 || flags.holdPipe ||
 			(flags.dapStdio && flags.dapListen != 0) {
-			return fmt.Errorf("DAP mode cannot be combined with child or readiness output or with another DAP mode")
+			return fmt.Errorf("DAP mode cannot be combined with readiness output, inherited output pipes or another DAP mode")
+		}
+		// Children start before the adapter serves DAP, so they are part of its process tree once it is ready.
+		if childErr := runChildrenAsNeeded(); childErr != nil {
+			return childErr
 		}
 		if flags.dapStdio {
 			return serveDAP(os.Stdin, os.Stdout)
@@ -268,6 +278,12 @@ func runChildrenAsNeeded() error {
 	}
 	if flags.reportReady {
 		childExecArgs = append(childExecArgs, "--"+reportReadyFlag)
+	}
+	if flags.childIgnoreSig {
+		childExecArgs = append(childExecArgs, "--"+ignoreSigtermFlag)
+		if len(descendantCounts) > 0 {
+			childExecArgs = append(childExecArgs, "--"+childIgnoreSigFlag)
+		}
 	}
 	if flags.holdPipe && len(descendantCounts) > 0 {
 		childExecArgs = append(childExecArgs, "--"+holdPipeFlag)

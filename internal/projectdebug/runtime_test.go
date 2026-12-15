@@ -232,59 +232,44 @@ func TestProjectDebugAcquireRefusesWaiterWhenReleaseFencesProvider(t *testing.T)
 }
 
 // Verifies that projectDebugRuntime.acquire never joins a shared adapter that has exited: it waits for a completed
-// adapter that a stream still holds to be released, and relaunches when a reused adapter exits while the session
-// connects, rather than failing the session.
-func TestProjectDebugAcquireRelaunchesExitedSharedAdapter(t *testing.T) {
-	for _, scenario := range []string{"held-by-releasing-stream", "exits-while-connecting"} {
-		t.Run(scenario, func(t *testing.T) {
-			synctest.Test(t, func(test *testing.T) {
-				ctx := test.Context()
-				executor := internaltest.NewTestProcessExecutor(ctx)
-				defer executor.Dispose()
-				project := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "debug", UID: "project-uid"},
-					Spec: apiv2.ProjectProcessSpec{DebugAdapter: &apiv2.DebugAdapterConfig{Mode: apiv2.DebugAdapterModeTCPConnectShared}}}
-				// Without status storage, a relaunch fails at its first status write, which identifies the relaunch.
-				debugRuntime := newProjectDebugRuntime(ctx, executor, &projectDebugStatusWriter{prototype: project}, logr.Discard())
-				// The handle names no process the executor knows, so the adapter's termination is confirmed.
-				execution := &projectDebugExecution{runtime: debugRuntime, done: make(chan struct{}), cancel: func() {},
-					handle: process.NewHandle(4242, time.Now())}
-				execution.stopOnce.Do(func() {})
-				provider := &projectDebugProvider{shared: true, ready: make(chan struct{}), stopped: make(chan struct{}),
-					execution: execution, cancel: func() {}}
-				close(provider.ready)
-				if scenario == "held-by-releasing-stream" {
-					// The adapter exited while the stream that holds it is still releasing.
-					provider.refs = 1
-					close(execution.done)
-				}
-				debugRuntime.providers[project.GetUID()] = provider
+// adapter that a stream still holds to be released, then launches a new adapter.
+func TestProjectDebugAcquireDoesNotJoinExitedSharedAdapter(t *testing.T) {
+	synctest.Test(t, func(test *testing.T) {
+		ctx := test.Context()
+		executor := internaltest.NewTestProcessExecutor(ctx)
+		defer executor.Dispose()
+		project := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "debug", UID: "project-uid"},
+			Spec: apiv2.ProjectProcessSpec{DebugAdapter: &apiv2.DebugAdapterConfig{Mode: apiv2.DebugAdapterModeTCPConnectShared}}}
+		// Without status storage, a new launch fails at its first status write, which identifies the launch.
+		debugRuntime := newProjectDebugRuntime(ctx, executor, &projectDebugStatusWriter{prototype: project}, logr.Discard())
+		// The handle names no process the executor knows, so the adapter's termination is confirmed.
+		execution := &projectDebugExecution{runtime: debugRuntime, done: make(chan struct{}), cancel: func() {},
+			handle: process.NewHandle(4242, time.Now())}
+		execution.stopOnce.Do(func() {})
+		// The adapter exited while the stream that holds it is still releasing.
+		provider := &projectDebugProvider{shared: true, ready: make(chan struct{}), stopped: make(chan struct{}),
+			execution: execution, refs: 1, cancel: func() {}}
+		close(provider.ready)
+		close(execution.done)
+		debugRuntime.providers[project.GetUID()] = provider
 
-				acquired := make(chan error, 1)
-				go func() {
-					_, _, _, acquireErr := debugRuntime.acquire(ctx, project)
-					acquired <- acquireErr
-				}()
-				synctest.Wait()
-				select {
-				case acquireErr := <-acquired:
-					test.Fatalf("acquisition completed against an adapter that exited: %v", acquireErr)
-				default:
-				}
-				if scenario == "held-by-releasing-stream" {
-					require.Equal(test, 1, provider.refs, "a new session must not join an exited adapter")
-					require.NoError(test, debugRuntime.release(project.GetUID(), provider))
-				} else {
-					// The session joined the idle adapter and is dialing it when the adapter exits.
-					require.Equal(test, 1, provider.refs)
-					close(execution.done)
-				}
-				acquireErr := <-acquired
-				require.ErrorContains(test, acquireErr, "status storage is not initialized",
-					"the session must relaunch the adapter instead of failing against the exited one")
-				require.NotContains(test, acquireErr.Error(), "adapter exited before connection")
-			})
-		})
-	}
+		acquired := make(chan error, 1)
+		go func() {
+			_, _, _, acquireErr := debugRuntime.acquire(ctx, project)
+			acquired <- acquireErr
+		}()
+		synctest.Wait()
+		select {
+		case acquireErr := <-acquired:
+			test.Fatalf("acquisition completed against an adapter that exited: %v", acquireErr)
+		default:
+		}
+		require.Equal(test, 1, provider.refs, "a new session must not join an exited adapter")
+		require.NoError(test, debugRuntime.release(project.GetUID(), provider))
+		acquireErr := <-acquired
+		require.ErrorContains(test, acquireErr, "status storage is not initialized",
+			"the session must launch a new adapter instead of joining the exited one")
+	})
 }
 
 // Verifies that acquire settles an idle provider whose execution has already exited before forgetOnExit runs,

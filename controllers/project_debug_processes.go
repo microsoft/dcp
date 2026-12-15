@@ -6,10 +6,12 @@
 package controllers
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,6 +31,8 @@ type projectAdapterTermination struct {
 	inProgress bool
 	// confirmed reports that the adapter process is gone; it is never stopped again, because its PID may be reused.
 	confirmed bool
+	// cleanupWarning reports that the adapter process is gone, but cleanup of its descendants could not be confirmed.
+	cleanupWarning string
 	// message describes the last failed stop attempt.
 	message string
 	// retryAfter delays the next stop attempt after a failure.
@@ -113,6 +117,21 @@ func (data *projectProcessData) adapterRetryPending() bool {
 	return false
 }
 
+// withAdapterCleanupWarnings appends to a stop outcome message the warnings of terminated debug adapters whose
+// descendant cleanup could not be confirmed, because their executions no longer report it once pruned.
+func (data *projectProcessData) withAdapterCleanupWarnings(message string) string {
+	handles := slices.SortedFunc(maps.Keys(data.adapters), func(first, second process.ProcessHandle) int {
+		return cmp.Compare(first.Pid, second.Pid)
+	})
+	warnings := []string{message}
+	for _, handle := range handles {
+		if warning := data.adapters[handle].cleanupWarning; warning != "" {
+			warnings = append(warnings, warning)
+		}
+	}
+	return strings.Join(warnings, " ")
+}
+
 // stopProjectAdapter stops a recorded host debug adapter process tree and queues the outcome for reconciliation.
 func (r *ProjectProcessReconciler) stopProjectAdapter(
 	ctx context.Context, name types.NamespacedName, uid types.UID, handle process.ProcessHandle, log logr.Logger,
@@ -139,6 +158,8 @@ func (r *ProjectProcessReconciler) stopProjectAdapter(
 		}
 	} else if errors.Is(stopErr, process.ErrIncompleteProcessTree) {
 		log.Info("Debug adapter exited, but descendant cleanup could not be confirmed", "PID", handle.Pid, "Error", stopErr.Error())
+		termination.cleanupWarning = fmt.Sprintf("Debug adapter process %d exited, but cleanup of its descendant processes could not be confirmed: %v",
+			handle.Pid, stopErr)
 	}
 	queued := r.projects.QueueDeferredOpForStateKey(name, uid, func(current types.NamespacedName, stateKey types.UID, _ *apiv2.ProjectProcess) {
 		_, data := r.projects.BorrowByNamespacedName(current)

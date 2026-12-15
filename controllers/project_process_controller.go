@@ -523,7 +523,7 @@ func handleProjectProcessStopping(
 		if mainSession := resource.Status.Debug.ClientSession(""); mainSession != nil && !mainSession.FinishedAt.IsZero() {
 			data.finishedAt = mainSession.FinishedAt
 		}
-		data.state, data.message = projectStateStopped, "Stop was requested."
+		data.state, data.message = projectStateStopped, data.withAdapterCleanupWarnings("Stop was requested.")
 		return change | additionalReconciliationNeeded
 	}
 	physical, lookupErr := reconciler.findProjectProcess(ctx, resource, data)
@@ -533,7 +533,7 @@ func handleProjectProcessStopping(
 	}
 	if physical == nil {
 		if adaptersTerminated {
-			data.state, data.message = projectStateStopped, "Stop was requested before a process was created."
+			data.state, data.message = projectStateStopped, data.withAdapterCleanupWarnings("Stop was requested before a process was created.")
 		}
 		return change | additionalReconciliationNeeded
 	}
@@ -542,7 +542,7 @@ func handleProjectProcessStopping(
 	switch logicalProcessPhysicalState(physical) {
 	case logicalProcessStateExited:
 		if adaptersTerminated {
-			data.state, data.message = projectStateStopped, message
+			data.state, data.message = projectStateStopped, data.withAdapterCleanupWarnings(message)
 		}
 	case logicalProcessStateMissing, logicalProcessStateRuntimeFailed:
 		data.failMissing(message)
