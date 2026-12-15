@@ -165,8 +165,8 @@ func (storage *projectDebugStorage) Connect(
 	}
 	// Client session groups distinguish independent sessions that share one adapter instance; other transports give every
 	// stream its own adapter.
-	if clientSessionID != "" && project.GetDebugAdapter().EffectiveMode() != apiv2.DebugAdapterModeTCPConnect {
-		return nil, apierrors.NewBadRequest("clientSessionID requires a tcp-connect debug adapter, whose sessions share one adapter instance")
+	if clientSessionID != "" && project.GetDebugAdapter().EffectiveMode() != apiv2.DebugAdapterModeTCPConnectShared {
+		return nil, apierrors.NewBadRequest("clientSessionID requires a tcp-connect-shared debug adapter, whose sessions share one adapter instance")
 	}
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		storage.serve(writer, request, project, clientSessionID, responder)

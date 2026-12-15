@@ -4662,7 +4662,7 @@ func schema_microsoft_dcp_api_v2_ContainerDebugAdapterConfig(ref common.Referenc
 					},
 					"tcp": {
 						SchemaProps: spec.SchemaProps{
-							Description: "TCP configures the internal listener for tcp-connect adapters.",
+							Description: "TCP configures the internal listener for tcp-connect and tcp-connect-shared adapters.",
 							Ref:         ref(v2.DebugAdapterTCPConfig{}.OpenAPIModelName()),
 						},
 					},
@@ -10828,7 +10828,7 @@ func schema_microsoft_dcp_api_v2_ProjectDebugOptions(ref common.ReferenceCallbac
 					},
 					"clientSessionID": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ClientSessionID groups this debug stream with others that name the same ID into one logical debug session. The session starts when its first stream connects and ends when none of its streams remains pending or running; streams of that session's child sessions supply the same ID. An ended session admits no new streams. Omitted streams form the default group. It is 1-128 characters of letters, digits, '.', '_' and '-', and requires a tcp-connect adapter, whose streams share one adapter instance.",
+							Description: "ClientSessionID groups this debug stream with others that name the same ID into one logical debug session. The session starts when its first stream connects and ends when none of its streams remains pending or running; streams of that session's child sessions supply the same ID. An ended session admits no new streams. Omitted streams form the default group. It is 1-128 characters of letters, digits, '.', '_' and '-', and requires a tcp-connect-shared adapter, whose streams share one adapter instance.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
