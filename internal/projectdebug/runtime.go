@@ -367,7 +367,8 @@ func (runtime *projectDebugRuntime) launch(
 		execution.statusMu.Lock()
 		defer execution.statusMu.Unlock()
 		execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseExited, metav1.NowMicro()
-		if exitErr == nil && code != process.UnknownExitCode {
+		// Record the exit code even when exitErr is non-nil (for example, context.Canceled during shutdown).
+		if code != process.UnknownExitCode {
 			execution.status.ExitCode = &code
 		}
 		reason, message := "AdapterExited", "The adapter process exited."

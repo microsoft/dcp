@@ -65,7 +65,8 @@ type adapterServingExecutor struct {
 	unconfirmed    atomic.Bool
 	incompleteTree atomic.Bool
 	// gateExitCallbacks holds each adapter's exit callback until StopProcess is called for it, modeling an exit callback
-	// that runs only after DCP has requested the adapter's termination.
+	// that runs only after DCP has requested the adapter's termination. Like OSExecutor, the held callback reports the
+	// cancellation of the adapter's context together with its exit code.
 	gateExitCallbacks atomic.Bool
 }
 
@@ -933,7 +934,7 @@ func (executor *adapterServingExecutor) StartProcess(
 		handler = process.ProcessExitHandlerFunc(func(pid process.Pid_t, code int32, exitErr error) {
 			select {
 			case <-gate:
-				gated.OnProcessExited(pid, code, exitErr)
+				gated.OnProcessExited(pid, code, errors.Join(exitErr, context.Canceled))
 			case <-executor.lifetime.Done():
 			}
 		})
@@ -1381,9 +1382,9 @@ func TestProjectDebugServingAdapterCompletion(t *testing.T) {
 	}))
 }
 
-// Verifies that a shared tcp-connect adapter that exits on its own before DCP releases it records its own outcome, rather
-// than DCP-initiated termination, even when its exit callback runs only after DCP's stop request, so pruning keeps its
-// nonzero exit code.
+// Verifies that if a shared tcp-connect adapter exits on its own before release, its nonzero exit code is retained
+// rather than recorded as a DCP-initiated stop and pruned. This holds even when the delayed exit callback arrives after
+// release cancels the adapter context and includes a context cancellation error.
 func TestProjectDebugServingSharedAdapterExitBeforeRelease(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
