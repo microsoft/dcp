@@ -32,6 +32,7 @@ type SessionState struct {
 	LaunchRequested          bool
 	LaunchSucceeded          bool
 	AttachRequested          bool
+	AttachSucceeded          bool
 	AdapterInitialized       bool
 	ProcessReported          bool
 	ClientTerminating        bool
@@ -161,6 +162,9 @@ func (tracker *sessionTracker) message(direction Direction, message Message) err
 			}
 			if success && command == "launch" {
 				state.LaunchSucceeded = true
+			}
+			if success && command == "attach" {
+				state.AttachSucceeded = true
 			}
 			if !success {
 				var diagnostic string
