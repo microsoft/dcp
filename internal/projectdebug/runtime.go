@@ -631,7 +631,7 @@ func (runtime *projectDebugRuntime) launchContainer(
 		} else {
 			execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseExited, metav1.NowMicro()
 			execution.status.ExitCode = &code
-			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("AdapterExecExited",
+			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition(adapterExecExitedReason,
 				"The runtime reported completion of the container adapter command.", false, project.GetGeneration()))
 		}
 		close(execution.done)
@@ -1160,7 +1160,8 @@ func (provider *projectDebugProvider) retained() bool {
 	}
 }
 
-// completed reports whether a launched provider's adapter has completed; callers must hold runtime.mu.
+// completed reports whether a launched provider's adapter has completed. It reads only fields set before the provider is
+// ready, so it does not require runtime.mu.
 func (provider *projectDebugProvider) completed() bool {
 	select {
 	case <-provider.ready:
@@ -1222,6 +1223,9 @@ const adapterStoppedReason = "AdapterStopped"
 
 // adapterExitedReason marks a host adapter execution that exited without DCP's runtime requesting its termination.
 const adapterExitedReason = "AdapterExited"
+
+// adapterExecExitedReason marks an attached container adapter command whose completion the container runtime reported.
+const adapterExecExitedReason = "AdapterExecExited"
 
 // debugCondition describes debug entry readiness; apply it with apimeta.SetStatusCondition so the transition
 // time changes only when readiness changes.

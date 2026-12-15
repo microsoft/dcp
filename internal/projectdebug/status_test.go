@@ -289,9 +289,9 @@ func TestProjectDebugStatusDeletionAndReplacement(t *testing.T) {
 	require.Nil(t, replacement.GetProjectStatus().Debug)
 }
 
-// Verifies that projectDebugStatusWriter attributes the exit of a running host adapter recorded while its Project is
-// stopping to DCP, so its nonzero exit code is pruned like other DCP-initiated terminations, while an adapter that
-// exits before stop keeps its own outcome.
+// Verifies that projectDebugStatusWriter attributes the exit of a running host adapter or attached container adapter
+// command recorded while its Project is stopping to DCP, so its nonzero exit code is pruned like other DCP-initiated
+// terminations, while an adapter that exits before stop keeps its own outcome.
 func TestProjectDebugStatusAttributesProjectAdapterTermination(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -300,9 +300,12 @@ func TestProjectDebugStatusAttributesProjectAdapterTermination(t *testing.T) {
 		Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Process: apiv2.ProjectProcessTemplate{LogicalProcessConfig: apiv2.LogicalProcessConfig{ExecutablePath: "unused"}}, DebugAdapter: &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}
 	require.NoError(t, apiClient.Create(ctx, project))
 	pid, code := int64(1234), int32(1)
-	run := func(id string) *apiv2.ProjectDebugExecutionStatus {
+	run := func(id string, host bool) *apiv2.ProjectDebugExecutionStatus {
 		t.Helper()
-		execution := &apiv2.ProjectDebugExecutionStatus{ID: id, Phase: apiv2.ProjectDebugPhaseRunning, PID: &pid, IdentityTimestamp: metav1.NowMicro()}
+		execution := &apiv2.ProjectDebugExecutionStatus{ID: id, Phase: apiv2.ProjectDebugPhaseRunning}
+		if host {
+			execution.PID, execution.IdentityTimestamp = &pid, metav1.NowMicro()
+		}
 		_, runErr := writer.update(ctx, project.NamespacedName(), project.UID, execution, nil)
 		require.NoError(t, runErr)
 		return execution
@@ -310,20 +313,29 @@ func TestProjectDebugStatusAttributesProjectAdapterTermination(t *testing.T) {
 	exit := func(execution *apiv2.ProjectDebugExecutionStatus) {
 		t.Helper()
 		execution.Phase, execution.FinishedAt, execution.ExitCode = apiv2.ProjectDebugPhaseExited, metav1.NowMicro(), &code
+		reason := adapterExecExitedReason
+		if execution.PID != nil {
+			reason = adapterExitedReason
+		}
 		execution.Conditions = []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: metav1.ConditionFalse,
-			Reason: adapterExitedReason, Message: "The adapter process exited.", LastTransitionTime: metav1.Now()}}
+			Reason: reason, Message: "The adapter exited.", LastTransitionTime: metav1.Now()}}
 		_, exitErr := writer.update(ctx, project.NamespacedName(), project.UID, execution, nil)
 		require.NoError(t, exitErr)
 	}
-	ownExit, terminated := run("own-exit"), run("terminated")
+	ownExit, ownExecExit := run("own-exit", true), run("own-exec-exit", false)
+	terminated, execTerminated := run("terminated", true), run("exec-terminated", false)
 	exit(ownExit)
+	exit(ownExecExit)
 	require.NoError(t, apiClient.Patch(ctx, project, ctrlclient.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
 	exit(terminated)
+	exit(execTerminated)
 	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
 	executions := project.GetProjectStatus().Debug.Executions
-	require.Len(t, executions, 1, "an adapter terminated by its Project's stop is pruned despite its nonzero exit code")
+	require.Len(t, executions, 2, "adapters terminated by their Project's stop are pruned despite their nonzero exit codes")
 	require.Equal(t, "own-exit", executions[0].ID)
 	require.Equal(t, adapterExitedReason, executions[0].Conditions[0].Reason)
+	require.Equal(t, "own-exec-exit", executions[1].ID)
+	require.Equal(t, adapterExecExitedReason, executions[1].Conditions[0].Reason)
 }
 
 // Verifies that pruneDebugHistory removes successfully finished sessions, including client session group streams and

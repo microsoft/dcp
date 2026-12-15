@@ -522,10 +522,10 @@ func TestProjectDebugServingParentStop(t *testing.T) {
 		if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {
 			return false, getErr
 		}
-		if len(current.GetProjectStatus().Debug.Executions) != 1 {
-			return false, nil
-		}
-		return current.GetProjectStatus().Debug.Executions[0].Phase == apiv2.ProjectDebugPhaseExited, nil
+		// An adapter that DCP stopped is pruned from history once its session ends, so only its outcome is observed.
+		return !slices.ContainsFunc(current.GetProjectStatus().Debug.Executions, func(execution apiv2.ProjectDebugExecutionStatus) bool {
+			return execution.Phase != apiv2.ProjectDebugPhaseExited
+		}), nil
 	}))
 	executions := executor.FindAll([]string{"test-adapter"}, "", nil)
 	require.Len(t, executions, 1)
