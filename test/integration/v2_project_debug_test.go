@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -545,9 +546,13 @@ func TestV2ProjectProcessDirectDebugSessionFollowsApplication(t *testing.T) {
 	require.NoError(t, client.Patch(ctx, project, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
 	event := readProjectDebugMessage(t, connection)
 	require.JSONEq(t, `"terminated"`, string(event["event"]), "stop must shut down the attached session")
+	// The session that stop shut down gracefully is pruned with its finished adapter execution.
 	waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
-		return current.Status.Debug.Sessions[0].Phase != apiv2.ProjectDebugPhaseRunning &&
-			current.Status.Debug.Executions[0].Phase != apiv2.ProjectDebugPhaseRunning, nil
+		return !slices.ContainsFunc(current.Status.Debug.Sessions, func(session apiv2.ProjectDebugSessionStatus) bool {
+			return session.Phase == apiv2.ProjectDebugPhasePending || session.Phase == apiv2.ProjectDebugPhaseRunning
+		}) && !slices.ContainsFunc(current.Status.Debug.Executions, func(execution apiv2.ProjectDebugExecutionStatus) bool {
+			return execution.Phase == apiv2.ProjectDebugPhasePending || execution.Phase == apiv2.ProjectDebugPhaseRunning
+		}), nil
 	})
 	require.NoError(t, client.Delete(ctx, project))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, project)
@@ -611,8 +616,9 @@ func sendProjectProtocolRequest(t *testing.T, connection *websocket.Conn, body s
 	require.NoError(t, connection.WriteMessage(websocket.BinaryMessage, []byte(fmt.Sprintf("Content-Length: %d\r\n\r\n%s", len(body), body))))
 }
 
-// Verifies that a real adapter's DAP messages establish session milestones without request history,
-// publish debuggee exit independently, and retain terminal connection observations after shutdown.
+// Verifies that a real adapter's DAP messages establish session milestones without request history, publish debuggee
+// exit independently, retain terminal connection observations of a session that failed when its client disconnected, and
+// prune a session that DCP shut down gracefully when the Project was stopped or deleted.
 func TestV2ProjectProcessProtocolProgress(t *testing.T) {
 	t.Parallel()
 	for _, ending := range []string{"disconnect", "stop", "delete"} {
@@ -716,29 +722,27 @@ func TestV2ProjectProcessProtocolProgress(t *testing.T) {
 				event := readProjectDebugMessage(t, connection)
 				require.JSONEq(t, `"terminated"`, string(event["event"]))
 			}
-			completed := waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
-				session := current.Status.Debug.Sessions[0]
-				return (session.Phase == apiv2.ProjectDebugPhaseExited || session.Phase == apiv2.ProjectDebugPhaseFailed) &&
-					session.Progress != nil && session.Progress.Phase == apiv2.ProjectDebugConnectionDisconnected &&
-					session.Progress.ClientDisconnected && session.Progress.AdapterDisconnected, nil
-			})
-			retained := completed.Status.Debug.Sessions[0].Progress
-			require.True(t, retained.InitializeRequested)
-			require.True(t, retained.AdapterInitialized)
-			require.True(t, retained.LaunchRequested)
-			require.True(t, retained.AttachRequested)
-			require.Equal(t, progress.DebuggeeExitCode, retained.DebuggeeExitCode)
-			require.NotEmpty(t, retained.ClientDisconnectMessage)
-			require.NotEmpty(t, retained.AdapterDisconnectMessage)
-			if ending != "disconnect" {
-				require.True(t, retained.ResourceTerminating)
-				require.True(t, retained.AdapterTerminating)
-			}
 			switch ending {
 			case "disconnect":
+				completed := waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
+					session := current.Status.Debug.Sessions[0]
+					return session.Phase == apiv2.ProjectDebugPhaseFailed &&
+						session.Progress != nil && session.Progress.Phase == apiv2.ProjectDebugConnectionDisconnected &&
+						session.Progress.ClientDisconnected && session.Progress.AdapterDisconnected, nil
+				})
+				retained := completed.Status.Debug.Sessions[0].Progress
+				require.True(t, retained.InitializeRequested)
+				require.True(t, retained.AdapterInitialized)
+				require.True(t, retained.LaunchRequested)
+				require.True(t, retained.AttachRequested)
+				require.Equal(t, progress.DebuggeeExitCode, retained.DebuggeeExitCode)
+				require.NotEmpty(t, retained.ClientDisconnectMessage)
+				require.NotEmpty(t, retained.AdapterDisconnectMessage)
 				waitProjectPhase(t, ctx, client, project, apiv2.ProjectPhaseExited)
 			case "stop":
-				waitProjectPhase(t, ctx, client, project, apiv2.ProjectPhaseStopped)
+				waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
+					return current.Status.Phase == apiv2.ProjectPhaseStopped && len(current.Status.Debug.Sessions) == 0, nil
+				})
 			case "delete":
 				releaseProjectInspection(t, ctx, client, project)
 				ctrl_testutil.WaitObjectDeleted(t, ctx, client, project)
@@ -1106,7 +1110,6 @@ func TestV2ProjectProcessClientSessionGroups(t *testing.T) {
 	})
 	require.Equal(t, apiv2.ProjectPhaseExited, settled.Status.Phase)
 	require.Equal(t, exited.Status.FinishedAt, settled.Status.FinishedAt, "stop must not rewrite the exited outcome")
-	require.True(t, settled.Status.Debug.ClientSession("tab-2").ResourceTerminating)
 	require.NoError(t, client.Delete(ctx, project))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, project)
 }

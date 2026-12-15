@@ -154,14 +154,6 @@ func (writer *projectDebugStatusWriter) update(
 			} else {
 				storedSession := &debug.Sessions[sessionIndex]
 				nextSession.Progress = storedSession.Progress.DeepCopy()
-				// A stream that DCP shut down before its bridge published progress records that shutdown with its outcome.
-				if debugSessionFinished(nextSession) && !debugSessionFinished(storedSession) &&
-					sessionSnapshot.Progress != nil && sessionSnapshot.Progress.ResourceTerminating {
-					if nextSession.Progress == nil {
-						nextSession.Progress = &apiv2.ProjectDebugSessionProgress{Phase: apiv2.ProjectDebugConnectionDisconnected}
-					}
-					nextSession.Progress.ResourceTerminating = true
-				}
 				if storedSession.Phase == apiv2.ProjectDebugPhaseExited || storedSession.Phase == apiv2.ProjectDebugPhaseFailed {
 					nextSession.Phase, nextSession.FinishedAt = storedSession.Phase, storedSession.FinishedAt
 					nextSession.Conditions = slices.Clone(storedSession.Conditions)
@@ -211,7 +203,6 @@ func recordClientSession(debug *apiv2.ProjectDebugStatus, session *apiv2.Project
 		return
 	}
 	record.Phase, record.FinishedAt = session.Phase, session.FinishedAt
-	record.ResourceTerminating = session.Progress != nil && session.Progress.ResourceTerminating
 }
 
 func debugSessionFinished(session *apiv2.ProjectDebugSessionStatus) bool {
@@ -233,16 +224,14 @@ func clientSessionEndedError(project apiv2.ProjectObject, clientSessionID string
 		fmt.Errorf("debug session %q has ended", clientSessionID))
 }
 
-// pruneDebugHistory bounds finished history. It removes sessions that ended successfully unless they were ended by
-// DCP-initiated shutdown, and removes successfully finished executions that are not a container's primary adapter, report
-// neither a failed launch, unconfirmed descendant cleanup, nor a nonzero exit code of their own, and that no remaining
-// session references. Executions are
-// kept while a session is still acquiring its adapter, because it may yet reference an execution that has already
-// finished. Client session records are never pruned.
+// pruneDebugHistory bounds finished history. It removes sessions that ended successfully, and removes successfully
+// finished executions that are not a container's primary adapter, report neither a failed launch, unconfirmed descendant
+// cleanup, nor a nonzero exit code of their own, and that no remaining session references. Executions are kept while a
+// session is still acquiring its adapter, because it may yet reference an execution that has already finished. Client
+// session records are never pruned.
 func pruneDebugHistory(debug *apiv2.ProjectDebugStatus) {
-	// Controllers distinguish a requested stop from a run's natural end by DCP-initiated session shutdown.
 	debug.Sessions = slices.DeleteFunc(debug.Sessions, func(session apiv2.ProjectDebugSessionStatus) bool {
-		return session.Phase == apiv2.ProjectDebugPhaseExited && (session.Progress == nil || !session.Progress.ResourceTerminating)
+		return session.Phase == apiv2.ProjectDebugPhaseExited
 	})
 	referenced := make(map[string]bool, len(debug.Sessions))
 	for _, session := range debug.Sessions {

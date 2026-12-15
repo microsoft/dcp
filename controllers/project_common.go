@@ -272,18 +272,6 @@ func projectDebugSessionsActive(status *apiv2.ProjectCommonStatus) bool {
 	return false
 }
 
-func projectDebugShutdownInitiated(status *apiv2.ProjectCommonStatus) bool {
-	if status.Debug == nil {
-		return false
-	}
-	for _, session := range status.Debug.Sessions {
-		if session.Progress != nil && session.Progress.ResourceTerminating {
-			return true
-		}
-	}
-	return false
-}
-
 // syncProjectEndpoints publishes endpoints while a direct application is running or an adapter-launched session is ready.
 func syncProjectEndpoints[Resource apiv2.ProjectObject](
 	ctx context.Context, apiClient ctrl_client.Client, reader ctrl_client.Reader, resource Resource, data *projectData,

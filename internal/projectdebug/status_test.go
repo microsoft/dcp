@@ -290,8 +290,8 @@ func TestProjectDebugStatusDeletionAndReplacement(t *testing.T) {
 }
 
 // Verifies that pruneDebugHistory removes successfully finished sessions, including client session group streams and
-// sessions holding reported processes, and successfully finished executions no remaining session references, while keeping active
-// and failed sessions, sessions ended by DCP-initiated shutdown, client session records, failed, primary and referenced
+// sessions holding reported processes and sessions ended by DCP-initiated shutdown, and successfully finished executions no
+// remaining session references, while keeping active and failed sessions, client session records, failed, primary and referenced
 // executions, exited executions reporting a failed launch, unconfirmed descendant cleanup or a nonzero exit code of their
 // own, and every execution while a session may still reference one it is acquiring.
 func TestProjectDebugHistoryPruning(t *testing.T) {
@@ -347,7 +347,7 @@ func TestProjectDebugHistoryPruning(t *testing.T) {
 	retainedExecutions := []string{"shared", "failed-session", "container-primary", "failed", "descendants", "exited-launch-failure", "nonzero"}
 
 	pruneDebugHistory(debug)
-	require.Equal(t, []string{"failed", "running", "stopped"}, sessionIDs())
+	require.Equal(t, []string{"failed", "running"}, sessionIDs())
 	require.Equal(t, retainedExecutions, executionIDs())
 	require.Len(t, debug.ClientSessions, 2)
 
@@ -362,14 +362,13 @@ func TestProjectDebugHistoryPruning(t *testing.T) {
 	require.Equal(t, append(slices.Clone(retainedExecutions), "finished-early"), executionIDs())
 	acquiring.Phase = exited
 	pruneDebugHistory(debug)
-	require.Equal(t, []string{"failed", "running", "stopped"}, sessionIDs())
+	require.Equal(t, []string{"failed", "running"}, sessionIDs())
 	require.Equal(t, retainedExecutions, executionIDs())
 }
 
 // Verifies that projectDebugStatusWriter starts a client session group's record when its first stream connects, keeps
 // the group running while any of its streams is pending or running, records the outcome of its last stream to end, does
-// not restart an ended group, rejects new streams for an ended named group, and records DCP-initiated shutdown when the
-// group's last stream ends before its bridge published progress.
+// not restart an ended group, and rejects new streams for an ended named group.
 func TestProjectDebugClientSessionRecords(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -402,8 +401,6 @@ func TestProjectDebugClientSessionRecords(t *testing.T) {
 	}
 
 	running, pending := apiv2.ProjectDebugPhaseRunning, apiv2.ProjectDebugPhasePending
-	terminating := connected.DeepCopy()
-	terminating.Phase, terminating.ResourceTerminating = apiv2.ProjectDebugConnectionTerminating, true
 
 	parent, child := register("parent", "tab", running), register("child", "tab", pending)
 	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
@@ -416,12 +413,10 @@ func TestProjectDebugClientSessionRecords(t *testing.T) {
 	child.Phase = running
 	_, childErr := writer.update(ctx, project.NamespacedName(), project.UID, nil, child)
 	require.NoError(t, childErr)
-	debug = connect(child, terminating)
-	require.False(t, debug.ClientSession("tab").ResourceTerminating, "the outcome is recorded only when the group ends")
+	connect(child, connected)
 	debug = finish(child, apiv2.ProjectDebugPhaseFailed)
 	record := debug.ClientSession("tab")
 	require.Equal(t, apiv2.ProjectDebugPhaseFailed, record.Phase, "the group ends with its last stream's outcome")
-	require.True(t, record.ResourceTerminating)
 	require.Equal(t, child.FinishedAt.Time.Truncate(time.Microsecond), record.FinishedAt.Time.Truncate(time.Microsecond))
 	_, endedErr := writer.update(ctx, project.NamespacedName(), project.UID, nil,
 		&apiv2.ProjectDebugSessionStatus{ID: "late-child", ClientSessionID: "tab", Phase: pending})
@@ -435,7 +430,6 @@ func TestProjectDebugClientSessionRecords(t *testing.T) {
 	debug = finish(attached, apiv2.ProjectDebugPhaseExited)
 	record = debug.ClientSession("")
 	require.Equal(t, apiv2.ProjectDebugPhaseExited, record.Phase)
-	require.False(t, record.ResourceTerminating)
 	require.Equal(t, attached.FinishedAt.Time.Truncate(time.Microsecond), record.FinishedAt.Time.Truncate(time.Microsecond))
 
 	// The default group admits streams until its run ends, but an ended group does not start again.
@@ -444,17 +438,4 @@ func TestProjectDebugClientSessionRecords(t *testing.T) {
 	require.Len(t, debug.ClientSessions, 2)
 	require.Len(t, debug.Sessions, 2, "group records outlive their pruned session entries")
 	require.Equal(t, []string{"child", "after"}, []string{debug.Sessions[0].ID, debug.Sessions[1].ID})
-
-	stopParent, stopChild := register("stop-parent", "stopped", running), register("stop-child", "stopped", pending)
-	connect(stopParent, connected)
-	finish(stopParent, apiv2.ProjectDebugPhaseExited)
-	stopChild.Progress = &apiv2.ProjectDebugSessionProgress{Phase: apiv2.ProjectDebugConnectionDisconnected, ResourceTerminating: true}
-	debug = finish(stopChild, apiv2.ProjectDebugPhaseFailed)
-	require.True(t, debug.ClientSession("stopped").ResourceTerminating,
-		"a pending stream that DCP shut down records the shutdown when it ends its group")
-	stoppedIndex := slices.IndexFunc(debug.Sessions, func(session apiv2.ProjectDebugSessionStatus) bool { return session.ID == "stop-child" })
-	require.GreaterOrEqual(t, stoppedIndex, 0, "a session ended by DCP-initiated shutdown is retained")
-	stopped := debug.Sessions[stoppedIndex]
-	require.True(t, stopped.Progress.ResourceTerminating)
-	require.False(t, stopped.Progress.StreamsConnected)
 }

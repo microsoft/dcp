@@ -619,11 +619,11 @@ func TestProjectDebugServingDirectApplicationExit(t *testing.T) {
 				if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {
 					return false, getErr
 				}
-				if current.Status.Debug == nil || len(current.Status.Debug.Sessions) != 1 {
+				if current.Status.Debug == nil || slices.ContainsFunc(current.Status.Debug.Sessions, debugSessionActive) {
 					return false, nil
 				}
-				phase := current.Status.Debug.Sessions[0].Phase
-				return phase == apiv2.ProjectDebugPhaseExited || phase == apiv2.ProjectDebugPhaseFailed, nil
+				// A refused request fails and is retained; a session that stop shut down gracefully is pruned.
+				return active || len(current.Status.Debug.Sessions) == 1, nil
 			}))
 			executions := executor.FindAll([]string{"test-adapter"}, "", nil)
 			if !active {
@@ -636,8 +636,8 @@ func TestProjectDebugServingDirectApplicationExit(t *testing.T) {
 	}
 }
 
-// Verifies that caller cancellation during prerequisite waiting leaves a terminal session observation that does not
-// record DCP-initiated shutdown, and never launches an adapter after the request has gone away.
+// Verifies that caller cancellation during prerequisite waiting leaves a terminal session observation
+// and never launches an adapter after the request has gone away.
 func TestProjectDebugServingCancelsPendingSession(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -685,14 +685,11 @@ func TestProjectDebugServingCancelsPendingSession(t *testing.T) {
 		}
 		return current.GetProjectStatus().Debug.Sessions[0].Phase == apiv2.ProjectDebugPhaseFailed, nil
 	}))
-	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
-	require.Nil(t, project.GetProjectStatus().Debug.Sessions[0].Progress, "caller cancellation is not DCP-initiated shutdown")
 	require.Empty(t, executor.FindAll([]string{"test-adapter"}, "", nil))
 }
 
 // Verifies that stopping a Project while its debug adapter transport is being set up reports the shutdown cause,
-// rather than the cancelled setup, to the client and in the session's terminal observation, which records the
-// DCP-initiated shutdown even though the session never reached its bridge.
+// rather than the cancelled setup, to the client and in the session's terminal observation.
 func TestProjectDebugServingStopDuringSetupReportsCause(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -735,10 +732,6 @@ func TestProjectDebugServingStopDuringSetupReportsCause(t *testing.T) {
 	require.NotNil(t, failure)
 	require.Contains(t, failure.Message, dap.ErrShutdownRequested.Error())
 	require.NotContains(t, failure.Message, context.Canceled.Error())
-	progress := project.GetProjectStatus().Debug.Sessions[0].Progress
-	require.NotNil(t, progress)
-	require.True(t, progress.ResourceTerminating)
-	require.False(t, progress.StreamsConnected)
 }
 
 // Verifies that stopping Projects and non-upgrade requests fail explicitly without creating adapter executions.
@@ -924,7 +917,8 @@ func (executor *adapterServingExecutor) StartProcess(
 		return process.ProcessHandle{}, nil, errors.New("injected adapter launch failure")
 	}
 	releaseExit := func() {}
-	if executor.gateExitCallbacks.Load() && handler != nil {
+	// Only adapters are gated; dcp stop-process-tree must complete normally for RunToCompletion to observe its result.
+	if executor.gateExitCallbacks.Load() && handler != nil && len(cmd.Args) > 0 && cmd.Args[0] == "test-adapter" {
 		gate := make(chan struct{})
 		var gateOnce sync.Once
 		releaseExit = func() { gateOnce.Do(func() { close(gate) }) }
@@ -1053,15 +1047,21 @@ func (executor *adapterServingExecutor) StopProcess(ctx context.Context, handle 
 	return stopErr
 }
 
-// exitAdapter simulates an adapter exiting on its own with the given code, closing its transport resources first.
+// debugSessionActive reports whether a debug session is still pending or running.
+func debugSessionActive(session apiv2.ProjectDebugSessionStatus) bool {
+	return session.Phase == apiv2.ProjectDebugPhasePending || session.Phase == apiv2.ProjectDebugPhaseRunning
+}
+
+// exitAdapter simulates an adapter exiting on its own with the given code. The exit is recorded before the adapter's
+// transport closes, so DCP's cleanup observes an already-exited process.
 func (executor *adapterServingExecutor) exitAdapter(t *testing.T, pid process.Pid_t, code int32) {
 	t.Helper()
 	executor.mu.Lock()
 	stop := executor.stops[pid]
 	executor.mu.Unlock()
 	require.NotNil(t, stop)
-	stop()
 	executor.SimulateProcessExit(t, pid, code)
+	stop()
 }
 
 // newAdapterServingExecutor creates a test executor whose exit callbacks outlive ctx, so they remain deliverable
@@ -1088,6 +1088,13 @@ func (executor *adapterServingExecutor) simulateStopProcessTree(execution *inter
 	pid, pidErr := process.StringToPidT(execution.Cmd.Args[index+1])
 	if pidErr != nil {
 		return 1
+	}
+	// The stop request reaches the adapter even when it already exited, so it opens the adapter's exit callback gate.
+	executor.mu.Lock()
+	releaseExit := executor.exitGates[pid]
+	executor.mu.Unlock()
+	if releaseExit != nil {
+		releaseExit()
 	}
 	handle, handleErr := executor.FindProcessHandle(pid)
 	if handleErr != nil {
@@ -2252,12 +2259,16 @@ func TestProjectDebugServingContainerAdapters(t *testing.T) {
 				if getErr := apiClient.Get(pollCtx, project.NamespacedName(), project); getErr != nil {
 					return false, getErr
 				}
-				phase := project.GetProjectStatus().Debug.Sessions[0].Phase
-				return phase == apiv2.ProjectDebugPhaseExited || phase == apiv2.ProjectDebugPhaseFailed, nil
+				return !slices.ContainsFunc(project.GetProjectStatus().Debug.Sessions, debugSessionActive), nil
 			}))
-			completed := project.GetProjectStatus().Debug.Executions[0]
-			require.Equal(t, apiv2.ProjectDebugPhaseExited, completed.Phase, "an exec'd adapter that exits after its session ends is not unconfirmed cleanup")
-			require.NotNil(t, completed.ExitCode)
+			if executions := project.GetProjectStatus().Debug.Executions; len(executions) != 0 {
+				completed := executions[0]
+				require.Equal(t, apiv2.ProjectDebugPhaseExited, completed.Phase, "an exec'd adapter that exits after its session ends is not unconfirmed cleanup")
+				require.NotNil(t, completed.ExitCode)
+			} else {
+				// Only a successfully finished execution is pruned, and only once no session references it.
+				require.Equal(t, "stdio", scenario, "only the session that stop shut down gracefully is pruned with its adapter")
+			}
 			containerExec.mu.Lock()
 			invocations := append([]containers.ExecContainerOptions(nil), containerExec.options...)
 			containerExec.mu.Unlock()

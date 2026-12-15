@@ -283,9 +283,8 @@ const (
 )
 
 // ProjectDebugStatus reports adapter executions and sessions independently of application status.
-// Finished history is bounded: a session that ended successfully is removed, along with its reported processes, unless it
-// was ended by DCP-initiated shutdown, and an execution that finished successfully is removed once no remaining session
-// references it, unless it is a container's primary adapter, reports a failed launch or unconfirmed descendant cleanup, or
+// Finished history is bounded: a session that ended successfully is removed, along with its reported processes, and an
+// execution that finished successfully is removed once no remaining session references it, unless it is a container's primary adapter, reports a failed launch or unconfirmed descendant cleanup, or
 // reports a nonzero exit code from an adapter that DCP did not stop.
 // Other entries are retained until Project deletion. The lifetime of each client session group is recorded in
 // clientSessions, which is not pruned. Active provider references are not reconstructed from this history.
@@ -332,8 +331,6 @@ type ProjectDebugClientSessionStatus struct {
 	Phase ProjectDebugPhase `json:"phase"`
 	// FinishedAt is when the group's last stream ended.
 	FinishedAt metav1.MicroTime `json:"finishedAt,omitempty"`
-	// ResourceTerminating records that DCP initiated the shutdown of the group's last stream.
-	ResourceTerminating bool `json:"resourceTerminating,omitempty"`
 }
 
 // ProjectDebugExecutionStatus reports a host adapter process or attached container execution.

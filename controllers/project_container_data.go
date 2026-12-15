@@ -62,10 +62,10 @@ func (data *projectContainerData) updateLifecycleFromContainer(resource *apiv2.P
 		data.state, data.reason, data.message = projectStatePaused, apiv2.ProjectReasonPaused, message
 		return
 	case apiv2.PhysicalContainerPhaseExited:
-		// An adapter-mode container exits with its primary adapter, which ends the Project run.
+		// An adapter-mode container exits with its primary adapter, which ends the Project run. A stop requested before
+		// the run ended reports Stopped however the container exited; an ended run is not rewritten by a later stop.
 		data.prepared = true
-		if resource.Spec.Stop && (physical.Spec.Stop ||
-			(resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeAdapter && projectDebugShutdownInitiated(&resource.Status.ProjectCommonStatus))) {
+		if resource.Spec.Stop {
 			data.state, data.reason, data.message = projectStateStopped, apiv2.ProjectReasonStopped, message
 			return
 		}

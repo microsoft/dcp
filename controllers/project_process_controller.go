@@ -476,9 +476,10 @@ func handleProjectProcessReady(
 	_ projectState, data *projectProcessData, log logr.Logger,
 ) objectChange {
 	// The main session is the default client session group. Like the primary adapter of a container Project, its end ends
-	// an adapter-mode run; sessions that name a client session group do not end the run.
+	// an adapter-mode run; sessions that name a client session group do not end the run. A stop requested before the run
+	// ended reports Stopped however its streams ended, while an ended run is not rewritten by a later stop.
 	if mainSession := resource.Status.Debug.ClientSession(""); mainSession != nil &&
-		mainSession.Phase != apiv2.ProjectDebugPhaseRunning && !(resource.Spec.Stop && mainSession.ResourceTerminating) {
+		mainSession.Phase != apiv2.ProjectDebugPhaseRunning && !resource.Spec.Stop {
 		data.state, data.reason, data.message = projectStateExited, apiv2.ProjectReasonCompleted, "The main debug session has ended."
 		data.finishedAt = mainSession.FinishedAt
 		return reconciler.syncProjectEndpoints(ctx, resource, data, log)
