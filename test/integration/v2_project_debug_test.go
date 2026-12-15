@@ -282,7 +282,7 @@ func TestV2ProjectContainerPrimaryAdapterFailureEndsRunWithRealOrchestrator(t *t
 	})
 }
 
-// Verifies through each enabled real runtime that overlapping container TCP-connect sessions share one
+// Verifies through each enabled real runtime that overlapping container tcp-connect-shared sessions share one
 // in-container adapter provider through the runtime-assigned host binding, and that the idle adapter is retained for a later session.
 func TestV2ProjectContainerTCPAdapterWithRealOrchestrator(t *testing.T) {
 	t.Parallel()
@@ -310,7 +310,7 @@ func TestV2ProjectContainerTCPAdapterWithRealOrchestrator(t *testing.T) {
 			Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{
 				Image: &apiv2.PhysicalContainerImageConfig{Image: "busybox:latest"}, Labels: labels,
 			}},
-				DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Mode: apiv2.DebugAdapterModeTCPConnect,
+				DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Mode: apiv2.DebugAdapterModeTCPConnectShared,
 					Args: []string{"nc", "-ll", "-p", "{{port}}", "-e", "cat"}}},
 			}}
 		require.NoError(t, server.Client.Create(ctx, project))
@@ -999,7 +999,7 @@ func TestV2ProjectProcessMainSessionEndsRun(t *testing.T) {
 }
 
 // Verifies that the ProjectProcess controller ends an adapter-mode run only when the last stream of the default client
-// session group ends while all groups share one tcp-connect adapter: a named group outlives its first stream and admits
+// session group ends while all groups share one tcp-connect-shared adapter: a named group outlives its first stream and admits
 // new streams while any of its streams runs, its end leaves the run available, an ended group refuses and does not record
 // new streams, a named group's streams continue after the run ends until stop shuts them down, and successfully finished
 // sessions, including one whose reported target is still running, are pruned while client session records keep each
@@ -1013,7 +1013,7 @@ func TestV2ProjectProcessClientSessionGroups(t *testing.T) {
 	require.NoError(t, toolErr)
 	project := serviceProjectProcess("project", namespace.Name, t.TempDir(), nil, nil)
 	project.Spec.DebugAdapter = &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{tool, "--dap-listen", "{{port}}"},
-		Mode: apiv2.DebugAdapterModeTCPConnect}
+		Mode: apiv2.DebugAdapterModeTCPConnectShared}
 	require.NoError(t, client.Create(ctx, project))
 	waitProjectPhase(t, ctx, client, project, apiv2.ProjectPhaseReady)
 

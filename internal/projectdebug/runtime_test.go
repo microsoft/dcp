@@ -8,6 +8,7 @@ package projectdebug
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
+	tiltapiserver "github.com/tilt-dev/tilt-apiserver/pkg/server/apiserver"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -36,7 +38,7 @@ func TestProjectDebugReleasePreservesDescendantCleanupWarning(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, 0)
 	defer cancel()
 	apiClient, writer := startProjectDebugStatusServer(t, ctx)
-	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnectShared, "listen")
 	executor := newAdapterServingExecutor(ctx)
 	t.Cleanup(executor.Dispose)
 	debugRuntime := newProjectDebugRuntime(ctx, executor, writer, logr.Discard())
@@ -88,7 +90,7 @@ func TestProjectDebugAcquireFencesStoppingProvider(t *testing.T) {
 				executor := internaltest.NewTestProcessExecutor(ctx)
 				defer executor.Dispose()
 				meta := metav1.ObjectMeta{Name: "project", Namespace: "debug", UID: "project-uid"}
-				adapterConfig := apiv2.DebugAdapterConfig{Mode: apiv2.DebugAdapterModeTCPConnect}
+				adapterConfig := apiv2.DebugAdapterConfig{Mode: apiv2.DebugAdapterModeTCPConnectShared}
 				var project apiv2.ProjectObject = &apiv2.ProjectProcess{ObjectMeta: meta, Spec: apiv2.ProjectProcessSpec{DebugAdapter: &adapterConfig}}
 				var containerID, adapterAddress string
 				if mode == "container" {
@@ -180,7 +182,7 @@ func TestProjectDebugAcquireFencesStoppingProvider(t *testing.T) {
 	}
 }
 
-// Verifies that an acquisition waiting behind a releasing tcp-connect provider is refused as soon as the release
+// Verifies that an acquisition waiting behind a releasing tcp-connect-shared provider is refused as soon as the release
 // fences the provider for unconfirmed termination, rather than waiting until its own deadline.
 func TestProjectDebugAcquireRefusesWaiterWhenReleaseFencesProvider(t *testing.T) {
 	synctest.Test(t, func(test *testing.T) {
@@ -189,7 +191,7 @@ func TestProjectDebugAcquireRefusesWaiterWhenReleaseFencesProvider(t *testing.T)
 		defer executor.Dispose()
 		project := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "debug", UID: "project-uid"},
 			Spec: apiv2.ProjectContainerSpec{DebugAdapter: &apiv2.ContainerDebugAdapterConfig{
-				DebugAdapterConfig: apiv2.DebugAdapterConfig{Mode: apiv2.DebugAdapterModeTCPConnect}}},
+				DebugAdapterConfig: apiv2.DebugAdapterConfig{Mode: apiv2.DebugAdapterModeTCPConnectShared}}},
 			Status: apiv2.ProjectContainerStatus{ContainerID: "container"}}
 		// The release keeps stopping while publication of the termination outcome is blocked, then fences the provider
 		// once the publication fails.
@@ -200,7 +202,7 @@ func TestProjectDebugAcquireRefusesWaiterWhenReleaseFencesProvider(t *testing.T)
 			cancel: func() {}, status: apiv2.ProjectDebugExecutionStatus{ID: "execution", Phase: apiv2.ProjectDebugPhaseRunning}}
 		// The attachment ended without confirming the adapter's exit.
 		close(execution.done)
-		provider := &projectDebugProvider{ready: make(chan struct{}), stopped: make(chan struct{}),
+		provider := &projectDebugProvider{shared: true, ready: make(chan struct{}), stopped: make(chan struct{}),
 			execution: execution, refs: 1, cancel: func() {}}
 		close(provider.ready)
 		debugRuntime.providers[project.GetUID()] = provider
@@ -227,6 +229,64 @@ func TestProjectDebugAcquireRefusesWaiterWhenReleaseFencesProvider(t *testing.T)
 		require.ErrorContains(test, acquireErr, "recreate the Project")
 		require.Less(test, time.Since(started), time.Minute)
 	})
+}
+
+// Verifies that acquire settles an idle provider whose execution has already exited before forgetOnExit runs,
+// fencing an unconfirmed exit immediately and forgetting a confirmed exit instead of dialing the dead adapter.
+func TestProjectDebugAcquireSettlesExitedIdleProvider(t *testing.T) {
+	t.Parallel()
+	for _, confirmed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("confirmed=%t", confirmed), func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := testutil.GetTestContext(t, time.Minute)
+			defer cancel()
+			listener, listenErr := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, listenErr)
+			defer listener.Close()
+			completion := make(chan int32, 1)
+			containerExec := &containerAdapterExecutor{tcpListener: listener, tcpComplete: completion}
+			var containerWriter *projectDebugStatusWriter
+			apiClient, _ := startProjectDebugStatusServer(t, ctx, func(_ *tiltapiserver.Config, writer *projectDebugStatusWriter) {
+				if _, isContainer := writer.prototype.(*apiv2.ProjectContainer); isContainer {
+					containerWriter = writer
+				}
+			})
+			project := createDebugServingContainerProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
+			require.NoError(t, apiClient.Delete(ctx, project))
+			project.ResourceVersion, project.UID = "", ""
+			project.Spec.LaunchMode = apiv2.ProjectLaunchModeDirect
+			project.Status = apiv2.ProjectContainerStatus{}
+			require.NoError(t, apiClient.Create(ctx, project))
+			project.Status.ContainerID, project.Status.ContainerRuntime = "container-id", "test-runtime"
+			require.NoError(t, apiClient.Status().Update(ctx, project))
+			executor := newAdapterServingExecutor(ctx)
+			t.Cleanup(executor.Dispose)
+			debugRuntime := newProjectDebugRuntime(ctx, executor, containerWriter, logr.Discard())
+			debugRuntime.findContainerRuntime = func(string) (containerAdapterRuntime, error) { return containerExec, nil }
+
+			staleStatus := apiv2.ProjectDebugExecutionStatus{ID: "stale", Phase: apiv2.ProjectDebugPhaseFailed}
+			if confirmed {
+				staleStatus = apiv2.ProjectDebugExecutionStatus{ID: "stale", Phase: apiv2.ProjectDebugPhaseExited, FinishedAt: metav1.NowMicro()}
+			}
+			stale := &projectDebugExecution{runtime: debugRuntime, containerID: "container-id", done: make(chan struct{}), status: staleStatus}
+			close(stale.done)
+			idle := &projectDebugProvider{ready: make(chan struct{}), stopped: make(chan struct{}), execution: stale}
+			close(idle.ready)
+			debugRuntime.providers[project.GetUID()] = idle
+
+			execution, transport, release, acquireErr := debugRuntime.acquire(ctx, project)
+			if !confirmed {
+				require.True(t, apierrors.IsConflict(acquireErr), "%v", acquireErr)
+				require.ErrorContains(t, acquireErr, "recreate the Project")
+				return
+			}
+			require.NoError(t, acquireErr)
+			require.NotEqual(t, "stale", execution.status.ID)
+			require.NoError(t, transport.Close())
+			completion <- 0
+			require.NoError(t, release())
+		})
+	}
 }
 
 // blockedStatusStorage holds status updates until release is closed, then fails them.

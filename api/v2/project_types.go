@@ -77,19 +77,32 @@ const (
 const DebugSubresourceName = "debug"
 
 // DebugAdapterMode selects the adapter's DAP transport.
-// +kubebuilder:validation:Enum=stdio;tcp-connect;tcp-callback
+// +kubebuilder:validation:Enum=stdio;tcp-connect;tcp-connect-shared;tcp-callback
 type DebugAdapterMode string
 
 const (
 	// DebugAdapterModeStdio uses a separate adapter's stdin/stdout for each debug stream.
 	DebugAdapterModeStdio DebugAdapterMode = "stdio"
-	// DebugAdapterModeTCPConnect connects debug streams to a shared listening adapter provider.
+	// DebugAdapterModeTCPConnect connects each debug stream to its own listening adapter instance.
 	// The adapter's listener is unauthenticated and reachable by any local process that can reach loopback.
 	DebugAdapterModeTCPConnect DebugAdapterMode = "tcp-connect"
+	// DebugAdapterModeTCPConnectShared connects debug streams to a shared listening adapter provider.
+	// The adapter's listener is unauthenticated and reachable by any local process that can reach loopback.
+	DebugAdapterModeTCPConnectShared DebugAdapterMode = "tcp-connect-shared"
 	// DebugAdapterModeTCPCallback accepts an outbound adapter connection on a separate listener per stream.
 	// The DCP loopback listener is unauthenticated and accepts the first connection.
 	DebugAdapterModeTCPCallback DebugAdapterMode = "tcp-callback"
 )
+
+// IsTCPConnect reports whether DCP connects to an adapter TCP listener.
+func (mode DebugAdapterMode) IsTCPConnect() bool {
+	switch mode {
+	case DebugAdapterModeTCPConnect, DebugAdapterModeTCPConnectShared:
+		return true
+	default:
+		return false
+	}
+}
 
 // DebugAdapterConfig declares a host adapter to launch only on an explicit debug-subresource request.
 // DAP initialize, launch, and attach configuration is supplied over the debug stream, not through this spec.
@@ -141,7 +154,7 @@ type ContainerDebugAdapterConfig struct {
 	// of adapter files copied into the container, defaulting to 022.
 	// +optional
 	Umask *fs.FileMode `json:"umask,omitempty"`
-	// TCP configures the internal listener for tcp-connect adapters.
+	// TCP configures the internal listener for tcp-connect and tcp-connect-shared adapters.
 	TCP *DebugAdapterTCPConfig `json:"tcp,omitempty"`
 	// CaptureOutput serves the stdout and stderr of an adapter-mode container, whose primary process is the adapter, as
 	// the Project's runtime logs. It is off by default because adapter output is not application output; enable it for
@@ -184,7 +197,7 @@ func (config ContainerDebugAdapterConfig) GetConnectionTimeout() time.Duration {
 
 // GetTCPPort returns the selected internal TCP port, or zero when no listener is required.
 func (config ContainerDebugAdapterConfig) GetTCPPort() int32 {
-	if config.EffectiveMode() != DebugAdapterModeTCPConnect {
+	if !config.EffectiveMode().IsTCPConnect() {
 		return 0
 	}
 	if config.TCP != nil && config.TCP.Port != 0 {
@@ -226,10 +239,10 @@ func (config *DebugAdapterConfig) validate(configPath *field.Path) field.ErrorLi
 		errorList = append(errorList, field.Required(configPath.Child("args").Index(0), "adapter executable must be set"))
 	}
 	switch config.EffectiveMode() {
-	case DebugAdapterModeStdio, DebugAdapterModeTCPConnect, DebugAdapterModeTCPCallback:
+	case DebugAdapterModeStdio, DebugAdapterModeTCPConnect, DebugAdapterModeTCPConnectShared, DebugAdapterModeTCPCallback:
 	default:
 		errorList = append(errorList, field.NotSupported(configPath.Child("mode"), config.Mode, []string{
-			string(DebugAdapterModeStdio), string(DebugAdapterModeTCPConnect), string(DebugAdapterModeTCPCallback),
+			string(DebugAdapterModeStdio), string(DebugAdapterModeTCPConnect), string(DebugAdapterModeTCPConnectShared), string(DebugAdapterModeTCPCallback),
 		}))
 	}
 	for i, env := range config.Env {
@@ -262,8 +275,8 @@ func (config *ContainerDebugAdapterConfig) validate(configPath *field.Path) fiel
 		errorList = append(errorList, field.Forbidden(configPath.Child("mode"), "container adapters do not support tcp-callback"))
 	}
 	if config.TCP != nil {
-		if config.EffectiveMode() != DebugAdapterModeTCPConnect {
-			errorList = append(errorList, field.Forbidden(configPath.Child("tcp"), "TCP options require tcp-connect mode"))
+		if !config.EffectiveMode().IsTCPConnect() {
+			errorList = append(errorList, field.Forbidden(configPath.Child("tcp"), "TCP options require tcp-connect or tcp-connect-shared mode"))
 		}
 		if config.TCP.Port < 0 || config.TCP.Port > 65535 {
 			errorList = append(errorList, field.Invalid(configPath.Child("tcp", "port"), config.TCP.Port, "port must be between 0 and 65535"))

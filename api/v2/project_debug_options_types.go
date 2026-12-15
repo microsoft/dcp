@@ -29,7 +29,7 @@ type ProjectDebugOptions struct {
 	// session starts when its first stream connects and ends when none of its streams remains pending or running; streams
 	// of that session's child sessions supply the same ID. An ended session admits no new streams.
 	// Omitted streams form the default group. It is 1-128 characters of letters, digits, '.', '_' and '-', and requires a
-	// tcp-connect adapter, whose streams share one adapter instance.
+	// tcp-connect-shared adapter, whose streams share one adapter instance.
 	ClientSessionID string `json:"clientSessionID,omitempty"`
 }
 

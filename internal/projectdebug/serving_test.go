@@ -128,14 +128,14 @@ func TestProjectDebugMonitorsAdapterBeforeRunningPublication(t *testing.T) {
 // closes a non-reading client's connection, and releases stdio and TCP adapter executions.
 func TestProjectDebugServingDisconnectsSlowClient(t *testing.T) {
 	for _, mode := range []apiv2.DebugAdapterMode{
-		apiv2.DebugAdapterModeStdio, apiv2.DebugAdapterModeTCPConnect, apiv2.DebugAdapterModeTCPCallback,
+		apiv2.DebugAdapterModeStdio, apiv2.DebugAdapterModeTCPConnect, apiv2.DebugAdapterModeTCPConnectShared, apiv2.DebugAdapterModeTCPCallback,
 	} {
 		t.Run(string(mode), func(t *testing.T) {
 			ctx, cancel := testutil.GetTestContext(t, 0)
 			defer cancel()
 			apiClient, config, executor := startDebugServingTest(t, ctx)
 			command := "stdio"
-			if mode == apiv2.DebugAdapterModeTCPConnect {
+			if mode.IsTCPConnect() {
 				command = "listen"
 			} else if mode == apiv2.DebugAdapterModeTCPCallback {
 				command = "callback"
@@ -365,7 +365,7 @@ func TestProjectDebugServingSetupTimeout(t *testing.T) {
 			ctx, cancel := testutil.GetTestContext(t, 0)
 			defer cancel()
 			apiClient, config, executor := startDebugServingTest(t, ctx)
-			project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "stall")
+			project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnectShared, "stall")
 			require.NoError(t, apiClient.Delete(ctx, project))
 			project.ResourceVersion, project.UID = "", ""
 			project.Spec.DebugAdapter.ConnectionTimeout = &metav1.Duration{Duration: 100 * time.Millisecond}
@@ -425,14 +425,14 @@ func TestProjectDebugServingSetupTimeout(t *testing.T) {
 	}
 }
 
-// Verifies that simultaneous TCP-connect requests share one provider, keep sibling sessions usable, record that DCP
-// stopped the provider on final release, and a new request after final release launches a new execution rather than
+// Verifies that simultaneous tcp-connect-shared requests share one provider, keep sibling sessions usable, record that
+// DCP stopped the provider on final release, and a new request after final release launches a new execution rather than
 // reusing a stopped provider.
 func TestProjectDebugServingConcurrentProviderAcquisition(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
 	apiClient, config, executor := startDebugServingTest(t, ctx)
-	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnectShared, "listen")
 	type result struct {
 		connection *websocket.Conn
 		err        error
@@ -781,12 +781,12 @@ func TestProjectDebugServingAdmission(t *testing.T) {
 
 // Verifies that projectDebugStorage records the client session ID, rejects an invalid ID before publishing a session or
 // launching an adapter, and rejects a new stream for a client session group whose only stream ended without recording it,
-// while other groups, including the default group, keep sharing the tcp-connect adapter.
+// while other groups, including the default group, keep sharing the tcp-connect-shared adapter.
 func TestProjectDebugServingClientSessionGroups(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
 	apiClient, config, executor := startDebugServingTest(t, ctx)
-	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnectShared, "listen")
 	for _, invalid := range []string{"", "tab one", strings.Repeat("x", apiv2.MaxClientSessionIDLength+1)} {
 		connection, connectErr := connectDebugServing(ctx, config, project, invalid)
 		if connection != nil {
@@ -850,8 +850,8 @@ func TestProjectDebugServingClientSessionGroups(t *testing.T) {
 	requireSharedAdapter()
 }
 
-// Verifies that projectDebugStorage rejects a client session ID for every adapter mode other than tcp-connect, on both
-// Project kinds, without recording a session or launching or starting an adapter, while default-group streams are admitted.
+// Verifies that projectDebugStorage rejects a client session ID for every adapter mode other than tcp-connect-shared, on
+// both Project kinds, without recording a session or launching or starting an adapter, while default-group streams are admitted.
 func TestProjectDebugServingRejectsClientSessionIDWithoutSharedAdapter(t *testing.T) {
 	for _, testCase := range []struct {
 		name      string
@@ -860,13 +860,21 @@ func TestProjectDebugServingRejectsClientSessionIDWithoutSharedAdapter(t *testin
 		command   string
 	}{
 		{"process-stdio", false, apiv2.DebugAdapterModeStdio, "stdio"},
+		{"process-tcp-connect", false, apiv2.DebugAdapterModeTCPConnect, "listen"},
 		{"process-tcp-callback", false, apiv2.DebugAdapterModeTCPCallback, "callback"},
 		{"container-stdio", true, apiv2.DebugAdapterModeStdio, "stdio"},
+		{"container-tcp-connect", true, apiv2.DebugAdapterModeTCPConnect, "listen"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			ctx, cancel := testutil.GetTestContext(t, time.Minute)
 			defer cancel()
 			containerExec := &containerAdapterExecutor{created: true}
+			if testCase.container && testCase.mode.IsTCPConnect() {
+				listener, listenErr := net.Listen("tcp", "127.0.0.1:0")
+				require.NoError(t, listenErr)
+				defer listener.Close()
+				containerExec.tcpListener, containerExec.tcpComplete = listener, make(chan int32, 1)
+			}
 			apiClient, config, executor := startDebugServingTest(t, ctx,
 				func(string) (containerAdapterRuntime, error) { return containerExec, nil })
 			var project apiv2.ProjectObject
@@ -879,7 +887,7 @@ func TestProjectDebugServingRejectsClientSessionIDWithoutSharedAdapter(t *testin
 			if connection != nil {
 				_ = connection.Close()
 			}
-			require.ErrorContains(t, connectErr, "clientSessionID requires a tcp-connect debug adapter")
+			require.ErrorContains(t, connectErr, "clientSessionID requires a tcp-connect-shared debug adapter")
 			current := project.DeepCopyObject().(apiv2.ProjectObject)
 			require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), current))
 			require.Nil(t, current.GetProjectStatus().Debug)
@@ -1382,7 +1390,7 @@ func TestProjectDebugServingAdapterCompletion(t *testing.T) {
 	}))
 }
 
-// Verifies that if a shared tcp-connect adapter exits on its own before release, its nonzero exit code is retained
+// Verifies that if a tcp-connect-shared adapter exits on its own before release, its nonzero exit code is retained
 // rather than recorded as a DCP-initiated stop and pruned. This holds even when the delayed exit callback arrives after
 // release cancels the adapter context and includes a context cancellation error.
 func TestProjectDebugServingSharedAdapterExitBeforeRelease(t *testing.T) {
@@ -1390,7 +1398,7 @@ func TestProjectDebugServingSharedAdapterExitBeforeRelease(t *testing.T) {
 	defer cancel()
 	apiClient, config, executor := startDebugServingTest(t, ctx)
 	executor.gateExitCallbacks.Store(true)
-	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnectShared, "listen")
 	connection, connectErr := connectDebugServing(ctx, config, project)
 	require.NoError(t, connectErr)
 	defer connection.Close()
@@ -1423,7 +1431,7 @@ func TestProjectDebugServingReportsUnconfirmedCleanup(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
 	apiClient, config, executor := startDebugServingTest(t, ctx)
-	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnectShared, "listen")
 	connection, connectErr := connectDebugServing(ctx, config, project)
 	require.NoError(t, connectErr)
 	exchangeDebugBytes(t, ctx, connection)
@@ -1448,7 +1456,7 @@ func TestProjectDebugServingSharedConnectionEOFBoundsDrain(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, 0)
 	defer cancel()
 	apiClient, config, executor := startDebugServingTest(t, ctx)
-	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnectShared, "listen")
 	first, firstErr := connectDebugServing(ctx, config, project)
 	require.NoError(t, firstErr)
 	defer first.Close()
@@ -1510,8 +1518,8 @@ func TestProjectDebugServingSharedConnectionEOFBoundsDrain(t *testing.T) {
 	}))
 }
 
-// Verifies that the actual debug subresource launches per-stream stdio/callback adapters or one
-// shared TCP-connect provider, relays unmodified DAP bytes, and cleans the provider only on final release.
+// Verifies that the actual debug subresource launches per-stream stdio/tcp-connect/callback adapters or one
+// shared tcp-connect-shared provider, relays unmodified DAP bytes, and cleans the provider only on final release.
 func TestProjectDebugServingTransportsAndSharing(t *testing.T) {
 	for _, testCase := range []struct {
 		mode       apiv2.DebugAdapterMode
@@ -1519,8 +1527,9 @@ func TestProjectDebugServingTransportsAndSharing(t *testing.T) {
 		executions int
 	}{
 		{apiv2.DebugAdapterModeStdio, "stdio", 2},
+		{apiv2.DebugAdapterModeTCPConnect, "listen", 2},
 		{apiv2.DebugAdapterModeTCPCallback, "callback", 2},
-		{apiv2.DebugAdapterModeTCPConnect, "listen", 1},
+		{apiv2.DebugAdapterModeTCPConnectShared, "listen", 1},
 	} {
 		t.Run(string(testCase.mode), func(t *testing.T) {
 			ctx, cancel := testutil.GetTestContext(t, time.Minute)
@@ -1739,12 +1748,12 @@ func TestProjectDebugServingRefusesExitedAdapterContainer(t *testing.T) {
 // Verifies that ProjectDebugStorage execs direct-mode container adapters beside the running application, substituting
 // the in-container TCP port and connecting through its published mapping, without ever starting the container itself.
 func TestProjectDebugServingDirectContainerAdaptersExec(t *testing.T) {
-	for _, mode := range []apiv2.DebugAdapterMode{apiv2.DebugAdapterModeStdio, apiv2.DebugAdapterModeTCPConnect} {
+	for _, mode := range []apiv2.DebugAdapterMode{apiv2.DebugAdapterModeStdio, apiv2.DebugAdapterModeTCPConnect, apiv2.DebugAdapterModeTCPConnectShared} {
 		t.Run(string(mode), func(t *testing.T) {
 			ctx, cancel := testutil.GetTestContext(t, time.Minute)
 			defer cancel()
 			containerExec := &containerAdapterExecutor{}
-			if mode == apiv2.DebugAdapterModeTCPConnect {
+			if mode.IsTCPConnect() {
 				listener, listenErr := net.Listen("tcp", "127.0.0.1:0")
 				require.NoError(t, listenErr)
 				defer listener.Close()
@@ -1776,7 +1785,7 @@ func TestProjectDebugServingDirectContainerAdaptersExec(t *testing.T) {
 			require.Equal(t, "container-id", invocations[0].Container)
 			require.Equal(t, "test-adapter", invocations[0].Command)
 			require.Equal(t, apiv2.DefaultContainerDebugAdapterDirectory, invocations[0].WorkingDirectory)
-			if mode == apiv2.DebugAdapterModeTCPConnect {
+			if mode.IsTCPConnect() {
 				require.Equal(t, []string{"listen", strconv.Itoa(int(apiv2.DefaultContainerDebugAdapterPort))}, invocations[0].Args)
 				require.Nil(t, invocations[0].StdInStream)
 			} else {
@@ -1807,7 +1816,7 @@ type containerAdapterExecutor struct {
 	attachedStartFailure int32
 }
 
-// Verifies that container TCP streams share one provider started as the container's attached primary adapter, keep sibling
+// Verifies that container tcp-connect-shared streams share one provider started as the container's attached primary adapter, keep sibling
 // connections independent, connect through the published port mapping, retain an idle adapter for reuse, abandon it for a
 // replaced container, report setup failures of the primary adapter, refuse sessions immediately while a failed provider
 // is fenced, and refuse a relaunch after the one-shot primary has exited.
@@ -1823,7 +1832,7 @@ func TestProjectDebugServingContainerTCPProvider(t *testing.T) {
 			containerExec := &containerAdapterExecutor{tcpListener: listener, tcpComplete: completion, created: true}
 			apiClient, config, hostExecutor := startDebugServingTest(t, ctx,
 				func(string) (containerAdapterRuntime, error) { return containerExec, nil })
-			project := createDebugServingContainerProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
+			project := createDebugServingContainerProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnectShared, "listen")
 			if scenario == "failed-connect" {
 				completion <- process.UnknownExitCode
 				require.NoError(t, listener.Close())
@@ -1957,6 +1966,111 @@ func TestProjectDebugServingContainerTCPProvider(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Verifies that a direct-mode container with non-shared tcp-connect allows one adapter instance at a time, rejecting a
+// concurrent stream and any stream while an earlier exec'd adapter is still running after its session ended, then
+// launching a fresh exec'd adapter once the earlier adapter has exited or the container ID is replaced.
+func TestProjectDebugServingContainerNonSharedTCPConnect(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	listener, listenErr := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, listenErr)
+	defer listener.Close()
+	firstComplete := make(chan int32, 1)
+	containerExec := &containerAdapterExecutor{tcpListener: listener, tcpComplete: firstComplete}
+	apiClient, config, _ := startDebugServingTest(t, ctx,
+		func(string) (containerAdapterRuntime, error) { return containerExec, nil })
+	project := createDebugServingContainerProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
+	require.NoError(t, apiClient.Delete(ctx, project))
+	project.ResourceVersion, project.UID = "", ""
+	project.Spec.LaunchMode = apiv2.ProjectLaunchModeDirect
+	project.Status = apiv2.ProjectContainerStatus{}
+	require.NoError(t, apiClient.Create(ctx, project))
+	project.Status.Phase = apiv2.ProjectPhaseActive
+	project.Status.Conditions = []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: metav1.ConditionTrue,
+		Reason: string(apiv2.ProjectReasonApplicationRunning), ObservedGeneration: project.Generation, LastTransitionTime: metav1.Now()}}
+	project.Status.ContainerID, project.Status.ContainerRuntime = "container-id", "test-runtime"
+	require.NoError(t, apiClient.Status().Update(ctx, project))
+
+	first, firstErr := connectDebugServing(ctx, config, project)
+	require.NoError(t, firstErr)
+	defer first.Close()
+	exchangeDebugBytes(t, ctx, first)
+
+	concurrent, concurrentErr := connectDebugServing(ctx, config, project)
+	if concurrent != nil {
+		_ = concurrent.Close()
+	}
+	require.ErrorContains(t, concurrentErr, "only one active debug session")
+	containerExec.mu.Lock()
+	require.Len(t, containerExec.options, 1)
+	containerExec.mu.Unlock()
+	exchangeDebugBytes(t, ctx, first)
+
+	closeDebugServing(t, first)
+	require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
+		if getErr := apiClient.Get(pollCtx, project.NamespacedName(), project); getErr != nil {
+			return false, getErr
+		}
+		return !slices.ContainsFunc(project.Status.Debug.Sessions, debugSessionActive), nil
+	}))
+	// The first exec'd adapter has not exited yet, so port 4711 inside the container is still occupied.
+	leftover, leftoverErr := connectDebugServing(ctx, config, project)
+	if leftover != nil {
+		_ = leftover.Close()
+	}
+	require.ErrorContains(t, leftoverErr, "still running")
+	containerExec.mu.Lock()
+	require.Len(t, containerExec.options, 1)
+	containerExec.mu.Unlock()
+
+	secondListener, secondListenErr := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, secondListenErr)
+	defer secondListener.Close()
+	secondComplete := make(chan int32, 1)
+	containerExec.mu.Lock()
+	containerExec.tcpListener, containerExec.tcpComplete = secondListener, secondComplete
+	containerExec.mu.Unlock()
+	firstComplete <- 0
+	require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
+		if getErr := apiClient.Get(pollCtx, project.NamespacedName(), project); getErr != nil {
+			return false, getErr
+		}
+		return len(project.Status.Debug.Executions) == 1 &&
+			project.Status.Debug.Executions[0].Phase == apiv2.ProjectDebugPhaseExited, nil
+	}))
+
+	sequential, sequentialErr := connectDebugServing(ctx, config, project)
+	require.NoError(t, sequentialErr)
+	defer sequential.Close()
+	exchangeDebugBytes(t, ctx, sequential)
+	containerExec.mu.Lock()
+	require.Len(t, containerExec.options, 2)
+	containerExec.mu.Unlock()
+	closeDebugServing(t, sequential)
+
+	// Replacing the container abandons a still-running leftover adapter on the old container.
+	thirdListener, thirdListenErr := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, thirdListenErr)
+	defer thirdListener.Close()
+	thirdComplete := make(chan int32, 1)
+	containerExec.mu.Lock()
+	containerExec.tcpListener, containerExec.tcpComplete = thirdListener, thirdComplete
+	containerExec.mu.Unlock()
+	require.NoError(t, apiClient.Status().Patch(ctx, project, ctrlclient.RawPatch(types.MergePatchType,
+		[]byte(`{"status":{"containerID":"replacement"}}`))))
+	replaced, replacedErr := connectDebugServing(ctx, config, project)
+	require.NoError(t, replacedErr)
+	defer replaced.Close()
+	exchangeDebugBytes(t, ctx, replaced)
+	containerExec.mu.Lock()
+	require.Len(t, containerExec.options, 3)
+	require.Equal(t, "replacement", containerExec.options[2].Container)
+	containerExec.mu.Unlock()
+	thirdComplete <- 0
+	closeDebugServing(t, replaced)
 }
 
 func (executor *containerAdapterExecutor) InspectContainers(ctx context.Context, options containers.InspectContainersOptions) ([]containers.InspectedContainer, error) {

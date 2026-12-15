@@ -53,6 +53,7 @@ func TestProjectProcessDebugAdapterValidation(t *testing.T) {
 		{name: "relative directory", config: DebugAdapterConfig{Directory: "relative", Args: []string{"adapter"}}, field: "spec.debugAdapter.directory"},
 		{name: "explicit stdio", config: DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}, Mode: DebugAdapterModeStdio}},
 		{name: "tcp connect", config: DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter", "--port={{port}}"}, Mode: DebugAdapterModeTCPConnect}},
+		{name: "tcp connect shared", config: DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter", "--port={{port}}"}, Mode: DebugAdapterModeTCPConnectShared}},
 		{name: "tcp callback", config: DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter", "--connect", "127.0.0.1:{{port}}"}, Mode: DebugAdapterModeTCPCallback}},
 		{name: "empty argument", config: DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter", ""}}},
 		{name: "environment", config: DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}, Env: []commonapi.EnvVar{{Name: "VALUE", Value: ""}}}},
@@ -101,6 +102,8 @@ func TestProjectContainerDebugAdapterValidation(t *testing.T) {
 		{name: "negative group", config: ContainerDebugAdapterConfig{DebugAdapterConfig: base(), DefaultGroup: -1}, field: "spec.debugAdapter.defaultGroup"},
 		{name: "tcp default", config: ContainerDebugAdapterConfig{DebugAdapterConfig: withMode(DebugAdapterModeTCPConnect)}},
 		{name: "tcp explicit", config: ContainerDebugAdapterConfig{DebugAdapterConfig: withMode(DebugAdapterModeTCPConnect), TCP: &DebugAdapterTCPConfig{Port: 5678}}},
+		{name: "tcp shared default", config: ContainerDebugAdapterConfig{DebugAdapterConfig: withMode(DebugAdapterModeTCPConnectShared)}},
+		{name: "tcp shared explicit", config: ContainerDebugAdapterConfig{DebugAdapterConfig: withMode(DebugAdapterModeTCPConnectShared), TCP: &DebugAdapterTCPConfig{Port: 5678}}},
 		{name: "callback deferred", config: ContainerDebugAdapterConfig{DebugAdapterConfig: withMode(DebugAdapterModeTCPCallback)}, field: "spec.debugAdapter.mode"},
 		{name: "negative tcp port", config: ContainerDebugAdapterConfig{DebugAdapterConfig: withMode(DebugAdapterModeTCPConnect), TCP: &DebugAdapterTCPConfig{Port: -1}}, field: "spec.debugAdapter.tcp.port"},
 		{name: "excessive tcp port", config: ContainerDebugAdapterConfig{DebugAdapterConfig: withMode(DebugAdapterModeTCPConnect), TCP: &DebugAdapterTCPConfig{Port: 65536}}, field: "spec.debugAdapter.tcp.port"},
@@ -140,12 +143,16 @@ func TestDebugAdapterConfigurationDefaults(t *testing.T) {
 	require.Equal(t, int32(4711), containerTCP.GetTCPPort())
 	containerTCP.TCP.Port = 5678
 	require.Equal(t, int32(5678), containerTCP.GetTCPPort())
+	containerSharedTCP := ContainerDebugAdapterConfig{DebugAdapterConfig: DebugAdapterConfig{Directory: t.TempDir(), Mode: DebugAdapterModeTCPConnectShared}}
+	require.Equal(t, int32(4711), containerSharedTCP.GetTCPPort())
+	containerSharedTCP.TCP = &DebugAdapterTCPConfig{Port: 6789}
+	require.Equal(t, int32(6789), containerSharedTCP.GetTCPPort())
 	require.Nil(t, config.ConnectionTimeout)
 	config.ConnectionTimeout = &metav1.Duration{}
 	require.Equal(t, 10*time.Second, config.GetConnectionTimeout())
 	config.ConnectionTimeout.Duration = 25 * time.Second
 	require.Equal(t, 25*time.Second, config.GetConnectionTimeout())
-	for _, mode := range []DebugAdapterMode{DebugAdapterModeStdio, DebugAdapterModeTCPConnect, DebugAdapterModeTCPCallback, "invalid"} {
+	for _, mode := range []DebugAdapterMode{DebugAdapterModeStdio, DebugAdapterModeTCPConnect, DebugAdapterModeTCPConnectShared, DebugAdapterModeTCPCallback, "invalid"} {
 		config.Mode = mode
 		require.Equal(t, mode, config.EffectiveMode())
 	}

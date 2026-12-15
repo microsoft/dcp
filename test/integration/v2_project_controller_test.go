@@ -788,6 +788,7 @@ func TestV2ProjectProcessDebugAdapterAdmission(t *testing.T) {
 		{name: "default", config: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}, valid: true},
 		{name: "stdio", config: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}, Mode: apiv2.DebugAdapterModeStdio}, valid: true},
 		{name: "tcp-connect", config: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter", "{{port}}"}, Mode: apiv2.DebugAdapterModeTCPConnect}, valid: true},
+		{name: "tcp-connect-shared", config: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter", "{{port}}"}, Mode: apiv2.DebugAdapterModeTCPConnectShared}, valid: true},
 		{name: "tcp-callback", config: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter", "{{port}}"}, Mode: apiv2.DebugAdapterModeTCPCallback}, valid: true},
 		{name: "zero-timeout", config: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}, ConnectionTimeout: &metav1.Duration{}}, valid: true},
 		{name: "missing-command"},
