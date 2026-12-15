@@ -137,10 +137,12 @@ func (writer *projectDebugStatusWriter) update(
 			return clientSessionEndedError(project, sessionSnapshot.ClientSessionID)
 		}
 		if executionSnapshot != nil {
+			nextExecution := executionSnapshot.DeepCopy()
 			if executionIndex < 0 {
-				debug.Executions = append(debug.Executions, *executionSnapshot.DeepCopy())
+				debug.Executions = append(debug.Executions, *nextExecution)
 			} else {
-				debug.Executions[executionIndex] = *executionSnapshot.DeepCopy()
+				attributeProjectAdapterTermination(project, &debug.Executions[executionIndex], nextExecution)
+				debug.Executions[executionIndex] = *nextExecution
 			}
 		}
 		if sessionSnapshot != nil {
@@ -185,6 +187,23 @@ func (writer *projectDebugStatusWriter) update(
 		pruneDebugHistory(debug)
 		return nil
 	})
+}
+
+// attributeProjectAdapterTermination records that DCP stopped a running host adapter whose exit is recorded while its
+// Project is stopping or deleting, because Project reconciliation terminates retained adapters then, outside the runtime
+// that observes their exit. A nonzero exit code it reports is then not an adapter failure.
+func attributeProjectAdapterTermination(project apiv2.ProjectObject, stored, next *apiv2.ProjectDebugExecutionStatus) {
+	if project.GetDeletionTimestamp().IsZero() && !project.GetProjectSpec().Stop {
+		return
+	}
+	if stored.Phase != apiv2.ProjectDebugPhaseRunning || next.Phase != apiv2.ProjectDebugPhaseExited || next.PID == nil {
+		return
+	}
+	ready := apimeta.FindStatusCondition(next.Conditions, string(apiv2.ConditionReady))
+	if ready == nil || ready.Reason != adapterExitedReason {
+		return
+	}
+	ready.Reason, ready.Message = adapterStoppedReason, "The adapter process exited after its Project was stopped or deleted."
 }
 
 // recordClientSession starts the session's client session group when the session is the group's first stream to connect,

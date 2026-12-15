@@ -370,7 +370,7 @@ func (runtime *projectDebugRuntime) launch(
 		if exitErr == nil && code != process.UnknownExitCode {
 			execution.status.ExitCode = &code
 		}
-		reason, message := "AdapterExited", "The adapter process exited."
+		reason, message := adapterExitedReason, "The adapter process exited."
 		if execution.stopRequested.Load() {
 			reason, message = adapterStoppedReason, "The adapter process exited after DCP requested its termination."
 		}
@@ -1219,6 +1219,9 @@ func (runtime *projectDebugRuntime) forgetOnExit(uid types.UID, provider *projec
 // adapterStoppedReason marks a host adapter execution that exited after DCP requested its termination, so a nonzero
 // exit code it reports is not an adapter failure.
 const adapterStoppedReason = "AdapterStopped"
+
+// adapterExitedReason marks a host adapter execution that exited without DCP's runtime requesting its termination.
+const adapterExitedReason = "AdapterExited"
 
 // debugCondition describes debug entry readiness; apply it with apimeta.SetStatusCondition so the transition
 // time changes only when readiness changes.
