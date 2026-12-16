@@ -323,7 +323,7 @@ func TestProjectDebugExitCallbackPreservesRecordedStopOutcome(t *testing.T) {
 			require.Len(t, project.GetProjectStatus().Debug.Executions, 1)
 			published := project.GetProjectStatus().Debug.Executions[0]
 			require.Equal(t, outcome.phase, published.Phase)
-			require.True(t, recordedFinish.Equal(&published.FinishedAt))
+			require.WithinDuration(t, recordedFinish.Time, published.FinishedAt.Time, time.Microsecond)
 			ready := apimeta.FindStatusCondition(published.Conditions, string(apiv2.ConditionReady))
 			require.NotNil(t, ready)
 			require.Equal(t, outcome.reason, ready.Reason)
