@@ -18,8 +18,8 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
-	tiltapiserver "github.com/tilt-dev/tilt-apiserver/pkg/server/apiserver"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/registry/rest"
@@ -272,7 +272,7 @@ func TestProjectDebugAcquireDoesNotJoinExitedSharedAdapter(t *testing.T) {
 	})
 }
 
-// Verifies that acquire settles an idle provider whose execution has already exited before forgetOnExit runs,
+// Verifies that acquire settles an idle shared host provider whose execution has already exited before its release,
 // fencing an unconfirmed exit immediately and forgetting a confirmed exit instead of dialing the dead adapter.
 func TestProjectDebugAcquireSettlesExitedIdleProvider(t *testing.T) {
 	t.Parallel()
@@ -281,37 +281,19 @@ func TestProjectDebugAcquireSettlesExitedIdleProvider(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := testutil.GetTestContext(t, time.Minute)
 			defer cancel()
-			listener, listenErr := net.Listen("tcp", "127.0.0.1:0")
-			require.NoError(t, listenErr)
-			defer listener.Close()
-			completion := make(chan int32, 1)
-			containerExec := &containerAdapterExecutor{tcpListener: listener, tcpComplete: completion}
-			var containerWriter *projectDebugStatusWriter
-			apiClient, _ := startProjectDebugStatusServer(t, ctx, func(_ *tiltapiserver.Config, writer *projectDebugStatusWriter) {
-				if _, isContainer := writer.prototype.(*apiv2.ProjectContainer); isContainer {
-					containerWriter = writer
-				}
-			})
-			project := createDebugServingContainerProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
-			require.NoError(t, apiClient.Delete(ctx, project))
-			project.ResourceVersion, project.UID = "", ""
-			project.Spec.LaunchMode = apiv2.ProjectLaunchModeDirect
-			project.Status = apiv2.ProjectContainerStatus{}
-			require.NoError(t, apiClient.Create(ctx, project))
-			project.Status.ContainerID, project.Status.ContainerRuntime = "container-id", "test-runtime"
-			require.NoError(t, apiClient.Status().Update(ctx, project))
+			apiClient, writer := startProjectDebugStatusServer(t, ctx)
+			project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnectShared, "listen")
 			executor := newAdapterServingExecutor(ctx)
 			t.Cleanup(executor.Dispose)
-			debugRuntime := newProjectDebugRuntime(ctx, executor, containerWriter, logr.Discard())
-			debugRuntime.findContainerRuntime = func(string) (containerAdapterRuntime, error) { return containerExec, nil }
+			debugRuntime := newProjectDebugRuntime(ctx, executor, writer, logr.Discard())
 
 			staleStatus := apiv2.ProjectDebugExecutionStatus{ID: "stale", Phase: apiv2.ProjectDebugPhaseFailed}
 			if confirmed {
 				staleStatus = apiv2.ProjectDebugExecutionStatus{ID: "stale", Phase: apiv2.ProjectDebugPhaseExited, FinishedAt: metav1.NowMicro()}
 			}
-			stale := &projectDebugExecution{runtime: debugRuntime, containerID: "container-id", done: make(chan struct{}), status: staleStatus}
+			stale := &projectDebugExecution{runtime: debugRuntime, done: make(chan struct{}), status: staleStatus}
 			close(stale.done)
-			idle := &projectDebugProvider{ready: make(chan struct{}), stopped: make(chan struct{}), execution: stale}
+			idle := &projectDebugProvider{shared: true, ready: make(chan struct{}), stopped: make(chan struct{}), execution: stale}
 			close(idle.ready)
 			debugRuntime.providers[project.GetUID()] = idle
 
@@ -324,8 +306,68 @@ func TestProjectDebugAcquireSettlesExitedIdleProvider(t *testing.T) {
 			require.NoError(t, acquireErr)
 			require.NotEqual(t, "stale", execution.status.ID)
 			require.NoError(t, transport.Close())
-			completion <- 0
 			require.NoError(t, release())
+		})
+	}
+}
+
+// Verifies that a host adapter's exit callback, delivered with its context's cancellation after a stop has already
+// recorded StopFailed or DescendantCleanupUnconfirmed, keeps that outcome instead of replacing it with AdapterStopped.
+func TestProjectDebugExitCallbackPreservesRecordedStopOutcome(t *testing.T) {
+	t.Parallel()
+	for _, outcome := range []struct {
+		phase    apiv2.ProjectDebugPhase
+		reason   string
+		finished bool
+	}{
+		{phase: apiv2.ProjectDebugPhaseFailed, reason: "StopFailed"},
+		{phase: apiv2.ProjectDebugPhaseExited, reason: string(apiv2.PhysicalProcessReasonDescendantCleanupUnconfirmed), finished: true},
+	} {
+		t.Run(outcome.reason, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := testutil.GetTestContext(t, time.Minute)
+			defer cancel()
+			apiClient, writer := startProjectDebugStatusServer(t, ctx)
+			project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeStdio, "stdio")
+			executor := newAdapterServingExecutor(ctx)
+			t.Cleanup(executor.Dispose)
+			executor.gateExitCallbacks.Store(true)
+			debugRuntime := newProjectDebugRuntime(ctx, executor, writer, logr.Discard())
+			execution, transport, launchErr := debugRuntime.launch(ctx, project, apiv2.DebugAdapterModeStdio)
+			require.NoError(t, launchErr)
+			defer transport.Close()
+
+			// Record the outcome a stop publishes when it stops waiting for the exit callback.
+			execution.stopRequested.Store(true)
+			execution.statusMu.Lock()
+			execution.status.Phase, execution.status.FinishedAt = outcome.phase, metav1.MicroTime{}
+			if outcome.finished {
+				execution.status.FinishedAt = metav1.NowMicro()
+			}
+			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition(outcome.reason, "recorded by stop", false, project.GetGeneration()))
+			recordedFinish := execution.status.FinishedAt
+			require.NoError(t, debugRuntime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil))
+			execution.statusMu.Unlock()
+
+			require.NoError(t, executor.StopProcess(ctx, execution.handle))
+			select {
+			case <-execution.done:
+			case <-ctx.Done():
+				t.Fatal("the adapter exit callback did not run")
+			}
+			// The callback publishes while holding statusMu, so acquiring it confirms that publication completed.
+			execution.statusMu.Lock()
+			recorded := execution.status.DeepCopy()
+			execution.statusMu.Unlock()
+			require.Equal(t, outcome.phase, recorded.Phase)
+			require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+			require.Len(t, project.GetProjectStatus().Debug.Executions, 1)
+			published := project.GetProjectStatus().Debug.Executions[0]
+			require.Equal(t, outcome.phase, published.Phase)
+			require.True(t, recordedFinish.Equal(&published.FinishedAt))
+			ready := apimeta.FindStatusCondition(published.Conditions, string(apiv2.ConditionReady))
+			require.NotNil(t, ready)
+			require.Equal(t, outcome.reason, ready.Reason)
 		})
 	}
 }

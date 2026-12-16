@@ -24,8 +24,6 @@ func TestProjectProcessValidate(t *testing.T) {
 		valid bool
 	}{
 		{"process", ProjectProcessSpec{ProjectCommonSpec: ProjectCommonSpec{RootDirectory: root}, Process: process}, true},
-		{"direct", ProjectProcessSpec{ProjectCommonSpec: ProjectCommonSpec{RootDirectory: root, LaunchMode: ProjectLaunchModeDirect}, Process: process}, true},
-		{"invalid launch mode", ProjectProcessSpec{ProjectCommonSpec: ProjectCommonSpec{RootDirectory: root, LaunchMode: "invalid"}, Process: process}, false},
 		{"missing root", ProjectProcessSpec{Process: process}, false},
 		{"relative root", ProjectProcessSpec{ProjectCommonSpec: ProjectCommonSpec{RootDirectory: "source"}, Process: process}, false},
 		{"invalid root", ProjectProcessSpec{ProjectCommonSpec: ProjectCommonSpec{RootDirectory: root + "\x00"}, Process: process}, false},
@@ -54,8 +52,6 @@ func TestProjectContainerValidate(t *testing.T) {
 		valid bool
 	}{
 		{"image reference", ProjectContainerSpec{ProjectCommonSpec: common, Container: ProjectContainerTemplate{LogicalContainerConfig: LogicalContainerConfig{ImageRef: "image"}}}, true},
-		{"direct", ProjectContainerSpec{ProjectCommonSpec: ProjectCommonSpec{RootDirectory: root, LaunchMode: ProjectLaunchModeDirect}, Container: ProjectContainerTemplate{LogicalContainerConfig: LogicalContainerConfig{ImageRef: "image"}}}, true},
-		{"invalid launch mode", ProjectContainerSpec{ProjectCommonSpec: ProjectCommonSpec{RootDirectory: root, LaunchMode: "invalid"}, Container: ProjectContainerTemplate{LogicalContainerConfig: LogicalContainerConfig{ImageRef: "image"}}}, false},
 		{"inline image", ProjectContainerSpec{ProjectCommonSpec: common, Container: ProjectContainerTemplate{LogicalContainerConfig: LogicalContainerConfig{Image: &PhysicalContainerImageConfig{Image: "source"}}}}, true},
 		{"empty image", ProjectContainerSpec{ProjectCommonSpec: common}, false},
 		{"missing root", ProjectContainerSpec{Container: ProjectContainerTemplate{LogicalContainerConfig: LogicalContainerConfig{ImageRef: "image"}}}, false},
@@ -87,7 +83,6 @@ func TestProjectValidateUpdate(t *testing.T) {
 			changed.Spec.RootDirectory = filepath.Join(changed.Spec.RootDirectory, "other")
 		},
 		func(changed *ProjectProcess) { changed.Spec.Process.WorkingDirectory = "assets" },
-		func(changed *ProjectProcess) { changed.Spec.LaunchMode = ProjectLaunchModeDirect },
 		func(changed *ProjectProcess) {
 			changed.Spec.Process.Ports = []LogicalProcessPort{{LogicalServiceBinding: LogicalServiceBinding{Name: "http", ServiceRef: "service"}}}
 		},
@@ -108,7 +103,7 @@ func TestProjectValidateUpdate(t *testing.T) {
 	changedContainer.Spec.Container.ImageRef = "other"
 	require.NotEmpty(t, changedContainer.ValidateUpdate(context.Background(), container))
 	changedContainer = container.DeepCopy()
-	changedContainer.Spec.LaunchMode = ProjectLaunchModeDirect
+	changedContainer.Spec.RootDirectory = filepath.Join(changedContainer.Spec.RootDirectory, "other")
 	require.NotEmpty(t, changedContainer.ValidateUpdate(context.Background(), container))
 }
 

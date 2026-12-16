@@ -56,7 +56,7 @@ func bridgeEndpoints(t *testing.T, ctx context.Context, grace time.Duration, obs
 	go func() {
 		done <- Bridge(ctx,
 			&testTransport{Conn: bridgeClient, reader: bufio.NewReader(bridgeClient)},
-			&testTransport{Conn: bridgeAdapter, reader: bufio.NewReader(bridgeAdapter)}, exited, nil, grace, observe, nil, nil)
+			&testTransport{Conn: bridgeAdapter, reader: bufio.NewReader(bridgeAdapter)}, exited, nil, grace, observe, nil)
 	}()
 	return &testTransport{Conn: client, reader: bufio.NewReader(client)},
 		&testTransport{Conn: adapter, reader: bufio.NewReader(adapter)}, done
@@ -422,7 +422,7 @@ func TestBridgeResourceShutdownDrainsFinalEvents(t *testing.T) {
 
 // Verifies that requests after client- or resource-initiated disconnect are discarded without
 // failing shutdown, creating responses, or interrupting final adapter-event forwarding, and without being
-// admitted, observed or recorded in the session state.
+// observed or recorded in the session state.
 func TestBridgeDiscardsRequestsAfterDisconnect(t *testing.T) {
 	t.Parallel()
 	for _, initiator := range []string{"client", "resource"} {
@@ -458,12 +458,6 @@ func TestBridgeDiscardsRequestsAfterDisconnect(t *testing.T) {
 						stateMu.Lock()
 						lastState = state
 						stateMu.Unlock()
-						return nil
-					},
-					func(message Message) error {
-						if isLate(message) {
-							lateHandled.Add(1)
-						}
 						return nil
 					})
 			}()
@@ -514,7 +508,7 @@ func TestBridgeDiscardsRequestsAfterDisconnect(t *testing.T) {
 			case <-lifetime.Done():
 				t.Fatal("late requests prevented bridge completion")
 			}
-			require.Zero(t, lateHandled.Load(), "discarded requests must not be admitted or observed")
+			require.Zero(t, lateHandled.Load(), "discarded requests must not be observed")
 			stateMu.Lock()
 			defer stateMu.Unlock()
 			require.False(t, lastState.InitializeRequested)
@@ -801,7 +795,7 @@ func TestBridgeForwardsWhilePublicationBlocks(t *testing.T) {
 				lastState = state
 				stateMu.Unlock()
 				return nil
-			}, nil)
+			})
 	}()
 	clientTransport := &testTransport{Conn: client, reader: bufio.NewReader(client)}
 	adapterTransport := &testTransport{Conn: adapter, reader: bufio.NewReader(adapter)}

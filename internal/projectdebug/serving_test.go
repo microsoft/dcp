@@ -211,7 +211,6 @@ func TestProjectDebugServingWaitsForPrerequisites(t *testing.T) {
 		phase    apiv2.ProjectPhase
 		status   metav1.ConditionStatus
 		reason   apiv2.ConditionReason
-		mode     apiv2.ProjectLaunchMode
 		active   bool
 		deferred bool
 		stale    bool
@@ -222,9 +221,7 @@ func TestProjectDebugServingWaitsForPrerequisites(t *testing.T) {
 		{name: "wrong-reason", phase: apiv2.ProjectPhaseReady, status: metav1.ConditionTrue, reason: apiv2.ProjectReasonPreparing},
 		{name: "active-recovery", phase: apiv2.ProjectPhaseUnknown, status: metav1.ConditionFalse, reason: apiv2.ProjectReasonLookupFailed, active: true},
 		{name: "deferred-start", phase: apiv2.ProjectPhaseReady, status: metav1.ConditionTrue, reason: apiv2.ProjectReasonPrepared, deferred: true},
-		{name: "direct-prepared", phase: apiv2.ProjectPhaseReady, status: metav1.ConditionTrue, reason: apiv2.ProjectReasonPrepared, mode: apiv2.ProjectLaunchModeDirect},
-		{name: "direct-debug-active", phase: apiv2.ProjectPhaseActive, status: metav1.ConditionTrue, reason: apiv2.ProjectReasonDebugSessionsActive, mode: apiv2.ProjectLaunchModeDirect},
-		{name: "direct-stale-generation", phase: apiv2.ProjectPhaseActive, status: metav1.ConditionTrue, reason: apiv2.ProjectReasonApplicationRunning, mode: apiv2.ProjectLaunchModeDirect, stale: true},
+		{name: "stale-generation", phase: apiv2.ProjectPhaseReady, status: metav1.ConditionTrue, reason: apiv2.ProjectReasonPrepared, stale: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			ctx, cancel := testutil.GetTestContext(t, time.Minute)
@@ -234,7 +231,6 @@ func TestProjectDebugServingWaitsForPrerequisites(t *testing.T) {
 			// Use a separate resource because the launch configuration is immutable.
 			require.NoError(t, apiClient.Delete(ctx, project))
 			project.ResourceVersion, project.UID = "", ""
-			project.Spec.LaunchMode = scenario.mode
 			if scenario.deferred {
 				start := false
 				project.Spec.Start = &start
@@ -288,9 +284,7 @@ func TestProjectDebugServingWaitsForPrerequisites(t *testing.T) {
 			}
 			require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
 			phase, reason := apiv2.ProjectPhaseReady, apiv2.ProjectReasonPrepared
-			if scenario.mode == apiv2.ProjectLaunchModeDirect {
-				phase, reason = apiv2.ProjectPhaseActive, apiv2.ProjectReasonApplicationRunning
-			} else if scenario.active {
+			if scenario.active {
 				phase, reason = apiv2.ProjectPhaseActive, apiv2.ProjectReasonDebugSessionsActive
 			}
 			require.NoError(t, apiClient.Status().Patch(ctx, project, ctrlclient.RawPatch(types.MergePatchType,
@@ -431,7 +425,8 @@ func TestProjectDebugServingSetupTimeout(t *testing.T) {
 
 // Verifies that simultaneous tcp-connect-shared requests share one provider and keep sibling sessions usable, that a new
 // request after final release reuses the retained provider, and that a request after the provider exits on its own
-// launches a new execution.
+// launches a new execution. Later requests name client session groups, because the ended main session admits no new
+// default-group streams.
 func TestProjectDebugServingConcurrentProviderAcquisition(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -478,7 +473,7 @@ func TestProjectDebugServingConcurrentProviderAcquisition(t *testing.T) {
 		executions := current.GetProjectStatus().Debug.Executions
 		return len(executions) == 1 && executions[0].Phase == apiv2.ProjectDebugPhaseRunning, nil
 	}))
-	reused, reusedErr := connectDebugServing(ctx, config, project)
+	reused, reusedErr := connectDebugServing(ctx, config, project, "reused")
 	require.NoError(t, reusedErr)
 	defer reused.Close()
 	executions := executor.FindAll([]string{"test-adapter"}, "", nil)
@@ -495,7 +490,7 @@ func TestProjectDebugServingConcurrentProviderAcquisition(t *testing.T) {
 		return len(current.GetProjectStatus().Debug.Executions) == 1 &&
 			current.GetProjectStatus().Debug.Executions[0].Phase == apiv2.ProjectDebugPhaseExited, nil
 	}))
-	fresh, freshErr := connectDebugServing(ctx, config, project)
+	fresh, freshErr := connectDebugServing(ctx, config, project, "fresh")
 	require.NoError(t, freshErr)
 	defer fresh.Close()
 	require.Len(t, executor.FindAll([]string{"test-adapter"}, "", nil), 2)
@@ -543,121 +538,6 @@ func TestProjectDebugServingParentStop(t *testing.T) {
 		require.NoError(t, dcpPathErr)
 		stops := executor.FindAll([]string{dcpPath, "stop-process-tree", "--pid", strconv.FormatInt(int64(executions[0].PID), 10)}, "", nil)
 		require.Len(t, stops, 1, "Windows adapters stop through the out-of-process tree stop")
-	}
-}
-
-// Verifies that a direct application's exit refuses a waiting debug request without starting an adapter,
-// while an established session continues until the Project is stopped.
-func TestProjectDebugServingDirectApplicationExit(t *testing.T) {
-	for _, active := range []bool{false, true} {
-		name := "waiting"
-		if active {
-			name = "active"
-		}
-		t.Run(name, func(t *testing.T) {
-			ctx, cancel := testutil.GetTestContext(t, time.Minute)
-			defer cancel()
-			apiClient, config, executor := startDebugServingTest(t, ctx)
-			project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeStdio, "stdio")
-			require.NoError(t, apiClient.Delete(ctx, project))
-			project.ResourceVersion, project.UID = "", ""
-			project.Spec.LaunchMode = apiv2.ProjectLaunchModeDirect
-			project.Status = apiv2.ProjectProcessStatus{}
-			require.NoError(t, apiClient.Create(ctx, project))
-			project.Status.Phase = apiv2.ProjectPhasePending
-			condition := metav1.Condition{Type: string(apiv2.ConditionReady), Status: metav1.ConditionFalse,
-				Reason: string(apiv2.ProjectReasonPreparing), ObservedGeneration: project.Generation, LastTransitionTime: metav1.Now()}
-			if active {
-				project.Status.Phase = apiv2.ProjectPhaseActive
-				condition.Status, condition.Reason = metav1.ConditionTrue, string(apiv2.ProjectReasonApplicationRunning)
-			}
-			project.Status.Conditions = []metav1.Condition{condition}
-			require.NoError(t, apiClient.Status().Update(ctx, project))
-
-			type result struct {
-				connection *websocket.Conn
-				err        error
-				status     int
-			}
-			connected := make(chan result, 1)
-			selected := project.DeepCopy()
-			tlsConfig, tlsErr := clientrest.TLSConfigFor(config)
-			require.NoError(t, tlsErr)
-			dialer := &websocket.Dialer{TLSClientConfig: tlsConfig, Subprotocols: []string{"dap"}}
-			location := strings.Replace(config.Host, "https://", "wss://", 1) +
-				"/apis/" + apiv2.GroupVersion.String() + "/namespaces/" + selected.Namespace + "/projectprocesses/" + selected.Name + "/debug"
-			headers := http.Header{"Authorization": []string{"Bearer " + config.BearerToken}}
-			go func() {
-				connection, response, connectErr := dialer.DialContext(ctx, location, headers)
-				status := 0
-				if response != nil {
-					status = response.StatusCode
-					if connectErr != nil {
-						_ = response.Body.Close()
-					}
-				}
-				connected <- result{connection: connection, err: connectErr, status: status}
-			}()
-			var connection *websocket.Conn
-			if active {
-				select {
-				case established := <-connected:
-					require.NoError(t, established.err)
-					connection = established.connection
-					defer connection.Close()
-					exchangeDebugBytes(t, ctx, connection)
-				case <-ctx.Done():
-					t.Fatal("direct application debug session did not start")
-				}
-			} else {
-				require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
-					current := &apiv2.ProjectProcess{}
-					if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {
-						return false, getErr
-					}
-					return current.Status.Debug != nil && len(current.Status.Debug.Sessions) == 1, nil
-				}))
-			}
-			require.NoError(t, apiClient.Status().Patch(ctx, project, ctrlclient.RawPatch(types.MergePatchType,
-				[]byte(fmt.Sprintf(`{"status":{"phase":"Exited","conditions":[{"type":"Ready","status":"False","reason":"Completed","observedGeneration":%d,"lastTransitionTime":%q}]}}`,
-					project.Generation, metav1.Now().Format(time.RFC3339))))))
-			if active {
-				// The established session outlives the application and ends only when the Project is stopped.
-				exchangeDebugBytes(t, ctx, connection)
-				require.NoError(t, apiClient.Patch(ctx, project, ctrlclient.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
-				_, _, readErr := connection.ReadMessage()
-				require.Error(t, readErr)
-			} else {
-				select {
-				case outcome := <-connected:
-					if outcome.connection != nil {
-						_ = outcome.connection.Close()
-					}
-					require.Error(t, outcome.err)
-					require.Equal(t, http.StatusConflict, outcome.status)
-				case <-ctx.Done():
-					t.Fatal("direct application exit did not cancel the waiting request")
-				}
-			}
-			require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
-				current := &apiv2.ProjectProcess{}
-				if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {
-					return false, getErr
-				}
-				if current.Status.Debug == nil || slices.ContainsFunc(current.Status.Debug.Sessions, debugSessionActive) {
-					return false, nil
-				}
-				// A refused request fails and is retained; a session that stop shut down gracefully is pruned.
-				return active || len(current.Status.Debug.Sessions) == 1, nil
-			}))
-			executions := executor.FindAll([]string{"test-adapter"}, "", nil)
-			if !active {
-				require.Empty(t, executions)
-				return
-			}
-			require.Len(t, executions, 1)
-			require.True(t, process.IsProcessGoneErr(executor.CheckProcessRunning(process.NewHandle(executions[0].PID, executions[0].StartedAt))))
-		})
 	}
 }
 
@@ -1708,67 +1588,7 @@ func TestProjectDebugServingContainerStdioPrimary(t *testing.T) {
 	closeDebugServing(t, primary)
 }
 
-// Verifies that ProjectDebugStorage answers a direct-mode Project's launch request with a DAP error without forwarding it,
-// keeps the session open for a following attach, and records the rejection without tracking the launch as requested.
-func TestProjectDebugServingDirectModeRejectsLaunch(t *testing.T) {
-	ctx, cancel := testutil.GetTestContext(t, time.Minute)
-	defer cancel()
-	apiClient, config, _ := startDebugServingTest(t, ctx)
-	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeStdio, "stdio")
-	require.NoError(t, apiClient.Delete(ctx, project))
-	project.ResourceVersion, project.UID = "", ""
-	project.Spec.LaunchMode = apiv2.ProjectLaunchModeDirect
-	project.Status = apiv2.ProjectProcessStatus{}
-	require.NoError(t, apiClient.Create(ctx, project))
-	project.Status.Phase = apiv2.ProjectPhaseActive
-	project.Status.Conditions = []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: metav1.ConditionTrue,
-		Reason: string(apiv2.ProjectReasonApplicationRunning), ObservedGeneration: project.Generation, LastTransitionTime: metav1.Now()}}
-	require.NoError(t, apiClient.Status().Update(ctx, project))
-
-	connection, connectErr := connectDebugServing(ctx, config, project)
-	require.NoError(t, connectErr)
-	defer connection.Close()
-	deadline, hasDeadline := ctx.Deadline()
-	require.True(t, hasDeadline)
-	require.NoError(t, connection.SetReadDeadline(deadline))
-	stream := &debugWebSocketStream{connection: connection}
-	reader := bufio.NewReader(stream)
-	request := func(sequence int, command string) dap.Message {
-		return dap.Message{"seq": json.RawMessage(strconv.Itoa(sequence)), "type": json.RawMessage(`"request"`),
-			"command": json.RawMessage(`"` + command + `"`), "arguments": json.RawMessage(`{}`)}
-	}
-	require.NoError(t, dap.WriteMessage(stream, request(7, "launch")))
-	rejected, rejectedErr := dap.ReadMessage(reader)
-	require.NoError(t, rejectedErr)
-	require.JSONEq(t, `"response"`, string(rejected["type"]))
-	require.JSONEq(t, `"launch"`, string(rejected["command"]))
-	require.JSONEq(t, `7`, string(rejected["request_seq"]))
-	require.JSONEq(t, `false`, string(rejected["success"]))
-	require.Contains(t, string(rejected["message"]), "use attach instead of launch")
-
-	// The test adapter echoes requests, so receiving the attach request proves the rejected launch was never forwarded.
-	require.NoError(t, dap.WriteMessage(stream, request(8, "attach")))
-	echoed, echoedErr := dap.ReadMessage(reader)
-	require.NoError(t, echoedErr)
-	require.JSONEq(t, `"request"`, string(echoed["type"]))
-	require.JSONEq(t, `"attach"`, string(echoed["command"]))
-
-	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
-		current := &apiv2.ProjectProcess{}
-		if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {
-			return false, getErr
-		}
-		debug := current.GetProjectStatus().Debug
-		if debug == nil || len(debug.Sessions) != 1 || debug.Sessions[0].Progress == nil {
-			return false, nil
-		}
-		progress := debug.Sessions[0].Progress
-		return progress.AttachRequested && !progress.LaunchRequested && !progress.LaunchSucceeded, nil
-	}))
-	closeDebugServing(t, connection)
-}
-
-// Verifies that ProjectDebugStorage refuses a debug request for an adapter-mode ProjectContainer whose primary adapter
+// Verifies that ProjectDebugStorage refuses a debug request for a ProjectContainer whose primary adapter
 // has exited the container, instead of waiting for readiness that cannot return, and starts no adapter.
 func TestProjectDebugServingRefusesExitedAdapterContainer(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
@@ -1791,57 +1611,6 @@ func TestProjectDebugServingRefusesExitedAdapterContainer(t *testing.T) {
 	containerExec.mu.Lock()
 	defer containerExec.mu.Unlock()
 	require.Empty(t, containerExec.options)
-}
-
-// Verifies that ProjectDebugStorage execs direct-mode container adapters beside the running application, substituting
-// the in-container TCP port and connecting through its published mapping, without ever starting the container itself.
-func TestProjectDebugServingDirectContainerAdaptersExec(t *testing.T) {
-	for _, mode := range []apiv2.DebugAdapterMode{apiv2.DebugAdapterModeStdio, apiv2.DebugAdapterModeTCPConnect, apiv2.DebugAdapterModeTCPConnectShared} {
-		t.Run(string(mode), func(t *testing.T) {
-			ctx, cancel := testutil.GetTestContext(t, time.Minute)
-			defer cancel()
-			containerExec := &containerAdapterExecutor{}
-			if mode.IsTCPConnect() {
-				listener, listenErr := net.Listen("tcp", "127.0.0.1:0")
-				require.NoError(t, listenErr)
-				defer listener.Close()
-				containerExec.tcpListener, containerExec.tcpComplete = listener, make(chan int32, 1)
-			}
-			apiClient, config, _ := startDebugServingTest(t, ctx,
-				func(string) (containerAdapterRuntime, error) { return containerExec, nil })
-			project := createDebugServingContainerProject(t, ctx, apiClient, mode, "listen")
-			require.NoError(t, apiClient.Delete(ctx, project))
-			project.ResourceVersion, project.UID = "", ""
-			project.Spec.LaunchMode = apiv2.ProjectLaunchModeDirect
-			project.Status = apiv2.ProjectContainerStatus{}
-			require.NoError(t, apiClient.Create(ctx, project))
-			project.Status.Phase = apiv2.ProjectPhaseActive
-			project.Status.Conditions = []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: metav1.ConditionTrue,
-				Reason: string(apiv2.ProjectReasonApplicationRunning), ObservedGeneration: project.Generation, LastTransitionTime: metav1.Now()}}
-			project.Status.ContainerID, project.Status.ContainerRuntime = "container-id", "test-runtime"
-			require.NoError(t, apiClient.Status().Update(ctx, project))
-
-			connection, connectErr := connectDebugServing(ctx, config, project)
-			require.NoError(t, connectErr)
-			defer connection.Close()
-			exchangeDebugBytes(t, ctx, connection)
-			require.Empty(t, containerExec.attachedStarts(), "a direct-mode container already runs its application")
-			containerExec.mu.Lock()
-			invocations := slices.Clone(containerExec.options)
-			containerExec.mu.Unlock()
-			require.Len(t, invocations, 1)
-			require.Equal(t, "container-id", invocations[0].Container)
-			require.Equal(t, "test-adapter", invocations[0].Command)
-			require.Equal(t, apiv2.DefaultContainerDebugAdapterDirectory, invocations[0].WorkingDirectory)
-			if mode.IsTCPConnect() {
-				require.Equal(t, []string{"listen", strconv.Itoa(int(apiv2.DefaultContainerDebugAdapterPort))}, invocations[0].Args)
-				require.Nil(t, invocations[0].StdInStream)
-			} else {
-				require.NotNil(t, invocations[0].StdInStream)
-			}
-			closeDebugServing(t, connection)
-		})
-	}
 }
 
 type containerAdapterExecutor struct {
@@ -2014,111 +1783,6 @@ func TestProjectDebugServingContainerTCPProvider(t *testing.T) {
 			}
 		})
 	}
-}
-
-// Verifies that a direct-mode container with non-shared tcp-connect allows one adapter instance at a time, rejecting a
-// concurrent stream and any stream while an earlier exec'd adapter is still running after its session ended, then
-// launching a fresh exec'd adapter once the earlier adapter has exited or the container ID is replaced.
-func TestProjectDebugServingContainerNonSharedTCPConnect(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, time.Minute)
-	defer cancel()
-	listener, listenErr := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, listenErr)
-	defer listener.Close()
-	firstComplete := make(chan int32, 1)
-	containerExec := &containerAdapterExecutor{tcpListener: listener, tcpComplete: firstComplete}
-	apiClient, config, _ := startDebugServingTest(t, ctx,
-		func(string) (containerAdapterRuntime, error) { return containerExec, nil })
-	project := createDebugServingContainerProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
-	require.NoError(t, apiClient.Delete(ctx, project))
-	project.ResourceVersion, project.UID = "", ""
-	project.Spec.LaunchMode = apiv2.ProjectLaunchModeDirect
-	project.Status = apiv2.ProjectContainerStatus{}
-	require.NoError(t, apiClient.Create(ctx, project))
-	project.Status.Phase = apiv2.ProjectPhaseActive
-	project.Status.Conditions = []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: metav1.ConditionTrue,
-		Reason: string(apiv2.ProjectReasonApplicationRunning), ObservedGeneration: project.Generation, LastTransitionTime: metav1.Now()}}
-	project.Status.ContainerID, project.Status.ContainerRuntime = "container-id", "test-runtime"
-	require.NoError(t, apiClient.Status().Update(ctx, project))
-
-	first, firstErr := connectDebugServing(ctx, config, project)
-	require.NoError(t, firstErr)
-	defer first.Close()
-	exchangeDebugBytes(t, ctx, first)
-
-	concurrent, concurrentErr := connectDebugServing(ctx, config, project)
-	if concurrent != nil {
-		_ = concurrent.Close()
-	}
-	require.ErrorContains(t, concurrentErr, "only one active debug session")
-	containerExec.mu.Lock()
-	require.Len(t, containerExec.options, 1)
-	containerExec.mu.Unlock()
-	exchangeDebugBytes(t, ctx, first)
-
-	closeDebugServing(t, first)
-	require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
-		if getErr := apiClient.Get(pollCtx, project.NamespacedName(), project); getErr != nil {
-			return false, getErr
-		}
-		return !slices.ContainsFunc(project.Status.Debug.Sessions, debugSessionActive), nil
-	}))
-	// The first exec'd adapter has not exited yet, so port 4711 inside the container is still occupied.
-	leftover, leftoverErr := connectDebugServing(ctx, config, project)
-	if leftover != nil {
-		_ = leftover.Close()
-	}
-	require.ErrorContains(t, leftoverErr, "still running")
-	containerExec.mu.Lock()
-	require.Len(t, containerExec.options, 1)
-	containerExec.mu.Unlock()
-
-	secondListener, secondListenErr := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, secondListenErr)
-	defer secondListener.Close()
-	secondComplete := make(chan int32, 1)
-	containerExec.mu.Lock()
-	containerExec.tcpListener, containerExec.tcpComplete = secondListener, secondComplete
-	containerExec.mu.Unlock()
-	firstComplete <- 0
-	require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
-		if getErr := apiClient.Get(pollCtx, project.NamespacedName(), project); getErr != nil {
-			return false, getErr
-		}
-		return len(project.Status.Debug.Executions) == 1 &&
-			project.Status.Debug.Executions[0].Phase == apiv2.ProjectDebugPhaseExited, nil
-	}))
-
-	sequential, sequentialErr := connectDebugServing(ctx, config, project)
-	require.NoError(t, sequentialErr)
-	defer sequential.Close()
-	exchangeDebugBytes(t, ctx, sequential)
-	containerExec.mu.Lock()
-	require.Len(t, containerExec.options, 2)
-	containerExec.mu.Unlock()
-	closeDebugServing(t, sequential)
-
-	// Replacing the container abandons a still-running leftover adapter on the old container.
-	thirdListener, thirdListenErr := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, thirdListenErr)
-	defer thirdListener.Close()
-	thirdComplete := make(chan int32, 1)
-	containerExec.mu.Lock()
-	containerExec.tcpListener, containerExec.tcpComplete = thirdListener, thirdComplete
-	containerExec.mu.Unlock()
-	require.NoError(t, apiClient.Status().Patch(ctx, project, ctrlclient.RawPatch(types.MergePatchType,
-		[]byte(`{"status":{"containerID":"replacement"}}`))))
-	replaced, replacedErr := connectDebugServing(ctx, config, project)
-	require.NoError(t, replacedErr)
-	defer replaced.Close()
-	exchangeDebugBytes(t, ctx, replaced)
-	containerExec.mu.Lock()
-	require.Len(t, containerExec.options, 3)
-	require.Equal(t, "replacement", containerExec.options[2].Container)
-	containerExec.mu.Unlock()
-	thirdComplete <- 0
-	closeDebugServing(t, replaced)
 }
 
 func (executor *containerAdapterExecutor) InspectContainers(ctx context.Context, options containers.InspectContainersOptions) ([]containers.InspectedContainer, error) {

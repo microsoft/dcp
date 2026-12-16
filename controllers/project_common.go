@@ -31,7 +31,6 @@ const (
 	projectStateAwaitingStart
 	projectStateReady
 	projectStateActive
-	projectStateRunning
 	projectStateExited
 	projectStatePaused
 	projectStateStopping
@@ -54,8 +53,6 @@ func (state projectState) String() string {
 		return "Ready"
 	case projectStateActive:
 		return "Active"
-	case projectStateRunning:
-		return "Running"
 	case projectStateExited:
 		return "Exited"
 	case projectStatePaused:
@@ -167,9 +164,6 @@ var projectProjections = physicalResourceProjectionTable[projectState, apiv2.Pro
 		projectStateActive: {
 			phase: apiv2.ProjectPhaseActive, conditionStatus: metav1.ConditionTrue, conditionReason: apiv2.ProjectReasonDebugSessionsActive,
 		},
-		projectStateRunning: {
-			phase: apiv2.ProjectPhaseActive, conditionStatus: metav1.ConditionTrue, conditionReason: apiv2.ProjectReasonApplicationRunning,
-		},
 		projectStateExited: {
 			phase: apiv2.ProjectPhaseExited, conditionStatus: metav1.ConditionFalse, conditionReason: apiv2.ProjectReasonCompleted,
 		},
@@ -274,7 +268,7 @@ func projectDebugSessionsActive(status *apiv2.ProjectCommonStatus) bool {
 	return false
 }
 
-// syncProjectEndpoints publishes endpoints while a direct application is running or an adapter-started session is ready.
+// syncProjectEndpoints publishes endpoints while an adapter-started session is ready.
 func syncProjectEndpoints[Resource apiv2.ProjectObject](
 	ctx context.Context, apiClient ctrl_client.Client, reader ctrl_client.Reader, resource Resource, data *projectData,
 	ports logicalPortDataSource[Resource], requests []logicalPortRequest, ownerUIDField string,
@@ -284,7 +278,7 @@ func syncProjectEndpoints[Resource apiv2.ProjectObject](
 		return noChange
 	}
 	publish := !resource.GetProjectSpec().Stop && resource.GetProjectSpec().ShouldStart() && data.inputsPrepared &&
-		(data.state == projectStateRunning || (data.state == projectStateActive && projectStartedSessionReady(resource.GetProjectStatus())))
+		data.state == projectStateActive && projectStartedSessionReady(resource.GetProjectStatus())
 	addressesReady, endpointErr := syncLogicalEndpoints(ctx, apiClient, reader, resource, ports, ownerUIDField,
 		&data.unobservedChildren, publish, mappings...)
 	if endpointErr != nil {

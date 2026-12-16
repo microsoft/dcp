@@ -17,7 +17,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"testing"
 	"time"
 
@@ -219,7 +218,7 @@ func TestV2ProjectContainerAdapterWithRealOrchestrator(t *testing.T) {
 	})
 }
 
-// Verifies that ProjectContainer ends an adapter-mode run as Failed/DebugAdapterFailed when its primary adapter fails
+// Verifies that ProjectContainer ends a run as Failed/DebugAdapterFailed when its primary adapter fails
 // after the attached start, and that the terminal Project stops the still-running container.
 func TestV2ProjectContainerPrimaryAdapterFailureEndsRunWithRealOrchestrator(t *testing.T) {
 	t.Parallel()
@@ -399,7 +398,7 @@ func TestV2ProjectContainerTCPAdapterWithRealOrchestrator(t *testing.T) {
 	})
 }
 
-// Verifies through each enabled real runtime that an adapter-mode ProjectContainer publishes service endpoints once a
+// Verifies through each enabled real runtime that a ProjectContainer publishes service endpoints once a
 // ready session requests launch, and withdraws them when its container is paused while that session is still connected.
 func TestV2ProjectContainerAdapterEndpointsWithdrawWhenPausedWithRealOrchestrator(t *testing.T) {
 	t.Parallel()
@@ -473,142 +472,6 @@ func TestV2ProjectContainerAdapterEndpointsWithdrawWhenPausedWithRealOrchestrato
 		require.NoError(t, server.Client.Delete(ctx, namespace))
 		ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, namespace)
 	})
-}
-
-// Verifies that a direct-mode ProjectProcess debug session waits for the application to run before starting its adapter,
-// then attaches, outlives the application's exit while new sessions are refused, and ends when the Project is stopped.
-func TestV2ProjectProcessDirectDebugSessionFollowsApplication(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	t.Cleanup(cancel)
-	namespace := createV2ExecNamespace(t, ctx, client, "v2-project-direct-attach")
-	tool, toolErr := internaltest.GetTestToolPath("delay")
-	require.NoError(t, toolErr)
-	command := namespace.Name + "-application"
-	start := false
-	project := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
-		Spec: apiv2.ProjectProcessSpec{
-			ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir(), LaunchMode: apiv2.ProjectLaunchModeDirect, Start: &start},
-			Process:           apiv2.ProjectProcessTemplate{LogicalProcessConfig: apiv2.LogicalProcessConfig{ExecutablePath: command}},
-			DebugAdapter:      &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{tool, "--dap-stdio"}},
-		}}
-	require.NoError(t, client.Create(ctx, project))
-	waitProjectPhase(t, ctx, client, project, apiv2.ProjectPhaseReady)
-
-	type result struct {
-		connection *websocket.Conn
-		err        error
-	}
-	connected := make(chan result, 1)
-	go func() {
-		connection, connectErr := connectProjectDebug(t, ctx, clientConfig, project)
-		connected <- result{connection: connection, err: connectErr}
-	}()
-	waiting := waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
-		return current.Status.Debug != nil && len(current.Status.Debug.Sessions) == 1, nil
-	})
-	require.Empty(t, waiting.Status.Debug.Executions, "the adapter must not start before the application runs")
-	select {
-	case early := <-connected:
-		if early.connection != nil {
-			_ = early.connection.Close()
-		}
-		t.Fatalf("debug session started before the application runs: %v", early.err)
-	default:
-	}
-
-	require.NoError(t, client.Patch(ctx, project, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"start":true}}`))))
-	var connection *websocket.Conn
-	select {
-	case established := <-connected:
-		require.NoError(t, established.err)
-		connection = established.connection
-	case <-ctx.Done():
-		t.Fatal("debug session did not attach to the running application")
-	}
-	defer connection.Close()
-	sendProjectProtocolRequest(t, connection, `{"seq":1,"type":"request","command":"initialize","arguments":{}}`)
-	require.JSONEq(t, `"initialize"`, string(readProjectDebugMessage(t, connection)["command"]))
-	waitProjectPhase(t, ctx, client, project, apiv2.ProjectPhaseActive)
-
-	applications := testProcessExecutor.FindAll([]string{command}, "", nil)
-	require.Len(t, applications, 1)
-	testProcessExecutor.SimulateProcessExit(t, applications[0].PID, 0)
-	waitProjectPhase(t, ctx, client, project, apiv2.ProjectPhaseExited)
-	sendProjectProtocolRequest(t, connection, `{"seq":2,"type":"request","command":"threads","arguments":{}}`)
-	require.JSONEq(t, "2", string(readProjectDebugMessage(t, connection)["request_seq"]), "the attached session must outlive the application")
-	refused, refusedErr := connectProjectDebug(t, ctx, clientConfig, project)
-	if refused != nil {
-		_ = refused.Close()
-	}
-	require.Error(t, refusedErr, "an exited Project must not accept new sessions")
-
-	require.NoError(t, client.Patch(ctx, project, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
-	event := readProjectDebugMessage(t, connection)
-	require.JSONEq(t, `"terminated"`, string(event["event"]), "stop must shut down the attached session")
-	// The session that stop shut down gracefully is pruned with its finished adapter execution.
-	waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
-		return !slices.ContainsFunc(current.Status.Debug.Sessions, func(session apiv2.ProjectDebugSessionStatus) bool {
-			return session.Phase == apiv2.ProjectDebugPhasePending || session.Phase == apiv2.ProjectDebugPhaseRunning
-		}) && !slices.ContainsFunc(current.Status.Debug.Executions, func(execution apiv2.ProjectDebugExecutionStatus) bool {
-			return execution.Phase == apiv2.ProjectDebugPhasePending || execution.Phase == apiv2.ProjectDebugPhaseRunning
-		}), nil
-	})
-	require.NoError(t, client.Delete(ctx, project))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, project)
-}
-
-// Verifies that deleting a running direct-mode ProjectProcess ends its attached debug session, stops the attached
-// adapter and the application, and then removes the Project.
-func TestV2ProjectProcessDirectDebugSessionEndsOnDeletion(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	t.Cleanup(cancel)
-	namespace := createV2ExecNamespace(t, ctx, client, "v2-project-direct-attach-delete")
-	tool, toolErr := internaltest.GetTestToolPath("delay")
-	require.NoError(t, toolErr)
-	command := namespace.Name + "-application"
-	project := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
-		Spec: apiv2.ProjectProcessSpec{
-			ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir(), LaunchMode: apiv2.ProjectLaunchModeDirect},
-			Process:           apiv2.ProjectProcessTemplate{LogicalProcessConfig: apiv2.LogicalProcessConfig{ExecutablePath: command}},
-			DebugAdapter:      &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{tool, "--dap-stdio"}},
-		}}
-	require.NoError(t, client.Create(ctx, project))
-	waitProjectPhase(t, ctx, client, project, apiv2.ProjectPhaseActive)
-	connection, connectErr := connectProjectDebug(t, ctx, clientConfig, project)
-	require.NoError(t, connectErr)
-	defer connection.Close()
-	sendProjectProtocolRequest(t, connection, `{"seq":1,"type":"request","command":"initialize","arguments":{}}`)
-	readProjectDebugMessage(t, connection)
-	attached := waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
-		return current.Status.Debug != nil && len(current.Status.Debug.Executions) == 1 &&
-			current.Status.Debug.Executions[0].Phase == apiv2.ProjectDebugPhaseRunning && current.Status.Debug.Executions[0].PID != nil, nil
-	})
-	adapter := attached.Status.Debug.Executions[0]
-	pid, pidErr := process.Int64_ToPidT(*adapter.PID)
-	require.NoError(t, pidErr)
-	adapterHandle := process.NewHandle(pid, adapter.IdentityTimestamp.Time)
-	executor := process.NewOSExecutor(logr.Discard())
-	t.Cleanup(executor.Dispose)
-	t.Cleanup(func() {
-		cleanupCtx, cleanupCancel := process.WithDetachedStopTimeout(ctx)
-		defer cleanupCancel()
-		stopErr := executor.StopProcess(cleanupCtx, adapterHandle)
-		require.True(t, stopErr == nil || process.IsProcessGoneErr(stopErr), "%v", stopErr)
-	})
-	applications := testProcessExecutor.FindAll([]string{command}, "", nil)
-	require.Len(t, applications, 1)
-
-	require.NoError(t, client.Delete(ctx, project))
-	event := readProjectDebugMessage(t, connection)
-	require.JSONEq(t, `"terminated"`, string(event["event"]), "deletion must shut down the attached session")
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, project)
-	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(context.Context) (bool, error) {
-		return process.IsProcessGoneErr(executor.CheckProcessRunning(adapterHandle)), nil
-	}))
-	require.True(t, process.IsProcessGoneErr(testProcessExecutor.CheckProcessRunning(
-		process.NewHandle(applications[0].PID, applications[0].StartedAt))), "deletion must stop the application")
 }
 
 func sendProjectProtocolRequest(t *testing.T, connection *websocket.Conn, body string) {
@@ -998,7 +861,7 @@ func TestV2ProjectProcessMainSessionEndsRun(t *testing.T) {
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, project)
 }
 
-// Verifies that the ProjectProcess controller ends an adapter-mode run only when the last stream of the default client
+// Verifies that the ProjectProcess controller ends a run only when the last stream of the default client
 // session group ends while all groups share one tcp-connect-shared adapter: a named group outlives its first stream and admits
 // new streams while any of its streams runs, its end leaves the run available, an ended group refuses and does not record
 // new streams, a named group's streams continue after the run ends until stop shuts them down, and successfully finished
@@ -1228,18 +1091,15 @@ func TestV2ProjectProcessRetainsSharedAdapterUntilStop(t *testing.T) {
 }
 
 // Verifies that the ProjectProcess controller terminates an idle tcp-connect-shared adapter before it reports Stopped on
-// stop, and before it releases the Project on deletion, in both launch modes.
+// stop, and before it releases the Project on deletion.
 func TestV2ProjectProcessTerminatesIdleAdapter(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range []struct {
 		name   string
-		mode   apiv2.ProjectLaunchMode
 		delete bool
 	}{
-		{name: "adapter-stop", mode: apiv2.ProjectLaunchModeAdapter},
-		{name: "adapter-delete", mode: apiv2.ProjectLaunchModeAdapter, delete: true},
-		{name: "direct-stop", mode: apiv2.ProjectLaunchModeDirect},
-		{name: "direct-delete", mode: apiv2.ProjectLaunchModeDirect, delete: true},
+		{name: "stop"},
+		{name: "delete", delete: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			t.Parallel()
@@ -1251,16 +1111,10 @@ func TestV2ProjectProcessTerminatesIdleAdapter(t *testing.T) {
 			observer := process.NewOSExecutor(logr.Discard())
 			t.Cleanup(observer.Dispose)
 			project := serviceProjectProcess("project", namespace.Name, t.TempDir(), nil, nil)
-			project.Spec.LaunchMode = scenario.mode
-			project.Spec.Process.ExecutablePath = namespace.Name + "-application"
 			project.Spec.DebugAdapter = &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{tool, "--dap-listen", "{{port}}"},
 				Mode: apiv2.DebugAdapterModeTCPConnectShared}
 			require.NoError(t, client.Create(ctx, project))
-			readyPhase := apiv2.ProjectPhaseReady
-			if scenario.mode == apiv2.ProjectLaunchModeDirect {
-				readyPhase = apiv2.ProjectPhaseActive
-			}
-			waitProjectPhase(t, ctx, client, project, readyPhase)
+			waitProjectPhase(t, ctx, client, project, apiv2.ProjectPhaseReady)
 			connection, connectErr := connectProjectDebug(t, ctx, clientConfig, project, "tab")
 			require.NoError(t, connectErr)
 			t.Cleanup(func() { _ = connection.Close() })

@@ -368,22 +368,31 @@ func (runtime *projectDebugRuntime) launch(
 		}
 		execution.statusMu.Lock()
 		defer execution.statusMu.Unlock()
-		execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseExited, metav1.NowMicro()
 		// Record the exit code even when exitErr is non-nil (for example, context.Canceled during shutdown).
 		if code != process.UnknownExitCode {
 			execution.status.ExitCode = &code
 		}
-		reason, message := adapterExitedReason, "The adapter process exited."
-		if execution.stopRequested.Load() {
-			reason, message = adapterStoppedReason, "The adapter process exited after DCP requested its termination."
-		}
-		if exitErr != nil && !errors.Is(exitErr, context.Canceled) {
-			if code == process.UnknownExitCode {
-				execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.MicroTime{}
+		// A launch or stop that gave up waiting for this callback has already recorded its outcome, which the
+		// cancellation reported here must not replace.
+		existing := apimeta.FindStatusCondition(execution.status.Conditions, string(apiv2.ConditionReady))
+		preserveOutcome := execution.status.Phase == apiv2.ProjectDebugPhaseFailed ||
+			(existing != nil && existing.Reason == string(apiv2.PhysicalProcessReasonDescendantCleanupUnconfirmed))
+		if !preserveOutcome {
+			execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseExited, metav1.NowMicro()
+			reason, message := adapterExitedReason, "The adapter process exited."
+			if execution.stopRequested.Load() {
+				reason, message = adapterStoppedReason, "The adapter process exited after DCP requested its termination."
 			}
-			message = exitErr.Error()
+			if exitErr != nil && !errors.Is(exitErr, context.Canceled) {
+				if code == process.UnknownExitCode {
+					execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.MicroTime{}
+				}
+				message = exitErr.Error()
+			}
+			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition(reason, message, false, project.GetGeneration()))
+		} else if execution.status.Phase == apiv2.ProjectDebugPhaseExited && execution.status.FinishedAt.IsZero() {
+			execution.status.FinishedAt = metav1.NowMicro()
 		}
-		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition(reason, message, false, project.GetGeneration()))
 		close(execution.done)
 		publishErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil)
 		// The Project terminates retained adapters before its deletion completes, but their completion can be observed after it.
@@ -516,18 +525,12 @@ func (runtime *projectDebugRuntime) launchContainer(
 	if setupErr := setupCtx.Err(); setupErr != nil {
 		return fail(setupErr)
 	}
-	// In direct mode the application is the container's primary process, so every adapter is exec'd beside it.
-	direct := project.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeDirect
-	var primary *containerAdapterPrimary
-	owned := false
-	if !direct {
-		primary, owned = runtime.claimContainerPrimary(execution.containerID)
-		if !owned {
-			select {
-			case <-primary.running:
-			case <-setupCtx.Done():
-				return fail(setupCtx.Err())
-			}
+	primary, owned := runtime.claimContainerPrimary(execution.containerID)
+	if !owned {
+		select {
+		case <-primary.running:
+		case <-setupCtx.Done():
+			return fail(setupCtx.Err())
 		}
 	}
 	inspected, inspectErr := inspectAdapterContainer(setupCtx, orchestrator, execution.containerID)
@@ -540,15 +543,6 @@ func (runtime *projectDebugRuntime) launchContainer(
 	var exits <-chan int32
 	var startErr error
 	switch {
-	case direct && inspected.Status == containers.ContainerStatusRunning:
-		if adapterPort != 0 {
-			address, addressErr := containerAdapterAddress(inspected, adapterPort)
-			if addressErr != nil {
-				return fail(addressErr)
-			}
-			execution.address = address
-		}
-		exits, startErr = orchestrator.ExecContainer(executionCtx, options)
 	case owned && inspected.Status == containers.ContainerStatusCreated:
 		execution.primary = true
 		exits, startErr = orchestrator.StartAttachedContainer(executionCtx, containers.StartAttachedContainerOptions{
@@ -1121,8 +1115,8 @@ func (runtime *projectDebugRuntime) release(uid types.UID, provider *projectDebu
 	}
 	if provider.retained() {
 		// A shared host adapter outlives its streams so clients can reconnect to it; it stays available until it exits on
-		// its own or its Project terminates it on stop or deletion. Container runtimes cannot terminate an exec'd process,
-		// so a container adapter stays tracked until it exits on its own.
+		// its own or its Project terminates it on stop or deletion. DCP does not stop a container adapter when its last
+		// stream ends, so the adapter stays tracked until it exits on its own.
 		initial := provider.initial
 		provider.initial = nil
 		runtime.mu.Unlock()
@@ -1219,14 +1213,9 @@ func (provider *projectDebugProvider) markStopped() {
 
 // settleExitedProvider removes or fences an idle provider whose execution has ended.
 func (runtime *projectDebugRuntime) settleExitedProvider(uid types.UID, provider *projectDebugProvider) {
-	confirmed := false
-	if provider.execution.containerID != "" {
-		provider.execution.statusMu.Lock()
-		confirmed = provider.execution.status.Phase == apiv2.ProjectDebugPhaseExited && !provider.execution.status.FinishedAt.IsZero()
-		provider.execution.statusMu.Unlock()
-	} else {
-		confirmed = process.IsProcessGoneErr(runtime.executor.CheckProcessRunning(provider.execution.handle))
-	}
+	provider.execution.statusMu.Lock()
+	confirmed := provider.execution.status.Phase == apiv2.ProjectDebugPhaseExited && !provider.execution.status.FinishedAt.IsZero()
+	provider.execution.statusMu.Unlock()
 	runtime.mu.Lock()
 	defer runtime.mu.Unlock()
 	if runtime.providers[uid] != provider || provider.refs != 0 || provider.stopping {

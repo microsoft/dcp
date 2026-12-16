@@ -9,7 +9,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -22,15 +21,12 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv1 "github.com/microsoft/dcp/api/v1"
 	apiv2 "github.com/microsoft/dcp/api/v2"
-	"github.com/microsoft/dcp/controllers"
 	"github.com/microsoft/dcp/internal/containers"
 	internaltest "github.com/microsoft/dcp/internal/testutil"
-	"github.com/microsoft/dcp/internal/testutil/containertest"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/osutil"
@@ -38,7 +34,7 @@ import (
 )
 
 // Verifies that ProjectContainer reports only the evaluated application environment, without image defaults or
-// adapter configuration, while an adapter-mode container receives the adapter's variables with adapter values
+// adapter configuration, while the container receives the adapter's variables with adapter values
 // replacing same-named application values and DCP-only variables removed.
 func TestV2ProjectContainerReportsApplicationEnvironment(t *testing.T) {
 	t.Parallel()
@@ -169,7 +165,7 @@ func TestV2ProjectContainerLifecycle(t *testing.T) {
 	require.False(t, physical.Spec.Container.RetainRuntimeContainer)
 	require.Equal(t, resource.Spec.Container.VolumeMounts, physical.Spec.Container.VolumeMounts)
 	require.Equal(t, resource.Spec.Container.RunArgs, physical.Spec.Container.RunArgs)
-	require.False(t, physical.Spec.ShouldStart(), "an adapter-mode container waits for its first debug session")
+	require.False(t, physical.Spec.ShouldStart(), "the container waits for its first debug session")
 	require.Equal(t, "not-started", physical.Spec.Container.Entrypoint)
 	require.Empty(t, physical.Spec.Container.Command)
 	require.True(t, physical.Spec.Container.OpenStdin)
@@ -348,10 +344,10 @@ type projectObjectPointer[T commonapi.ObjectStruct] interface {
 // projectKind describes how kind-independent Project tests construct and inspect one Project kind.
 type projectKind[T commonapi.ObjectStruct, PT projectObjectPointer[T]] struct {
 	name string
-	// newResource returns an adapter-mode Project whose application uses the given arguments and environment
+	// newResource returns a Project whose application uses the given arguments and environment
 	// without inheriting the host environment.
 	newResource func(name, namespace, root string, arguments []string, environment []commonapi.EnvVar) PT
-	// newServiceResource returns an adapter-mode Project serving one application port through a templated service.
+	// newServiceResource returns a Project serving one application port through a templated service.
 	newServiceResource func(name, namespace, root string, arguments []string, environment []commonapi.EnvVar) PT
 	// setPorts declares one application port bound to the given service, or removes all ports when binding is nil.
 	setPorts func(resource PT, binding *apiv2.LogicalServiceBinding)
@@ -431,7 +427,7 @@ func waitProjectPhase[T commonapi.ObjectStruct, PT projectObjectPointer[T]](t *t
 	})
 }
 
-// startProjectContainerAdapter starts an adapter-mode Project's created container the way its first debug session does,
+// startProjectContainerAdapter starts a Project's created container the way its first debug session does,
 // then waits for the Project to observe the running container.
 func startProjectContainerAdapter(
 	t *testing.T, ctx context.Context, apiClient ctrl_client.Client, orchestrator *ctrl_testutil.TestContainerOrchestrator, prepared *apiv2.ProjectContainer,
@@ -816,351 +812,50 @@ func TestV2ProjectProcessDebugAdapterAdmission(t *testing.T) {
 
 const projectTestControllers = ProjectController | PhysicalProcessController | PhysicalContainerController | PhysicalContainerImageController
 
-// Verifies that a direct ProjectProcess waits for start, launches one owned PhysicalProcess,
-// publishes its service endpoint only while running, and preserves exit status and output.
-func TestV2ProjectProcessDirectExecution(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	t.Cleanup(cancel)
-	namespace := createActiveV2Namespace(t, ctx, "v2-project-direct-process")
-	resource := serviceProjectProcess("project", namespace.Name, t.TempDir(),
-		[]string{`--port={{portForServing "http"}}`}, []commonapi.EnvVar{{Name: "PORT", Value: `{{portForServing "http"}}`}})
-	start := false
-	resource.Spec.Start = &start
-	resource.Spec.LaunchMode = apiv2.ProjectLaunchModeDirect
-	resource.Spec.DebugAdapter = &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{namespace.Name + "-adapter"}}
-	require.NoError(t, client.Create(ctx, resource))
-	prepared := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseReady)
-	requireReadyCondition(t, prepared.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonAwaitingStart)
-	require.Len(t, prepared.Status.Ports, 1)
-	require.Empty(t, prepared.Status.PhysicalProcessRef)
-	require.Empty(t, testProcessExecutor.FindAll([]string{resource.Spec.Process.ExecutablePath}, "", nil))
-	var processes apiv2.PhysicalProcessList
-	require.NoError(t, client.List(ctx, &processes, ctrl_client.InNamespace(namespace.Name)))
-	require.Empty(t, processes.Items)
-	var endpoints apiv2.ServiceEndpointList
-	require.NoError(t, client.List(ctx, &endpoints, ctrl_client.InNamespace(namespace.Name)))
-	require.Empty(t, endpoints.Items)
-
-	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"start":true}}`))))
-	running := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseActive)
-	requireReadyCondition(t, running.Status.Conditions, metav1.ConditionTrue, apiv2.ProjectReasonApplicationRunning)
-	require.NotNil(t, running.Status.PID)
-	require.False(t, running.Status.IdentityTimestamp.IsZero())
-	require.Equal(t, prepared.Status.EffectiveArgs, running.Status.EffectiveArgs)
-	require.Equal(t, prepared.Status.EffectiveEnv, running.Status.EffectiveEnv)
-	physical := &apiv2.PhysicalProcess{}
-	require.NoError(t, client.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: running.Status.PhysicalProcessRef}, physical))
-	require.True(t, metav1.IsControlledBy(physical, resource))
-	require.Contains(t, physical.Finalizers, controllers.LogicalPhysicalHoldFinalizer)
-	require.Contains(t, physical.Finalizers, apiv2.GroupName+"/physicalprocess-reconciler")
-	require.Equal(t, running.Status.EffectiveArgs, physical.Spec.Process.Args)
-	require.ElementsMatch(t, running.Status.EffectiveEnv, physical.Spec.Process.Env)
-	require.Equal(t, apiv2.EnvironmentBehaviorDoNotInherit, physical.Spec.Process.AmbientEnvironment.Behavior)
-	require.Equal(t, physical.UID, running.Status.RuntimeLogs.UID)
-	executions := testProcessExecutor.FindAll([]string{resource.Spec.Process.ExecutablePath}, "", nil)
-	require.Len(t, executions, 1)
-	require.Equal(t, int64(executions[0].PID), *running.Status.PID)
-	require.Nil(t, running.Status.Debug)
-	endpoint := &apiv2.ServiceEndpoint{ObjectMeta: metav1.ObjectMeta{Name: "logical-" + string(resource.UID) + "-http", Namespace: namespace.Name}}
-	published := waitObjectAssumesStateEx(t, ctx, client, endpoint.NamespacedName(), func(current *apiv2.ServiceEndpoint) (bool, error) {
-		return len(current.Spec.Addresses) != 0, nil
-	})
-	require.True(t, metav1.IsControlledBy(published, resource))
-	require.Equal(t, []apiv2.ServiceAddress{{Address: "127.0.0.1", Port: prepared.Status.Ports[0].Port}}, published.Spec.Addresses)
-	_, writeErr := executions[0].Cmd.Stdout.Write([]byte("direct-process-output\n"))
-	require.NoError(t, writeErr)
-	testProcessExecutor.SimulateProcessExit(t, executions[0].PID, 7)
-	exited := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseExited)
-	requireReadyCondition(t, exited.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonCompleted)
-	require.NotNil(t, exited.Status.ExitCode)
-	require.Equal(t, int32(7), *exited.Status.ExitCode)
-	require.False(t, exited.Status.FinishedAt.IsZero())
-	require.Equal(t, running.Status.PID, exited.Status.PID)
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, endpoint)
-	waitObjectAssumesStateEx(t, ctx, client, resource.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
-		return current.Status.RuntimeLogs != nil && current.Status.RuntimeLogs.Complete, nil
-	})
-	output, outputErr := readV2ContainerLog(ctx, resource, apiv2.ResourceLogOptions{Follow: true})
-	require.NoError(t, outputErr)
-	require.Equal(t, "direct-process-output\n", output)
-	require.Len(t, testProcessExecutor.FindAll([]string{resource.Spec.Process.ExecutablePath}, "", nil), 1)
-	require.NoError(t, client.Delete(ctx, resource))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, physical)
-}
-
-// Verifies that a direct ProjectContainer defers creating its container until start is requested, then runs the
-// configured command as the primary process, publishes endpoints while running, and preserves exit status and runtime output.
-func TestV2ProjectContainerDirectExecution(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	t.Cleanup(cancel)
-	namespace := createActiveV2Namespace(t, ctx, "v2-project-direct-container")
-	resource := serviceProjectContainer("project", namespace.Name, t.TempDir(),
-		[]string{`--port={{portForServing "http"}}`}, []commonapi.EnvVar{{Name: "VALUE", Value: "literal"}})
-	start := false
-	resource.Spec.Start = &start
-	resource.Spec.LaunchMode = apiv2.ProjectLaunchModeDirect
-	resource.Spec.Container.Entrypoint = "application"
-	resource.Spec.DebugAdapter = &apiv2.ContainerDebugAdapterConfig{
-		DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}},
-	}
-	require.NoError(t, client.Create(ctx, resource))
-	prepared := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseReady)
-	requireReadyCondition(t, prepared.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonAwaitingStart)
-	require.Empty(t, prepared.Status.PhysicalContainerRef)
-	require.Empty(t, prepared.Status.ContainerID)
-	var physicalResources apiv2.PhysicalContainerList
-	require.NoError(t, client.List(ctx, &physicalResources, ctrl_client.InNamespace(namespace.Name)))
-	require.Empty(t, physicalResources.Items, "the container is not created before start")
-	var endpoints apiv2.ServiceEndpointList
-	require.NoError(t, client.List(ctx, &endpoints, ctrl_client.InNamespace(namespace.Name)))
-	require.Empty(t, endpoints.Items)
-
-	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"start":true}}`))))
-	running := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseActive)
-	requireReadyCondition(t, running.Status.Conditions, metav1.ConditionTrue, apiv2.ProjectReasonApplicationRunning)
-	require.NotEmpty(t, running.Status.ContainerID)
-	require.False(t, running.Status.StartedAt.IsZero())
-	physical := &apiv2.PhysicalContainer{}
-	require.NoError(t, client.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: running.Status.PhysicalContainerRef}, physical))
-	require.True(t, metav1.IsControlledBy(physical, resource))
-	require.True(t, physical.Spec.ShouldStart())
-	require.Equal(t, "application", physical.Spec.Container.Entrypoint)
-	require.Equal(t, running.Status.EffectiveArgs, physical.Spec.Container.Command)
-	require.Len(t, physical.Spec.Container.CopyFiles, 1)
-	require.Equal(t, physical.UID, running.Status.RuntimeLogs.UID)
-	endpoint := &apiv2.ServiceEndpoint{ObjectMeta: metav1.ObjectMeta{Name: "logical-" + string(resource.UID) + "-http", Namespace: namespace.Name}}
-	published := waitObjectAssumesStateEx(t, ctx, client, endpoint.NamespacedName(), func(current *apiv2.ServiceEndpoint) (bool, error) {
-		return len(current.Spec.Addresses) != 0, nil
-	})
-	require.True(t, metav1.IsControlledBy(published, resource))
-	require.Equal(t, prepared.Status.Ports[0].ServiceRef, published.Spec.ServiceRef)
-	require.NoError(t, containerOrchestrator.SimulateContainerLogging(running.Status.ContainerID, apiv1.LogStreamSourceStdout, []byte("direct-container-output\n")))
-	require.NoError(t, containerOrchestrator.SimulateContainerExit(ctx, running.Status.ContainerID, 9))
-	exited := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseExited)
-	requireReadyCondition(t, exited.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonCompleted)
-	require.NotNil(t, exited.Status.ExitCode)
-	require.Equal(t, int32(9), *exited.Status.ExitCode)
-	require.False(t, exited.Status.FinishedAt.IsZero())
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, endpoint)
-	output, outputErr := readV2ContainerLog(ctx, resource, apiv2.ResourceLogOptions{Follow: true})
-	require.NoError(t, outputErr)
-	require.Equal(t, "direct-container-output\n", output)
-	require.Equal(t, 1, containerOrchestrator.CreateContainerCallCount(physical.Spec.Container.ContainerName))
-	require.NoError(t, client.Delete(ctx, resource))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, physical)
-	waitContainerMissing(t, ctx, running.Status.ContainerID)
-}
-
-// Verifies that deleting a running direct Project projects the physical resource's stop and completed runtime log source
-// while its physical cleanup is pending, then removes the Project once the physical resource is gone.
-func TestV2ProjectDeletionProjectsPhysicalStop(t *testing.T) {
+// Verifies that deleting a prepared ProjectContainer projects its physical container's stop and completed runtime log
+// source while physical cleanup is pending, then removes the Project once the physical container is gone.
+func TestV2ProjectContainerDeletionProjectsPhysicalStop(t *testing.T) {
 	t.Parallel()
 	const holdFinalizer = "test.dcp.microsoft.com/hold"
-	for _, kind := range []string{"process", "container"} {
-		t.Run(kind, func(t *testing.T) {
-			t.Parallel()
-			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-			t.Cleanup(cancel)
-			namespace := createActiveV2Namespace(t, ctx, "v2-project-delete-stop-"+kind)
-			var resource apiv2.ProjectObject
-			var physical types.NamespacedName
-			var setHold func(func([]string) []string) error
-			if kind == "process" {
-				process := serviceProjectProcess("project", namespace.Name, t.TempDir(), nil, nil)
-				process.Spec.LaunchMode = apiv2.ProjectLaunchModeDirect
-				process.Spec.DebugAdapter = &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{namespace.Name + "-adapter"}}
-				require.NoError(t, client.Create(ctx, process))
-				running := waitProjectPhase(t, ctx, client, process, apiv2.ProjectPhaseActive)
-				resource, physical = process, types.NamespacedName{Namespace: namespace.Name, Name: running.Status.PhysicalProcessRef}
-				setHold = func(update func([]string) []string) error {
-					return retryOnConflictEx(ctx, client, physical, func(updateCtx context.Context, current *apiv2.PhysicalProcess) error {
-						current.Finalizers = update(current.Finalizers)
-						return client.Update(updateCtx, current)
-					})
-				}
-			} else {
-				container := serviceProjectContainer("project", namespace.Name, t.TempDir(), nil, nil)
-				container.Spec.LaunchMode = apiv2.ProjectLaunchModeDirect
-				container.Spec.Container.Entrypoint = "application"
-				container.Spec.DebugAdapter = &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}
-				require.NoError(t, client.Create(ctx, container))
-				running := waitProjectPhase(t, ctx, client, container, apiv2.ProjectPhaseActive)
-				resource, physical = container, types.NamespacedName{Namespace: namespace.Name, Name: running.Status.PhysicalContainerRef}
-				setHold = func(update func([]string) []string) error {
-					return retryOnConflictEx(ctx, client, physical, func(updateCtx context.Context, current *apiv2.PhysicalContainer) error {
-						current.Finalizers = update(current.Finalizers)
-						return client.Update(updateCtx, current)
-					})
-				}
-			}
-			require.NoError(t, setHold(func(finalizers []string) []string { return append(finalizers, holdFinalizer) }))
-
-			require.NoError(t, client.Delete(ctx, resource))
-			// The test hold keeps the physical resource after its own cleanup, so the Project's deletion-time status stays observable.
-			expectedPhase := apiv2.ProjectPhaseStopped
-			if kind == "process" {
-				expectedPhase = apiv2.ProjectPhaseExited
-			}
-			require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, true, func(pollCtx context.Context) (bool, error) {
-				current := resource.DeepCopyObject().(apiv2.ProjectObject)
-				if getErr := client.Get(pollCtx, ctrl_client.ObjectKeyFromObject(resource), current); getErr != nil {
-					return false, getErr
-				}
-				status := current.GetProjectStatus()
-				ready := apimeta.FindStatusCondition(status.Conditions, string(apiv2.ConditionReady))
-				var runtimeLogs *apiv2.LogSource
-				switch typed := current.(type) {
-				case *apiv2.ProjectProcess:
-					runtimeLogs = typed.Status.RuntimeLogs
-				case *apiv2.ProjectContainer:
-					runtimeLogs = typed.Status.RuntimeLogs
-				}
-				return status.Phase == expectedPhase && ready != nil && ready.Status == metav1.ConditionFalse &&
-					ready.Reason == string(apiv2.ProjectReasonStopped) && runtimeLogs != nil && runtimeLogs.Complete, nil
-			}))
-
-			require.NoError(t, setHold(func(finalizers []string) []string {
-				return slices.DeleteFunc(finalizers, func(finalizer string) bool { return finalizer == holdFinalizer })
-			}))
-			require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, true, func(pollCtx context.Context) (bool, error) {
-				getErr := client.Get(pollCtx, ctrl_client.ObjectKeyFromObject(resource), resource.DeepCopyObject().(apiv2.ProjectObject))
-				return apierrors.IsNotFound(getErr), nil
-			}))
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	t.Cleanup(cancel)
+	namespace := createActiveV2Namespace(t, ctx, "v2-project-delete-stop")
+	resource := serviceProjectContainer("project", namespace.Name, t.TempDir(), nil, nil)
+	resource.Spec.DebugAdapter = &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}
+	require.NoError(t, client.Create(ctx, resource))
+	prepared := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseReady)
+	physical := types.NamespacedName{Namespace: namespace.Name, Name: prepared.Status.PhysicalContainerRef}
+	setHold := func(update func([]string) []string) error {
+		return retryOnConflictEx(ctx, client, physical, func(updateCtx context.Context, current *apiv2.PhysicalContainer) error {
+			current.Finalizers = update(current.Finalizers)
+			return client.Update(updateCtx, current)
 		})
 	}
-}
+	require.NoError(t, setHold(func(finalizers []string) []string { return append(finalizers, holdFinalizer) }))
 
-// Verifies that direct ProjectContainer execution waits for start, runs the configured command
-// on each available real runtime, and exposes its exit code and output.
-func TestV2ProjectContainerDirectExecutionWithRealOrchestrator(t *testing.T) {
-	t.Parallel()
-	testCtx, testCancel := testutil.GetTestContext(t, 3*time.Minute)
-	t.Cleanup(testCancel)
-	containertest.ForEachHealthyRuntime(t, testCtx, func(t *testing.T, runtimeCtx context.Context, runtime containertest.Runtime) {
-		ctx, cancel := context.WithCancel(runtimeCtx)
-		defer cancel()
-		tracker := containertest.NewResourceTracker(t, runtime)
-		server, environment, startupErr := StartAdvancedTestEnvironmentWithOptions(ctx,
-			projectTestControllers, containertest.UniqueName(t, "project-direct-environment"), t.TempDir(),
-			AdvancedTestEnvironmentOptions{ApiServerFlags: ctrl_testutil.ApiServerUseTrueContainerOrchestrator, ContainerOrchestrator: runtime.Orchestrator})
-		require.NoError(t, startupErr)
-		defer environment.ProcessExecutor.Dispose()
-		defer shutdownAdvancedTestEnvironment(t, ctx, cancel, server)
-
-		namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: containertest.UniqueName(t, "project-direct-namespace")}}
-		require.NoError(t, server.Client.Create(ctx, namespace))
-		start := false
-		resource := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
-			Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{
-				RootDirectory: t.TempDir(), LaunchMode: apiv2.ProjectLaunchModeDirect, Start: &start,
-			}, Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{
-				Image: &apiv2.PhysicalContainerImageConfig{Image: "busybox:latest"}, Labels: tracker.Labels(),
-				Entrypoint: "sh", Command: []string{"-c", "printf 'direct-runtime-output\\n'; exit 23"},
-			}}, DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}}
-		require.NoError(t, server.Client.Create(ctx, resource))
-		require.NoError(t, tracker.TrackContainer("project-"+string(resource.UID)))
-		prepared := waitProjectPhase(t, ctx, server.Client, resource, apiv2.ProjectPhaseReady)
-		requireReadyCondition(t, prepared.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonAwaitingStart)
-		// An unstarted Project creates no physical resource.
-		require.Empty(t, prepared.Status.ContainerID)
-		require.Empty(t, prepared.Status.PhysicalContainerRef)
-
-		require.NoError(t, server.Client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"start":true}}`))))
-		exited := waitProjectPhase(t, ctx, server.Client, resource, apiv2.ProjectPhaseExited)
-		requireReadyCondition(t, exited.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonCompleted)
-		require.NotNil(t, exited.Status.ExitCode)
-		require.Equal(t, int32(23), *exited.Status.ExitCode)
-		stream, streamErr := server.RestClient.Get().
-			AbsPath("/apis", apiv2.GroupName, apiv2.Version, "namespaces", namespace.Name, "projectcontainers", resource.Name, apiv2.LogSubresourceName).
-			Param("source", "stdout").Stream(ctx)
-		require.NoError(t, streamErr)
-		output, readErr := io.ReadAll(stream)
-		require.NoError(t, stream.Close())
-		require.NoError(t, readErr)
-		require.Equal(t, "direct-runtime-output\n", string(output))
-		require.NoError(t, server.Client.Delete(ctx, resource))
-		ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, resource)
-		require.NoError(t, server.Client.Delete(ctx, namespace))
-		ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, namespace)
+	require.NoError(t, client.Delete(ctx, resource))
+	// The test hold keeps the physical container after its own cleanup, so the Project's deletion-time status stays observable.
+	waitObjectAssumesStateEx(t, ctx, client, resource.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
+		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+		return current.Status.Phase == apiv2.ProjectPhaseStopped && ready != nil && ready.Status == metav1.ConditionFalse &&
+			ready.Reason == string(apiv2.ProjectReasonStopped) && current.Status.RuntimeLogs != nil && current.Status.RuntimeLogs.Complete, nil
 	})
-}
 
-// Verifies that a direct ProjectProcess starts by default, that stop forwards a graceful stop to its physical process
-// without launching a replacement, and that Project deletion then removes the physical process.
-func TestV2ProjectProcessDirectDefaultStartAndStop(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	t.Cleanup(cancel)
-	namespace := createActiveV2Namespace(t, ctx, "v2-project-direct-default-process")
-	resource := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
-		Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir(), LaunchMode: apiv2.ProjectLaunchModeDirect},
-			Process: apiv2.ProjectProcessTemplate{LogicalProcessConfig: apiv2.LogicalProcessConfig{ExecutablePath: namespace.Name + "-command"}}, DebugAdapter: &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}
-	require.NoError(t, client.Create(ctx, resource))
-	running := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseActive)
-	physical := &apiv2.PhysicalProcess{ObjectMeta: metav1.ObjectMeta{Name: running.Status.PhysicalProcessRef, Namespace: namespace.Name}}
-	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
-	stopped := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseStopped)
-	require.Equal(t, running.Status.PID, stopped.Status.PID)
-	require.False(t, stopped.Status.FinishedAt.IsZero())
-	require.NoError(t, client.Get(ctx, ctrl_client.ObjectKeyFromObject(physical), physical))
-	require.True(t, physical.Spec.Stop)
-	require.Equal(t, apiv2.PhysicalProcessPhaseExited, physical.Status.Phase)
-	executions := testProcessExecutor.FindAll([]string{resource.Spec.Process.ExecutablePath}, "", nil)
-	require.Len(t, executions, 1)
-	require.False(t, executions[0].Running())
-	require.NoError(t, client.Delete(ctx, resource))
+	require.NoError(t, setHold(func(finalizers []string) []string {
+		return slices.DeleteFunc(finalizers, func(finalizer string) bool { return finalizer == holdFinalizer })
+	}))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, physical)
 }
 
-// Verifies that a direct ProjectContainer starts by default, that stop forwards a graceful stop to its physical container
-// while retaining the stopped runtime container, and that Project deletion then removes both.
-func TestV2ProjectContainerDirectDefaultStartAndStop(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	t.Cleanup(cancel)
-	namespace := createActiveV2Namespace(t, ctx, "v2-project-direct-default-container")
-	resource := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
-		Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir(), LaunchMode: apiv2.ProjectLaunchModeDirect},
-			Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{
-				Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name + "-image"}, Entrypoint: "application",
-			}}, DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}}
-	require.NoError(t, client.Create(ctx, resource))
-	running := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseActive)
-	physical := &apiv2.PhysicalContainer{ObjectMeta: metav1.ObjectMeta{Name: running.Status.PhysicalContainerRef, Namespace: namespace.Name}}
-	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
-	stopped := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseStopped)
-	require.Equal(t, running.Status.ContainerID, stopped.Status.ContainerID)
-	require.False(t, stopped.Status.FinishedAt.IsZero())
-	require.NoError(t, client.Get(ctx, ctrl_client.ObjectKeyFromObject(physical), physical))
-	require.True(t, physical.Spec.Stop)
-	require.Equal(t, apiv2.PhysicalContainerPhaseExited, physical.Status.Phase)
-	// The stopped runtime container is retained, like LogicalContainer's, until the Project is deleted.
-	inspected, inspectErr := containerOrchestrator.InspectContainers(ctx, containers.InspectContainersOptions{Containers: []string{running.Status.ContainerID}})
-	require.NoError(t, inspectErr)
-	require.Equal(t, containers.ContainerStatusExited, inspected[0].Status)
-	require.NoError(t, client.Delete(ctx, resource))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, physical)
-	waitContainerMissing(t, ctx, running.Status.ContainerID)
-}
-
-// projectStartGateScenario selects how a deferred-start Project is released: started in adapter mode,
-// or stopped before start in either launch mode.
+// projectStartGateScenario selects how a deferred-start Project is released: started, or stopped before start.
 type projectStartGateScenario struct {
 	name string
-	mode apiv2.ProjectLaunchMode
 	stop bool
 }
 
 var projectStartGateScenarios = []projectStartGateScenario{
-	{name: "adapter-start", mode: apiv2.ProjectLaunchModeAdapter},
-	{name: "adapter-stop", mode: apiv2.ProjectLaunchModeAdapter, stop: true},
-	{name: "direct-stop", mode: apiv2.ProjectLaunchModeDirect, stop: true},
+	{name: "start"},
+	{name: "stop", stop: true},
 }
 
 func (scenario projectStartGateScenario) release() ([]byte, apiv2.ProjectPhase) {
@@ -1170,8 +865,8 @@ func (scenario projectStartGateScenario) release() ([]byte, apiv2.ProjectPhase) 
 	return []byte(`{"spec":{"start":true}}`), apiv2.ProjectPhaseReady
 }
 
-// Verifies that ProjectProcess defers physical process creation until start, that starting an adapter-mode Project
-// prepares it without launching the application, and that stop before start prevents launch in both launch modes.
+// Verifies that ProjectProcess waits for start before reporting it is prepared, that starting it does not launch the
+// application or an adapter, and that stop before start reports Stopped.
 func TestV2ProjectProcessStartGateAndEarlyStop(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range projectStartGateScenarios {
@@ -1182,7 +877,7 @@ func TestV2ProjectProcessStartGateAndEarlyStop(t *testing.T) {
 			namespace := createActiveV2Namespace(t, ctx, "v2-project-gate-process-"+scenario.name)
 			start := false
 			resource := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
-				Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir(), LaunchMode: scenario.mode, Start: &start},
+				Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir(), Start: &start},
 					Process: apiv2.ProjectProcessTemplate{LogicalProcessConfig: apiv2.LogicalProcessConfig{ExecutablePath: namespace.Name + "-command"}}, DebugAdapter: &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}
 			require.NoError(t, client.Create(ctx, resource))
 			prepared := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseReady)
@@ -1197,7 +892,7 @@ func TestV2ProjectProcessStartGateAndEarlyStop(t *testing.T) {
 						ready != nil && ready.Status == metav1.ConditionTrue && ready.Reason == string(apiv2.ProjectReasonPrepared), nil
 				})
 			}
-			require.Empty(t, settled.Status.PhysicalProcessRef)
+			require.Nil(t, settled.Status.Debug)
 			require.Empty(t, testProcessExecutor.FindAll([]string{resource.Spec.Process.ExecutablePath}, "", nil))
 			require.NoError(t, client.Delete(ctx, resource))
 			ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
@@ -1205,8 +900,8 @@ func TestV2ProjectProcessStartGateAndEarlyStop(t *testing.T) {
 	}
 }
 
-// Verifies that ProjectContainer defers container creation until start, that starting an adapter-mode Project creates
-// the container without starting it, and that stop before start creates no container in both launch modes.
+// Verifies that ProjectContainer defers container creation until start, that starting it creates the container
+// without starting it, and that stop before start creates no container.
 func TestV2ProjectContainerStartGateAndEarlyStop(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range projectStartGateScenarios {
@@ -1217,7 +912,7 @@ func TestV2ProjectContainerStartGateAndEarlyStop(t *testing.T) {
 			namespace := createActiveV2Namespace(t, ctx, "v2-project-gate-container-"+scenario.name)
 			start := false
 			resource := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
-				Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir(), LaunchMode: scenario.mode, Start: &start},
+				Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir(), Start: &start},
 					Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{
 						Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name + "-image"}, Entrypoint: "application",
 					}}, DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}}
@@ -1240,7 +935,7 @@ func TestV2ProjectContainerStartGateAndEarlyStop(t *testing.T) {
 					return current.Spec.ShouldStart() && current.Status.Phase == apiv2.ProjectPhaseReady &&
 						ready != nil && ready.Status == metav1.ConditionTrue && ready.Reason == string(apiv2.ProjectReasonPrepared), nil
 				})
-				require.True(t, settled.Status.StartedAt.IsZero(), "an adapter-mode container waits for its first debug session")
+				require.True(t, settled.Status.StartedAt.IsZero(), "the container waits for its first debug session")
 				physical := &apiv2.PhysicalContainer{}
 				require.NoError(t, client.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: settled.Status.PhysicalContainerRef}, physical))
 				require.False(t, physical.Spec.ShouldStart())
