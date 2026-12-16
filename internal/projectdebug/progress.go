@@ -35,6 +35,7 @@ func (writer *projectDebugStatusWriter) updateProgress(ctx context.Context, name
 		session := &project.GetProjectStatus().Debug.Sessions[index]
 		session.Progress = snapshot.DeepCopy()
 		applyProjectDebugSessionProgress(session, project.GetGeneration())
+		recordClientSession(project, session)
 		return nil
 	})
 }

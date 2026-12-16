@@ -11,7 +11,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -60,7 +59,15 @@ type projectDebugStorage struct {
 }
 
 // Configure registers debug serving for each Project kind and isolates API-owned status observations.
+// A ParameterCodec that is already configured must use config.ExtraConfig.Scheme to decode debug options.
 func Configure(config *tiltapiserver.Config, ctx context.Context, log logr.Logger) error {
+	if conversionErr := apiv2.RegisterProjectDebugOptionsConversions(config.ExtraConfig.Scheme); conversionErr != nil {
+		return conversionErr
+	}
+	if config.ExtraConfig.ParameterCodec == nil {
+		// The default codec only knows metav1 types, so it cannot decode debug options.
+		config.ExtraConfig.ParameterCodec = runtime.NewParameterCodec(config.ExtraConfig.Scheme)
+	}
 	for _, prototype := range []apiv2.ProjectObject{&apiv2.ProjectProcess{}, &apiv2.ProjectContainer{}} {
 		if configureErr := configureProjectKind(config, ctx, prototype, log); configureErr != nil {
 			return configureErr
@@ -119,9 +126,11 @@ func newProjectDebugStorage(
 func (storage *projectDebugStorage) New() runtime.Object {
 	return storage.runtime.writer.prototype.DeepCopyObject()
 }
-func (*projectDebugStorage) NamespaceScoped() bool                             { return true }
-func (*projectDebugStorage) ConnectMethods() []string                          { return []string{http.MethodGet} }
-func (*projectDebugStorage) NewConnectOptions() (runtime.Object, bool, string) { return nil, false, "" }
+func (*projectDebugStorage) NamespaceScoped() bool    { return true }
+func (*projectDebugStorage) ConnectMethods() []string { return []string{http.MethodGet} }
+func (*projectDebugStorage) NewConnectOptions() (runtime.Object, bool, string) {
+	return &apiv2.ProjectDebugOptions{}, false, ""
+}
 
 func (storage *projectDebugStorage) Destroy() {
 	storage.destroy.Do(func() {
@@ -135,8 +144,16 @@ func (storage *projectDebugStorage) Destroy() {
 }
 
 func (storage *projectDebugStorage) Connect(
-	ctx context.Context, name string, _ runtime.Object, responder rest.Responder,
+	ctx context.Context, name string, options runtime.Object, responder rest.Responder,
 ) (http.Handler, error) {
+	debugOptions, validOptions := options.(*apiv2.ProjectDebugOptions)
+	if !validOptions {
+		return nil, apierrors.NewInternalError(fmt.Errorf("unexpected debug options type %T", options))
+	}
+	if optionsErr := debugOptions.Validate(); optionsErr != nil {
+		return nil, apierrors.NewBadRequest(optionsErr.Error())
+	}
+	clientSessionID := debugOptions.ClientSessionID
 	parent, getErr := storage.parent.Get(ctx, name, &metav1.GetOptions{})
 	if getErr != nil {
 		return nil, getErr
@@ -145,8 +162,13 @@ func (storage *projectDebugStorage) Connect(
 	if admissionErr := debugProjectAdmission(project); admissionErr != nil {
 		return nil, admissionErr
 	}
+	// Client session groups distinguish independent sessions that share one adapter instance; other transports give every
+	// stream its own adapter.
+	if clientSessionID != "" && project.GetDebugAdapter().EffectiveMode() != apiv2.DebugAdapterModeTCPConnectShared {
+		return nil, apierrors.NewBadRequest("clientSessionID requires a tcp-connect-shared debug adapter, whose sessions share one adapter instance")
+	}
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		storage.serve(writer, request, project, responder)
+		storage.serve(writer, request, project, clientSessionID, responder)
 	}), nil
 }
 
@@ -159,30 +181,6 @@ func debugProjectAdmission(project apiv2.ProjectObject) error {
 		return apierrors.NewForbidden(resource, project.GetName(), dap.ErrShutdownRequested)
 	}
 	return nil
-}
-
-// debugRequestAdmission rejects launch requests on a direct-mode Project until the session has attached, because its
-// application is already running. Other Projects admit every request.
-func debugRequestAdmission(project apiv2.ProjectObject) func(dap.Message) error {
-	if project.GetProjectSpec().EffectiveLaunchMode() != apiv2.ProjectLaunchModeDirect {
-		return nil
-	}
-	attached := false
-	return func(request dap.Message) error {
-		var command string
-		if decodeErr := json.Unmarshal(request["command"], &command); decodeErr != nil {
-			return fmt.Errorf("decode DAP request command: %w", decodeErr)
-		}
-		switch command {
-		case "attach":
-			attached = true
-		case "launch":
-			if !attached {
-				return fmt.Errorf("the Project application was launched directly; use attach instead of launch")
-			}
-		}
-		return nil
-	}
 }
 
 func validateDebugUpgrade(request *http.Request, resource schema.GroupResource) error {
@@ -363,9 +361,7 @@ func (storage *projectDebugStorage) monitor(
 			condition := apimeta.FindStatusCondition(currentStatus.Conditions, string(apiv2.ConditionReady))
 			isReady = condition != nil && condition.Status == metav1.ConditionTrue &&
 				condition.ObservedGeneration == current.GetGeneration()
-			if isReady && current.GetProjectSpec().EffectiveLaunchMode() == apiv2.ProjectLaunchModeDirect {
-				isReady = currentStatus.Phase == apiv2.ProjectPhaseActive && condition.Reason == string(apiv2.ProjectReasonApplicationRunning)
-			} else if isReady {
+			if isReady {
 				isReady = (currentStatus.Phase == apiv2.ProjectPhaseReady && condition.Reason == string(apiv2.ProjectReasonPrepared)) ||
 					(currentStatus.Phase == apiv2.ProjectPhaseActive && condition.Reason == string(apiv2.ProjectReasonDebugSessionsActive))
 			}
@@ -381,7 +377,9 @@ func (storage *projectDebugStorage) monitor(
 	}
 }
 
-func (storage *projectDebugStorage) serve(writer http.ResponseWriter, request *http.Request, project apiv2.ProjectObject, responder rest.Responder) {
+func (storage *projectDebugStorage) serve(
+	writer http.ResponseWriter, request *http.Request, project apiv2.ProjectObject, clientSessionID string, responder rest.Responder,
+) {
 	if !storage.secureTokenConfigured && storage.debugSessionToken == "" {
 		responder.Error(apierrors.NewForbidden(project.GetGroupVersionResource().GroupResource(), project.GetName(),
 			fmt.Errorf("debug requires DCP_SECURE_TOKEN or DCP_DEBUG_SESSION_TOKEN configuration")))
@@ -418,7 +416,7 @@ func (storage *projectDebugStorage) serve(writer http.ResponseWriter, request *h
 		responder.Error(idErr)
 		return
 	}
-	session := &apiv2.ProjectDebugSessionStatus{ID: string(sessionID), Phase: apiv2.ProjectDebugPhasePending}
+	session := &apiv2.ProjectDebugSessionStatus{ID: string(sessionID), ClientSessionID: clientSessionID, Phase: apiv2.ProjectDebugPhasePending}
 	if _, publishErr := storage.runtime.writer.update(ctx, project.NamespacedName(), project.GetUID(), nil, session); publishErr != nil {
 		responder.Error(publishErr)
 		return
@@ -533,7 +531,7 @@ func (storage *projectDebugStorage) serve(writer http.ResponseWriter, request *h
 			return storage.runtime.observeProcessMessage(project, session.ID, message)
 		}, func(state dap.SessionState) error {
 			return storage.runtime.publishProgress(project, session.ID, state)
-		}, debugRequestAdmission(project))
+		})
 	if ctx.Err() != nil && !errors.Is(context.Cause(ctx), dap.ErrShutdownRequested) {
 		sessionErr = errors.Join(sessionErr, context.Cause(ctx))
 	}

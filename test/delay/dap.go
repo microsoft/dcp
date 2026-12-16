@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strconv"
 
 	"github.com/microsoft/dcp/internal/dap"
@@ -89,5 +90,20 @@ func serveDAP(input io.Reader, output io.Writer) error {
 				"event": json.RawMessage(`"terminated"`),
 			})
 		}
+	}
+}
+
+// serveDAPListener serves DAP independently on each accepted connection, so concurrent sessions share one adapter process.
+// It returns when accepting fails, for example when the listener is closed.
+func serveDAPListener(listener net.Listener) error {
+	for {
+		connection, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			return acceptErr
+		}
+		go func() {
+			defer connection.Close()
+			_ = serveDAP(connection, connection)
+		}()
 	}
 }

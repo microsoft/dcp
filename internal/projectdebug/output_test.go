@@ -136,7 +136,7 @@ func TestProjectDebugConnectionEOFFinishesBlockedSession(t *testing.T) {
 				completed <- dap.Bridge(ctx,
 					&debugDAPTransport{reader: bufio.NewReader(client), writer: client, close: client.Close},
 					&debugDAPTransport{reader: bufio.NewReader(transport), writer: transport, close: transport.Close},
-					executionDone, transport.readDone, apiv2.ProjectDebugShutdownGrace, nil, nil, nil)
+					executionDone, transport.readDone, apiv2.ProjectDebugShutdownGrace, nil, nil)
 			}()
 			require.NoError(t, dap.WriteMessage(upstream, dap.Message{
 				"seq": json.RawMessage("1"), "type": json.RawMessage(`"event"`),
@@ -228,6 +228,10 @@ func TestProjectDebugCompletionDoesNotWaitForForwarding(t *testing.T) {
 				}
 				execution, adapterStream, launchErr := debugRuntime.launch(ctx, project, apiv2.DebugAdapterModeStdio)
 				require.NoError(t, launchErr)
+				// As in serving, a session references the execution, so its completion stays in debug history.
+				_, sessionErr := statusWriter.update(ctx, project.NamespacedName(), project.GetUID(), nil,
+					&apiv2.ProjectDebugSessionStatus{ID: "session", ExecutionID: execution.status.ID, Phase: apiv2.ProjectDebugPhaseRunning})
+				require.NoError(t, sessionErr)
 				adapterStream = bufferProjectDebugTransport(adapterStream)
 				if placement == "host" {
 					adapterHandle = execution.handle
@@ -259,7 +263,7 @@ func TestProjectDebugCompletionDoesNotWaitForForwarding(t *testing.T) {
 				defer stopOutputFailure()
 				go func() {
 					defer close(completed)
-					completed <- dap.Bridge(bridgeCtx, client, adapter, execution.done, adapterStream.readDone, apiv2.ProjectDebugShutdownGrace, nil, nil, nil)
+					completed <- dap.Bridge(bridgeCtx, client, adapter, execution.done, adapterStream.readDone, apiv2.ProjectDebugShutdownGrace, nil, nil)
 				}()
 				t.Cleanup(func() {
 					_ = clientStream.Close()

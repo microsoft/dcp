@@ -174,18 +174,22 @@ func runProjectTerminalServicePreparation[T commonapi.ObjectStruct, PT projectOb
 // binding through ProjectContainer once the adapter container starts, and are rejected on TCP application-port conflicts.
 func TestV2ProjectContainerAdapterTCPPreparation(t *testing.T) {
 	t.Parallel()
-	for _, scenario := range []string{"default", "zero", "explicit", "tcp-conflict", "udp-coexist"} {
+	for _, scenario := range []string{"default", "shared-default", "zero", "explicit", "tcp-conflict", "udp-coexist"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 			t.Cleanup(cancel)
 			namespace := createV2ExecNamespace(t, ctx, client, "project-tcp-port-"+scenario)
+			mode := apiv2.DebugAdapterModeTCPConnect
+			if scenario == "shared-default" {
+				mode = apiv2.DebugAdapterModeTCPConnectShared
+			}
 			project := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
 				Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{
 					Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name + "-image"},
 				}},
 					DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter", "--port={{port}}"},
-						Mode: apiv2.DebugAdapterModeTCPConnect}},
+						Mode: mode}},
 				}}
 			expectedPort := int32(4711)
 			if scenario == "zero" {

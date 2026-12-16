@@ -180,7 +180,9 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v2.ProjectContainerSpec{}.OpenAPIModelName():                    schema_microsoft_dcp_api_v2_ProjectContainerSpec(ref),
 		v2.ProjectContainerStatus{}.OpenAPIModelName():                  schema_microsoft_dcp_api_v2_ProjectContainerStatus(ref),
 		v2.ProjectContainerTemplate{}.OpenAPIModelName():                schema_microsoft_dcp_api_v2_ProjectContainerTemplate(ref),
+		v2.ProjectDebugClientSessionStatus{}.OpenAPIModelName():         schema_microsoft_dcp_api_v2_ProjectDebugClientSessionStatus(ref),
 		v2.ProjectDebugExecutionStatus{}.OpenAPIModelName():             schema_microsoft_dcp_api_v2_ProjectDebugExecutionStatus(ref),
+		v2.ProjectDebugOptions{}.OpenAPIModelName():                     schema_microsoft_dcp_api_v2_ProjectDebugOptions(ref),
 		v2.ProjectDebugProcessObservation{}.OpenAPIModelName():          schema_microsoft_dcp_api_v2_ProjectDebugProcessObservation(ref),
 		v2.ProjectDebugProcessStatus{}.OpenAPIModelName():               schema_microsoft_dcp_api_v2_ProjectDebugProcessStatus(ref),
 		v2.ProjectDebugSessionProgress{}.OpenAPIModelName():             schema_microsoft_dcp_api_v2_ProjectDebugSessionProgress(ref),
@@ -4660,13 +4662,13 @@ func schema_microsoft_dcp_api_v2_ContainerDebugAdapterConfig(ref common.Referenc
 					},
 					"tcp": {
 						SchemaProps: spec.SchemaProps{
-							Description: "TCP configures the internal listener for tcp-connect adapters.",
+							Description: "TCP configures the internal listener for tcp-connect and tcp-connect-shared adapters.",
 							Ref:         ref(v2.DebugAdapterTCPConfig{}.OpenAPIModelName()),
 						},
 					},
 					"captureOutput": {
 						SchemaProps: spec.SchemaProps{
-							Description: "CaptureOutput serves the stdout and stderr of an adapter-mode container, whose primary process is the adapter, as the Project's runtime logs. It is off by default because adapter output is not application output; enable it for adapters such as Delve that forward the application's output. A stdio adapter's stdout carries DAP traffic.",
+							Description: "CaptureOutput serves the stdout and stderr of the container's primary adapter process as the Project's runtime logs. It is off by default because adapter output is not application output; enable it for adapters such as Delve that forward the application's output. A stdio adapter's stdout carries DAP traffic.",
 							Type:        []string{"boolean"},
 							Format:      "",
 						},
@@ -9899,13 +9901,6 @@ func schema_microsoft_dcp_api_v2_ProjectCommonSpec(ref common.ReferenceCallback)
 							Format:      "",
 						},
 					},
-					"launchMode": {
-						SchemaProps: spec.SchemaProps{
-							Description: "LaunchMode selects adapter-driven application launch or direct execution of the application template. Defaults to adapter. Direct execution launches the application without waiting for a debug connection; the required debug adapter runs only when a debug session is requested.",
-							Type:        []string{"string"},
-							Format:      "",
-						},
-					},
 					"start": {
 						SchemaProps: spec.SchemaProps{
 							Description: "Start permits initial execution after preparation. Defaults to true. Once true, it cannot be reset. Stop takes precedence over start.",
@@ -10010,20 +10005,20 @@ func schema_microsoft_dcp_api_v2_ProjectCommonStatus(ref common.ReferenceCallbac
 					},
 					"finishedAt": {
 						SchemaProps: spec.SchemaProps{
-							Description: "FinishedAt is when the run ended: when the physical container's primary process exited (the application in direct mode, the adapter in adapter mode), when the direct-mode physical process exited, or when the main debug session of an adapter-mode ProjectProcess ended.",
+							Description: "FinishedAt is when the run ended: when the container's primary adapter process exited, or when the main debug session of a ProjectProcess ended.",
 							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
 						},
 					},
 					"exitCode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ExitCode is the exit code of the physical container's primary process (the application in direct mode, the adapter in adapter mode) or of the direct-mode physical process, when available. It is not set for adapter-mode ProjectProcess runs, whose adapter-launched applications DCP does not own.",
+							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own.",
 							Type:        []string{"integer"},
 							Format:      "int32",
 						},
 					},
 					"runtimeLogs": {
 						SchemaProps: spec.SchemaProps{
-							Description: "RuntimeLogs describes capture owned by the immediate physical execution.",
+							Description: "RuntimeLogs describes capture owned by the physical container, whose primary process is the adapter (see debugAdapter.captureOutput). A ProjectProcess owns no physical execution and reports no runtime capture.",
 							Ref:         ref(v2.LogSource{}.OpenAPIModelName()),
 						},
 					},
@@ -10067,7 +10062,7 @@ func schema_microsoft_dcp_api_v2_ProjectContainer(ref common.ReferenceCallback) 
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "ProjectContainer runs user code directly or prepares it for adapter-controlled container execution.",
+				Description: "ProjectContainer prepares user code for adapter-controlled container execution.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"kind": {
@@ -10209,13 +10204,6 @@ func schema_microsoft_dcp_api_v2_ProjectContainerSpec(ref common.ReferenceCallba
 							Format:      "",
 						},
 					},
-					"launchMode": {
-						SchemaProps: spec.SchemaProps{
-							Description: "LaunchMode selects adapter-driven application launch or direct execution of the application template. Defaults to adapter. Direct execution launches the application without waiting for a debug connection; the required debug adapter runs only when a debug session is requested.",
-							Type:        []string{"string"},
-							Format:      "",
-						},
-					},
 					"start": {
 						SchemaProps: spec.SchemaProps{
 							Description: "Start permits initial execution after preparation. Defaults to true. Once true, it cannot be reset. Stop takes precedence over start.",
@@ -10341,20 +10329,20 @@ func schema_microsoft_dcp_api_v2_ProjectContainerStatus(ref common.ReferenceCall
 					},
 					"finishedAt": {
 						SchemaProps: spec.SchemaProps{
-							Description: "FinishedAt is when the run ended: when the physical container's primary process exited (the application in direct mode, the adapter in adapter mode), when the direct-mode physical process exited, or when the main debug session of an adapter-mode ProjectProcess ended.",
+							Description: "FinishedAt is when the run ended: when the container's primary adapter process exited, or when the main debug session of a ProjectProcess ended.",
 							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
 						},
 					},
 					"exitCode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ExitCode is the exit code of the physical container's primary process (the application in direct mode, the adapter in adapter mode) or of the direct-mode physical process, when available. It is not set for adapter-mode ProjectProcess runs, whose adapter-launched applications DCP does not own.",
+							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own.",
 							Type:        []string{"integer"},
 							Format:      "int32",
 						},
 					},
 					"runtimeLogs": {
 						SchemaProps: spec.SchemaProps{
-							Description: "RuntimeLogs describes capture owned by the immediate physical execution.",
+							Description: "RuntimeLogs describes capture owned by the physical container, whose primary process is the adapter (see debugAdapter.captureOutput). A ProjectProcess owns no physical execution and reports no runtime capture.",
 							Ref:         ref(v2.LogSource{}.OpenAPIModelName()),
 						},
 					},
@@ -10654,7 +10642,7 @@ func schema_microsoft_dcp_api_v2_ProjectContainerTemplate(ref common.ReferenceCa
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "Ports declares named service-backed endpoints for the container. Endpoints are published while a direct application is running or a ready debug session's launch or attach succeeded.",
+							Description: "Ports declares named service-backed endpoints for the container. Endpoints are published while a ready debug session's launch or attach succeeded.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -10670,6 +10658,44 @@ func schema_microsoft_dcp_api_v2_ProjectContainerTemplate(ref common.ReferenceCa
 		},
 		Dependencies: []string{
 			v2.CreateFileSystem{}.OpenAPIModelName(), v2.LogicalContainerNetworkConnectionConfig{}.OpenAPIModelName(), v2.LogicalContainerPort{}.OpenAPIModelName(), v2.PhysicalContainerImageConfig{}.OpenAPIModelName(), v2.VolumeMount{}.OpenAPIModelName(), commonapi.EnvVar{}.OpenAPIModelName(), commonapi.Label{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectDebugClientSessionStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectDebugClientSessionStatus records a client session group's lifetime. The group starts when the first of its streams has both client and adapter streams connected, and ends when none of its streams remains pending or running. The record outlives the group's session entries, so the group's outcome remains available.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"clientSessionID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ClientSessionID identifies the group; empty for the default group.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Phase is Running until the group ends, then the terminal phase of its last stream to end. An ended group does not start again and admits no new streams.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"finishedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "FinishedAt is when the group's last stream ended.",
+							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"clientSessionID", "phase"},
+			},
+		},
+		Dependencies: []string{
+			metav1.MicroTime{}.OpenAPIModelName()},
 	}
 }
 
@@ -10698,7 +10724,7 @@ func schema_microsoft_dcp_api_v2_ProjectDebugExecutionStatus(ref common.Referenc
 					},
 					"primary": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Primary indicates that this execution started an adapter-mode container with the adapter as its attached primary process. A failed primary execution ends the Project run.",
+							Description: "Primary indicates that this execution started the container with the adapter as its attached primary process. A failed primary execution ends the Project run.",
 							Type:        []string{"boolean"},
 							Format:      "",
 						},
@@ -10756,6 +10782,48 @@ func schema_microsoft_dcp_api_v2_ProjectDebugExecutionStatus(ref common.Referenc
 		},
 		Dependencies: []string{
 			metav1.Condition{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectDebugOptions(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectDebugOptions are the query parameters of a Project debug subresource request.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ObjectMeta{}.OpenAPIModelName()),
+						},
+					},
+					"clientSessionID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ClientSessionID groups this debug stream with others that name the same ID into one logical debug session. The session starts when its first stream connects and ends when none of its streams remains pending or running; streams of that session's child sessions supply the same ID. An ended session admits no new streams. Omitted streams form the default group. It is 1-128 characters of letters, digits, '.', '_' and '-', and requires a tcp-connect-shared adapter, whose streams share one adapter instance.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			metav1.ObjectMeta{}.OpenAPIModelName()},
 	}
 }
 
@@ -11029,6 +11097,13 @@ func schema_microsoft_dcp_api_v2_ProjectDebugSessionStatus(ref common.ReferenceC
 							Format:      "",
 						},
 					},
+					"clientSessionID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ClientSessionID is the client-provided logical debug session that this stream belongs to; empty for the default group. The group's lifetime is recorded in debug.clientSessions.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
 					"executionID": {
 						SchemaProps: spec.SchemaProps{
 							Description: "ExecutionID references an entry in debug.executions when DCP owns its adapter process.",
@@ -11052,7 +11127,7 @@ func schema_microsoft_dcp_api_v2_ProjectDebugSessionStatus(ref common.ReferenceC
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "Processes retains adapter-reported targets independently of the stream and adapter lifetimes.",
+							Description: "Processes reports adapter-reported targets independently of the adapter lifetime; they are removed with the session entry when it is pruned.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -11125,7 +11200,7 @@ func schema_microsoft_dcp_api_v2_ProjectDebugStatus(ref common.ReferenceCallback
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "ProjectDebugStatus reports adapter executions and sessions independently of application status. Entries are retained until Project deletion; active provider references are not reconstructed from this history.",
+				Description: "ProjectDebugStatus reports adapter executions and sessions independently of application status. Finished history is bounded: a session that ended successfully is removed, along with its reported processes, and an execution that finished successfully is removed once no remaining session references it, unless it is a container's primary adapter, reports a failed launch or unconfirmed descendant cleanup, or ended on its own without a zero exit code. Other entries are retained until Project deletion. The lifetime of each client session group is recorded in clientSessions, which is not pruned. Active provider references are not reconstructed from this history.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"executions": {
@@ -11159,7 +11234,7 @@ func schema_microsoft_dcp_api_v2_ProjectDebugStatus(ref common.ReferenceCallback
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "Sessions contains pending, active, and completed debug stream observations.",
+							Description: "Sessions contains pending, active, and failed debug stream observations; sessions that ended successfully are pruned.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -11170,11 +11245,32 @@ func schema_microsoft_dcp_api_v2_ProjectDebugStatus(ref common.ReferenceCallback
 							},
 						},
 					},
+					"clientSessions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"clientSessionID",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "ClientSessions records the lifetime of each client session group independently of session history. A ProjectProcess also records its default group, which is its main debug session; a ProjectContainer records only named groups, because its run ends with its primary adapter.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.ProjectDebugClientSessionStatus{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
 				},
 			},
 		},
 		Dependencies: []string{
-			v2.ProjectDebugExecutionStatus{}.OpenAPIModelName(), v2.ProjectDebugSessionStatus{}.OpenAPIModelName()},
+			v2.ProjectDebugClientSessionStatus{}.OpenAPIModelName(), v2.ProjectDebugExecutionStatus{}.OpenAPIModelName(), v2.ProjectDebugSessionStatus{}.OpenAPIModelName()},
 	}
 }
 
@@ -11182,7 +11278,7 @@ func schema_microsoft_dcp_api_v2_ProjectProcess(ref common.ReferenceCallback) co
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "ProjectProcess runs user code directly or prepares it for adapter-controlled host execution.",
+				Description: "ProjectProcess prepares user code for adapter-controlled host execution.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"kind": {
@@ -11288,13 +11384,6 @@ func schema_microsoft_dcp_api_v2_ProjectProcessSpec(ref common.ReferenceCallback
 							Format:      "",
 						},
 					},
-					"launchMode": {
-						SchemaProps: spec.SchemaProps{
-							Description: "LaunchMode selects adapter-driven application launch or direct execution of the application template. Defaults to adapter. Direct execution launches the application without waiting for a debug connection; the required debug adapter runs only when a debug session is requested.",
-							Type:        []string{"string"},
-							Format:      "",
-						},
-					},
 					"start": {
 						SchemaProps: spec.SchemaProps{
 							Description: "Start permits initial execution after preparation. Defaults to true. Once true, it cannot be reset. Stop takes precedence over start.",
@@ -11335,7 +11424,7 @@ func schema_microsoft_dcp_api_v2_ProjectProcessStatus(ref common.ReferenceCallba
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "ProjectProcessStatus describes process execution and debugging progress.",
+				Description: "ProjectProcessStatus describes debugging progress for adapter-controlled host execution.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"effectiveArgs": {
@@ -11414,20 +11503,20 @@ func schema_microsoft_dcp_api_v2_ProjectProcessStatus(ref common.ReferenceCallba
 					},
 					"finishedAt": {
 						SchemaProps: spec.SchemaProps{
-							Description: "FinishedAt is when the run ended: when the physical container's primary process exited (the application in direct mode, the adapter in adapter mode), when the direct-mode physical process exited, or when the main debug session of an adapter-mode ProjectProcess ended.",
+							Description: "FinishedAt is when the run ended: when the container's primary adapter process exited, or when the main debug session of a ProjectProcess ended.",
 							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
 						},
 					},
 					"exitCode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ExitCode is the exit code of the physical container's primary process (the application in direct mode, the adapter in adapter mode) or of the direct-mode physical process, when available. It is not set for adapter-mode ProjectProcess runs, whose adapter-launched applications DCP does not own.",
+							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own.",
 							Type:        []string{"integer"},
 							Format:      "int32",
 						},
 					},
 					"runtimeLogs": {
 						SchemaProps: spec.SchemaProps{
-							Description: "RuntimeLogs describes capture owned by the immediate physical execution.",
+							Description: "RuntimeLogs describes capture owned by the physical container, whose primary process is the adapter (see debugAdapter.captureOutput). A ProjectProcess owns no physical execution and reports no runtime capture.",
 							Ref:         ref(v2.LogSource{}.OpenAPIModelName()),
 						},
 					},
@@ -11457,26 +11546,6 @@ func schema_microsoft_dcp_api_v2_ProjectProcessStatus(ref common.ReferenceCallba
 									},
 								},
 							},
-						},
-					},
-					"physicalProcessRef": {
-						SchemaProps: spec.SchemaProps{
-							Description: "PhysicalProcessRef identifies the owned same-namespace PhysicalProcess in direct mode.",
-							Type:        []string{"string"},
-							Format:      "",
-						},
-					},
-					"pid": {
-						SchemaProps: spec.SchemaProps{
-							Description: "PID is the directly launched host process ID.",
-							Type:        []string{"integer"},
-							Format:      "int64",
-						},
-					},
-					"identityTimestamp": {
-						SchemaProps: spec.SchemaProps{
-							Description: "IdentityTimestamp identifies the process instance together with PID. On Linux this represents elapsed time since boot, not a wall-clock start time.",
-							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
 						},
 					},
 				},
@@ -11563,7 +11632,7 @@ func schema_microsoft_dcp_api_v2_ProjectProcessTemplate(ref common.ReferenceCall
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "Ports declares named service-backed endpoints for the process. Endpoints are published while a direct application is running or a ready debug session's launch or attach succeeded.",
+							Description: "Ports declares named service-backed endpoints for the process. Endpoints are published while a ready debug session's launch or attach succeeded.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{

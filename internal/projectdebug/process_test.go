@@ -67,7 +67,8 @@ func TestProjectDebugProcessFieldOwnership(t *testing.T) {
 	registered.GetProjectStatus().Debug.Sessions[0].Processes[0].Name = "forged"
 	registered.GetProjectStatus().Debug.Sessions[0].Processes[0].Observation = apiv2.ProjectDebugProcessObservation{Phase: apiv2.ProjectDebugProcessRunning}
 	require.NoError(t, apiClient.Status().Update(ctx, registered))
-	session.Phase = apiv2.ProjectDebugPhaseExited
+	// A failed session is retained in history, so its completion can be inspected.
+	session.Phase = apiv2.ProjectDebugPhaseFailed
 	completed, completionErr := writer.update(ctx, project.NamespacedName(), project.UID, nil, session)
 	require.NoError(t, completionErr)
 	require.Len(t, completed.GetProjectStatus().Debug.Sessions[0].Processes, 2)

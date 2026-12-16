@@ -7,7 +7,6 @@ package integration_test
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"testing"
 
@@ -18,7 +17,6 @@ import (
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/containers"
-	internal_testutil "github.com/microsoft/dcp/internal/testutil"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
@@ -148,56 +146,33 @@ func TestV2ProjectContainerChecksAllNetworkReferences(t *testing.T) {
 	}
 }
 
-// Verifies that a later stop request does not replace a direct Project's terminal failure diagnosis, caused by an
-// application launch failure or a removed runtime container, while deletion still cleans up the owned execution.
-func TestV2ProjectDirectFailureRemainsTerminalAfterStop(t *testing.T) {
+// Verifies that a later stop request does not replace a ProjectContainer's terminal failure diagnosis, caused by a
+// removed runtime container, while deletion still cleans up the owned physical container.
+func TestV2ProjectContainerFailureRemainsTerminalAfterStop(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
-	namespace := createV2ExecNamespace(t, ctx, client, "v2-project-direct-failed-stop")
-	command := namespace.Name + "-command"
-	testProcessExecutor.InstallAutoExecution(internal_testutil.AutoExecution{
-		Condition: internal_testutil.ProcessSearchCriteria{Command: []string{command}},
-		StartupError: func(*internal_testutil.ProcessExecution) error {
-			return fmt.Errorf("simulated launch failure for %s", command)
-		},
-	})
-	t.Cleanup(func() { testProcessExecutor.RemoveAutoExecution(internal_testutil.ProcessSearchCriteria{Command: []string{command}}) })
-	processProject := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: namespace.Name},
-		Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir(), LaunchMode: apiv2.ProjectLaunchModeDirect},
-			Process: apiv2.ProjectProcessTemplate{LogicalProcessConfig: apiv2.LogicalProcessConfig{ExecutablePath: command}}, DebugAdapter: &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}
-	containerProject := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "container", Namespace: namespace.Name},
-		Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir(), LaunchMode: apiv2.ProjectLaunchModeDirect},
+	namespace := createV2ExecNamespace(t, ctx, client, "v2-project-failed-stop")
+	resource := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "container", Namespace: namespace.Name},
+		Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()},
 			Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{
-				Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name + "-image"}, Entrypoint: "application",
+				Image: &apiv2.PhysicalContainerImageConfig{Image: namespace.Name + "-image"},
 			}}, DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}}
-	require.NoError(t, client.Create(ctx, processProject))
-	require.NoError(t, client.Create(ctx, containerProject))
-	containerRunning := waitProjectPhase(t, ctx, client, containerProject, apiv2.ProjectPhaseActive)
-	removeProjectRuntimeContainer(t, ctx, containerOrchestrator, containerRunning.Status.ContainerID)
-	processFailed := waitProjectPhase(t, ctx, client, processProject, apiv2.ProjectPhaseFailed)
-	containerFailed := waitProjectPhase(t, ctx, client, containerProject, apiv2.ProjectPhaseFailed)
-	requireReadyCondition(t, processFailed.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonPreparationFailed)
-	requireReadyCondition(t, containerFailed.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonMissing)
-	require.NoError(t, client.Patch(ctx, processProject, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
-	require.NoError(t, client.Patch(ctx, containerProject, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
+	require.NoError(t, client.Create(ctx, resource))
+	prepared := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseReady)
+	removeProjectRuntimeContainer(t, ctx, containerOrchestrator, prepared.Status.ContainerID)
+	failed := waitProjectPhase(t, ctx, client, resource, apiv2.ProjectPhaseFailed)
+	requireReadyCondition(t, failed.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonMissing)
+	require.NoError(t, client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
 	// The Ready condition observes the stopped generation once the Project has reconciled the stop request.
-	stoppedProcess := waitObjectAssumesStateEx(t, ctx, client, processProject.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
+	stopped := waitObjectAssumesStateEx(t, ctx, client, resource.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
 		return len(current.Status.Conditions) != 0 && current.Status.Conditions[0].ObservedGeneration == current.Generation, nil
 	})
-	stoppedContainer := waitObjectAssumesStateEx(t, ctx, client, containerProject.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
-		return len(current.Status.Conditions) != 0 && current.Status.Conditions[0].ObservedGeneration == current.Generation, nil
-	})
-	require.Equal(t, apiv2.ProjectPhaseFailed, stoppedProcess.Status.Phase)
-	require.Equal(t, processFailed.Status.Conditions[0].Reason, stoppedProcess.Status.Conditions[0].Reason)
-	require.Equal(t, processFailed.Status.Conditions[0].Message, stoppedProcess.Status.Conditions[0].Message)
-	require.Equal(t, apiv2.ProjectPhaseFailed, stoppedContainer.Status.Phase)
-	require.Equal(t, containerFailed.Status.Conditions[0].Reason, stoppedContainer.Status.Conditions[0].Reason)
-	require.Equal(t, containerFailed.Status.Conditions[0].Message, stoppedContainer.Status.Conditions[0].Message)
-	physicalContainer := &apiv2.PhysicalContainer{ObjectMeta: metav1.ObjectMeta{Name: containerRunning.Status.PhysicalContainerRef, Namespace: namespace.Name}}
-	require.NoError(t, client.Delete(ctx, processProject))
-	require.NoError(t, client.Delete(ctx, containerProject))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, processProject)
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, containerProject)
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, physicalContainer)
+	require.Equal(t, apiv2.ProjectPhaseFailed, stopped.Status.Phase)
+	require.Equal(t, failed.Status.Conditions[0].Reason, stopped.Status.Conditions[0].Reason)
+	require.Equal(t, failed.Status.Conditions[0].Message, stopped.Status.Conditions[0].Message)
+	physical := &apiv2.PhysicalContainer{ObjectMeta: metav1.ObjectMeta{Name: prepared.Status.PhysicalContainerRef, Namespace: namespace.Name}}
+	require.NoError(t, client.Delete(ctx, resource))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, resource)
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, physical)
 }

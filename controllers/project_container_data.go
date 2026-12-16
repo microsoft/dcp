@@ -49,11 +49,6 @@ func (data *projectContainerData) updateLifecycleFromContainer(resource *apiv2.P
 	switch physical.Status.Phase {
 	case apiv2.PhysicalContainerPhaseRunning:
 		if condition != nil && condition.Status == metav1.ConditionTrue {
-			if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeDirect {
-				data.prepared = true
-				data.state, data.reason, data.message = projectStateRunning, "", ""
-				return
-			}
 			data.markAdapterReady()
 			return
 		}
@@ -62,11 +57,10 @@ func (data *projectContainerData) updateLifecycleFromContainer(resource *apiv2.P
 		data.state, data.reason, data.message = projectStatePaused, apiv2.ProjectReasonPaused, message
 		return
 	case apiv2.PhysicalContainerPhaseExited:
-		// An adapter-mode container exits with its primary adapter, which ends the Project run.
 		data.prepared = true
-		if resource.Spec.Stop && (physical.Spec.Stop ||
-			(resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeAdapter && projectDebugShutdownInitiated(&resource.Status.ProjectCommonStatus))) {
-			data.state, data.reason, data.message = projectStateStopped, apiv2.ProjectReasonStopped, message
+		// If a stop was requested, enter Stopping so active debug sessions finish before reporting Stopped.
+		if resource.Spec.Stop {
+			data.enterStopping()
 			return
 		}
 		data.state, data.reason, data.message = projectStateExited, apiv2.ProjectReasonCompleted, message
@@ -76,12 +70,11 @@ func (data *projectContainerData) updateLifecycleFromContainer(resource *apiv2.P
 		return
 	case apiv2.PhysicalContainerPhaseUnknown:
 	case apiv2.PhysicalContainerPhasePending, "":
-		// The debug runtime starts an adapter-mode container when the first debug session is requested. Waiting for
+		// The debug runtime starts the container when the first debug session is requested. Waiting for
 		// CreatedAt ensures PhysicalContainer has completed its initial inspection and populated ContainerName, Image,
 		// and CreatedAt before the Project reports Ready.
 		if condition != nil && condition.Reason == string(apiv2.PhysicalContainerReasonAwaitingStart) &&
-			resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeAdapter && physical.Status.ContainerID != "" &&
-			!physical.Status.CreatedAt.IsZero() {
+			physical.Status.ContainerID != "" && !physical.Status.CreatedAt.IsZero() {
 			data.markAdapterReady()
 			return
 		}

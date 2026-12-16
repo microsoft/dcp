@@ -8,11 +8,14 @@ package v2
 import (
 	"context"
 	"io/fs"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	"github.com/microsoft/dcp/pkg/commonapi"
@@ -50,6 +53,7 @@ func TestProjectProcessDebugAdapterValidation(t *testing.T) {
 		{name: "relative directory", config: DebugAdapterConfig{Directory: "relative", Args: []string{"adapter"}}, field: "spec.debugAdapter.directory"},
 		{name: "explicit stdio", config: DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}, Mode: DebugAdapterModeStdio}},
 		{name: "tcp connect", config: DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter", "--port={{port}}"}, Mode: DebugAdapterModeTCPConnect}},
+		{name: "tcp connect shared", config: DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter", "--port={{port}}"}, Mode: DebugAdapterModeTCPConnectShared}},
 		{name: "tcp callback", config: DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter", "--connect", "127.0.0.1:{{port}}"}, Mode: DebugAdapterModeTCPCallback}},
 		{name: "empty argument", config: DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter", ""}}},
 		{name: "environment", config: DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}, Env: []commonapi.EnvVar{{Name: "VALUE", Value: ""}}}},
@@ -98,6 +102,8 @@ func TestProjectContainerDebugAdapterValidation(t *testing.T) {
 		{name: "negative group", config: ContainerDebugAdapterConfig{DebugAdapterConfig: base(), DefaultGroup: -1}, field: "spec.debugAdapter.defaultGroup"},
 		{name: "tcp default", config: ContainerDebugAdapterConfig{DebugAdapterConfig: withMode(DebugAdapterModeTCPConnect)}},
 		{name: "tcp explicit", config: ContainerDebugAdapterConfig{DebugAdapterConfig: withMode(DebugAdapterModeTCPConnect), TCP: &DebugAdapterTCPConfig{Port: 5678}}},
+		{name: "tcp shared default", config: ContainerDebugAdapterConfig{DebugAdapterConfig: withMode(DebugAdapterModeTCPConnectShared)}},
+		{name: "tcp shared explicit", config: ContainerDebugAdapterConfig{DebugAdapterConfig: withMode(DebugAdapterModeTCPConnectShared), TCP: &DebugAdapterTCPConfig{Port: 5678}}},
 		{name: "callback deferred", config: ContainerDebugAdapterConfig{DebugAdapterConfig: withMode(DebugAdapterModeTCPCallback)}, field: "spec.debugAdapter.mode"},
 		{name: "negative tcp port", config: ContainerDebugAdapterConfig{DebugAdapterConfig: withMode(DebugAdapterModeTCPConnect), TCP: &DebugAdapterTCPConfig{Port: -1}}, field: "spec.debugAdapter.tcp.port"},
 		{name: "excessive tcp port", config: ContainerDebugAdapterConfig{DebugAdapterConfig: withMode(DebugAdapterModeTCPConnect), TCP: &DebugAdapterTCPConfig{Port: 65536}}, field: "spec.debugAdapter.tcp.port"},
@@ -137,12 +143,16 @@ func TestDebugAdapterConfigurationDefaults(t *testing.T) {
 	require.Equal(t, int32(4711), containerTCP.GetTCPPort())
 	containerTCP.TCP.Port = 5678
 	require.Equal(t, int32(5678), containerTCP.GetTCPPort())
+	containerSharedTCP := ContainerDebugAdapterConfig{DebugAdapterConfig: DebugAdapterConfig{Directory: t.TempDir(), Mode: DebugAdapterModeTCPConnectShared}}
+	require.Equal(t, int32(4711), containerSharedTCP.GetTCPPort())
+	containerSharedTCP.TCP = &DebugAdapterTCPConfig{Port: 6789}
+	require.Equal(t, int32(6789), containerSharedTCP.GetTCPPort())
 	require.Nil(t, config.ConnectionTimeout)
 	config.ConnectionTimeout = &metav1.Duration{}
 	require.Equal(t, 10*time.Second, config.GetConnectionTimeout())
 	config.ConnectionTimeout.Duration = 25 * time.Second
 	require.Equal(t, 25*time.Second, config.GetConnectionTimeout())
-	for _, mode := range []DebugAdapterMode{DebugAdapterModeStdio, DebugAdapterModeTCPConnect, DebugAdapterModeTCPCallback, "invalid"} {
+	for _, mode := range []DebugAdapterMode{DebugAdapterModeStdio, DebugAdapterModeTCPConnect, DebugAdapterModeTCPConnectShared, DebugAdapterModeTCPCallback, "invalid"} {
 		config.Mode = mode
 		require.Equal(t, mode, config.EffectiveMode())
 	}
@@ -197,4 +207,48 @@ func TestProjectContainerDebugAdapterImmutability(t *testing.T) {
 	directoryChanged := project.DeepCopy()
 	directoryChanged.Spec.DebugAdapter.ContainerDirectory = "/custom"
 	require.NotEmpty(t, directoryChanged.ValidateUpdate(context.Background(), project))
+}
+
+// Verifies that ProjectDebugOptions decodes an optional single clientSessionID query parameter and validates its length
+// and character set.
+func TestProjectDebugOptionsClientSessionID(t *testing.T) {
+	t.Parallel()
+	scheme := runtime.NewScheme()
+	require.NoError(t, AddToScheme(scheme))
+	codec := runtime.NewParameterCodec(scheme)
+	for _, testCase := range []struct {
+		name     string
+		query    url.Values
+		expected string
+		decode   bool
+		valid    bool
+	}{
+		{name: "omitted", query: url.Values{}, decode: true, valid: true},
+		{name: "guid", query: url.Values{"clientSessionID": {"0F8fad5b-d9cb-469f-a165-70867728950e"}},
+			expected: "0F8fad5b-d9cb-469f-a165-70867728950e", decode: true, valid: true},
+		{name: "maximum length", query: url.Values{"clientSessionID": {strings.Repeat("a", MaxClientSessionIDLength-3) + "._-"}},
+			expected: strings.Repeat("a", MaxClientSessionIDLength-3) + "._-", decode: true, valid: true},
+		{name: "empty", query: url.Values{"clientSessionID": {""}}},
+		{name: "repeated", query: url.Values{"clientSessionID": {"a", "b"}}},
+		{name: "too long", query: url.Values{"clientSessionID": {strings.Repeat("a", MaxClientSessionIDLength+1)}},
+			expected: strings.Repeat("a", MaxClientSessionIDLength+1), decode: true},
+		{name: "whitespace", query: url.Values{"clientSessionID": {"tab 1"}}, expected: "tab 1", decode: true},
+		{name: "separator", query: url.Values{"clientSessionID": {"tab/1"}}, expected: "tab/1", decode: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			options := &ProjectDebugOptions{}
+			decodeErr := codec.DecodeParameters(testCase.query, GroupVersion, options)
+			if !testCase.decode {
+				require.Error(t, decodeErr)
+				return
+			}
+			require.NoError(t, decodeErr)
+			require.Equal(t, testCase.expected, options.ClientSessionID)
+			if testCase.valid {
+				require.NoError(t, options.Validate())
+			} else {
+				require.Error(t, options.Validate())
+			}
+		})
+	}
 }

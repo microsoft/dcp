@@ -7,6 +7,7 @@ package controllers
 
 import (
 	"fmt"
+	"maps"
 
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -36,12 +37,14 @@ func observeProjectProcesses(executor process.Executor, status *apiv2.ProjectCom
 	if status.Debug == nil {
 		return false
 	}
+	registeredHandles := make(map[process.ProcessHandle]bool, len(data.processes))
 	for _, session := range status.Debug.Sessions {
 		for _, registered := range session.Processes {
 			handle, handleErr := registeredProjectProcess(registered)
 			if handleErr != nil {
 				continue
 			}
+			registeredHandles[handle] = true
 			current := data.processes[handle]
 			if current.Phase == apiv2.ProjectDebugProcessExited {
 				// A confirmed exit is final; inspecting again could observe an unrelated process reusing the PID.
@@ -67,6 +70,10 @@ func observeProjectProcesses(executor process.Executor, status *apiv2.ProjectCom
 			data.processes[handle] = current
 		}
 	}
+	// Pruned debug history takes its registrations with it, so their observations are no longer needed.
+	maps.DeleteFunc(data.processes, func(handle process.ProcessHandle, _ apiv2.ProjectDebugProcessObservation) bool {
+		return !registeredHandles[handle]
+	})
 	return active
 }
 

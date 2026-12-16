@@ -47,10 +47,8 @@ const (
 	ProjectReasonPrepared ConditionReason = "Prepared"
 	// ProjectReasonAwaitingStart indicates that prepared execution is waiting for start.
 	ProjectReasonAwaitingStart ConditionReason = "AwaitingStart"
-	// ProjectReasonApplicationRunning indicates that a directly launched application is running.
-	ProjectReasonApplicationRunning ConditionReason = "ApplicationRunning"
-	// ProjectReasonCompleted indicates that the run has ended: the directly launched application or the
-	// container's primary adapter exited, or the main debug session of an adapter-mode ProjectProcess ended.
+	// ProjectReasonCompleted indicates that the run has ended: the container's primary adapter exited, or the last
+	// pending or running stream of the main debug session (the default client session group) of a ProjectProcess ended.
 	// Runs are one-shot; recreate the Project to run again.
 	ProjectReasonCompleted ConditionReason = "Completed"
 	// ProjectReasonDebugSessionsActive indicates that the prepared context has active debug sessions.
@@ -67,7 +65,7 @@ const (
 	ProjectReasonMissing ConditionReason = "Missing"
 	// ProjectReasonLookupFailed indicates that the prepared context's current state cannot be confirmed.
 	ProjectReasonLookupFailed ConditionReason = "LookupFailed"
-	// ProjectReasonDebugAdapterFailed indicates that an adapter-mode container's primary debug adapter failed, which
+	// ProjectReasonDebugAdapterFailed indicates that a container's primary debug adapter failed, which
 	// ends the run.
 	ProjectReasonDebugAdapterFailed ConditionReason = "DebugAdapterFailed"
 )
@@ -76,19 +74,32 @@ const (
 const DebugSubresourceName = "debug"
 
 // DebugAdapterMode selects the adapter's DAP transport.
-// +kubebuilder:validation:Enum=stdio;tcp-connect;tcp-callback
+// +kubebuilder:validation:Enum=stdio;tcp-connect;tcp-connect-shared;tcp-callback
 type DebugAdapterMode string
 
 const (
 	// DebugAdapterModeStdio uses a separate adapter's stdin/stdout for each debug stream.
 	DebugAdapterModeStdio DebugAdapterMode = "stdio"
-	// DebugAdapterModeTCPConnect connects debug streams to a shared listening adapter provider.
+	// DebugAdapterModeTCPConnect connects each debug stream to its own listening adapter instance.
 	// The adapter's listener is unauthenticated and reachable by any local process that can reach loopback.
 	DebugAdapterModeTCPConnect DebugAdapterMode = "tcp-connect"
+	// DebugAdapterModeTCPConnectShared connects debug streams to a shared listening adapter provider.
+	// The adapter's listener is unauthenticated and reachable by any local process that can reach loopback.
+	DebugAdapterModeTCPConnectShared DebugAdapterMode = "tcp-connect-shared"
 	// DebugAdapterModeTCPCallback accepts an outbound adapter connection on a separate listener per stream.
 	// The DCP loopback listener is unauthenticated and accepts the first connection.
 	DebugAdapterModeTCPCallback DebugAdapterMode = "tcp-callback"
 )
+
+// IsTCPConnect reports whether DCP connects to an adapter TCP listener.
+func (mode DebugAdapterMode) IsTCPConnect() bool {
+	switch mode {
+	case DebugAdapterModeTCPConnect, DebugAdapterModeTCPConnectShared:
+		return true
+	default:
+		return false
+	}
+}
 
 // DebugAdapterConfig declares a host adapter to launch only on an explicit debug-subresource request.
 // DAP initialize, launch, and attach configuration is supplied over the debug stream, not through this spec.
@@ -140,10 +151,10 @@ type ContainerDebugAdapterConfig struct {
 	// of adapter files copied into the container, defaulting to 022.
 	// +optional
 	Umask *fs.FileMode `json:"umask,omitempty"`
-	// TCP configures the internal listener for tcp-connect adapters.
+	// TCP configures the internal listener for tcp-connect and tcp-connect-shared adapters.
 	TCP *DebugAdapterTCPConfig `json:"tcp,omitempty"`
-	// CaptureOutput serves the stdout and stderr of an adapter-mode container, whose primary process is the adapter, as
-	// the Project's runtime logs. It is off by default because adapter output is not application output; enable it for
+	// CaptureOutput serves the stdout and stderr of the container's primary adapter process as the Project's runtime
+	// logs. It is off by default because adapter output is not application output; enable it for
 	// adapters such as Delve that forward the application's output. A stdio adapter's stdout carries DAP traffic.
 	CaptureOutput bool `json:"captureOutput,omitempty"`
 }
@@ -183,7 +194,7 @@ func (config ContainerDebugAdapterConfig) GetConnectionTimeout() time.Duration {
 
 // GetTCPPort returns the selected internal TCP port, or zero when no listener is required.
 func (config ContainerDebugAdapterConfig) GetTCPPort() int32 {
-	if config.EffectiveMode() != DebugAdapterModeTCPConnect {
+	if !config.EffectiveMode().IsTCPConnect() {
 		return 0
 	}
 	if config.TCP != nil && config.TCP.Port != 0 {
@@ -225,10 +236,10 @@ func (config *DebugAdapterConfig) validate(configPath *field.Path) field.ErrorLi
 		errorList = append(errorList, field.Required(configPath.Child("args").Index(0), "adapter executable must be set"))
 	}
 	switch config.EffectiveMode() {
-	case DebugAdapterModeStdio, DebugAdapterModeTCPConnect, DebugAdapterModeTCPCallback:
+	case DebugAdapterModeStdio, DebugAdapterModeTCPConnect, DebugAdapterModeTCPConnectShared, DebugAdapterModeTCPCallback:
 	default:
 		errorList = append(errorList, field.NotSupported(configPath.Child("mode"), config.Mode, []string{
-			string(DebugAdapterModeStdio), string(DebugAdapterModeTCPConnect), string(DebugAdapterModeTCPCallback),
+			string(DebugAdapterModeStdio), string(DebugAdapterModeTCPConnect), string(DebugAdapterModeTCPConnectShared), string(DebugAdapterModeTCPCallback),
 		}))
 	}
 	for i, env := range config.Env {
@@ -261,8 +272,8 @@ func (config *ContainerDebugAdapterConfig) validate(configPath *field.Path) fiel
 		errorList = append(errorList, field.Forbidden(configPath.Child("mode"), "container adapters do not support tcp-callback"))
 	}
 	if config.TCP != nil {
-		if config.EffectiveMode() != DebugAdapterModeTCPConnect {
-			errorList = append(errorList, field.Forbidden(configPath.Child("tcp"), "TCP options require tcp-connect mode"))
+		if !config.EffectiveMode().IsTCPConnect() {
+			errorList = append(errorList, field.Forbidden(configPath.Child("tcp"), "TCP options require tcp-connect or tcp-connect-shared mode"))
 		}
 		if config.TCP.Port < 0 || config.TCP.Port > 65535 {
 			errorList = append(errorList, field.Invalid(configPath.Child("tcp", "port"), config.TCP.Port, "port must be between 0 and 65535"))
@@ -282,17 +293,55 @@ const (
 )
 
 // ProjectDebugStatus reports adapter executions and sessions independently of application status.
-// Entries are retained until Project deletion; active provider references are not reconstructed from this history.
+// Finished history is bounded: a session that ended successfully is removed, along with its reported processes, and an
+// execution that finished successfully is removed once no remaining session references it, unless it is a container's
+// primary adapter, reports a failed launch or unconfirmed descendant cleanup, or ended on its own without a zero exit code.
+// Other entries are retained until Project deletion. The lifetime of each client session group is recorded in
+// clientSessions, which is not pruned. Active provider references are not reconstructed from this history.
 // +k8s:openapi-gen=true
 type ProjectDebugStatus struct {
 	// Executions contains DCP-owned adapter process and shared provider observations.
 	// +listType=map
 	// +listMapKey=id
 	Executions []ProjectDebugExecutionStatus `json:"executions,omitempty"`
-	// Sessions contains pending, active, and completed debug stream observations.
+	// Sessions contains pending, active, and failed debug stream observations; sessions that ended successfully are pruned.
 	// +listType=map
 	// +listMapKey=id
 	Sessions []ProjectDebugSessionStatus `json:"sessions,omitempty"`
+	// ClientSessions records the lifetime of each client session group independently of session history. A ProjectProcess
+	// also records its default group, which is its main debug session; a ProjectContainer records only named groups,
+	// because its run ends with its primary adapter.
+	// +listType=map
+	// +listMapKey=clientSessionID
+	ClientSessions []ProjectDebugClientSessionStatus `json:"clientSessions,omitempty"`
+}
+
+// ClientSession returns the record of a client session group, or nil before any of its streams connected.
+func (status *ProjectDebugStatus) ClientSession(clientSessionID string) *ProjectDebugClientSessionStatus {
+	if status == nil {
+		return nil
+	}
+	for index := range status.ClientSessions {
+		if status.ClientSessions[index].ClientSessionID == clientSessionID {
+			return &status.ClientSessions[index]
+		}
+	}
+	return nil
+}
+
+// ProjectDebugClientSessionStatus records a client session group's lifetime. The group starts when the first of its
+// streams has both client and adapter streams connected, and ends when none of its streams remains pending or running.
+// The record outlives the group's session entries, so the group's outcome remains available.
+// +k8s:openapi-gen=true
+type ProjectDebugClientSessionStatus struct {
+	// ClientSessionID identifies the group; empty for the default group.
+	ClientSessionID string `json:"clientSessionID"`
+	// Phase is Running until the group ends, then the terminal phase of its last stream to end. An ended group does not
+	// start again and admits no new streams.
+	// +kubebuilder:validation:Enum=Running;Exited;Failed
+	Phase ProjectDebugPhase `json:"phase"`
+	// FinishedAt is when the group's last stream ended.
+	FinishedAt metav1.MicroTime `json:"finishedAt,omitempty"`
 }
 
 // ProjectDebugExecutionStatus reports a host adapter process or attached container execution.
@@ -304,7 +353,7 @@ type ProjectDebugExecutionStatus struct {
 	// Phase summarizes adapter launch and process availability.
 	// +kubebuilder:validation:Enum=Pending;Running;Exited;Failed
 	Phase ProjectDebugPhase `json:"phase"`
-	// Primary indicates that this execution started an adapter-mode container with the adapter as its attached
+	// Primary indicates that this execution started the container with the adapter as its attached
 	// primary process. A failed primary execution ends the Project run.
 	Primary bool `json:"primary,omitempty"`
 	// PID is the host adapter process ID, absent for container executions and failed host launches.
@@ -326,11 +375,15 @@ type ProjectDebugExecutionStatus struct {
 type ProjectDebugSessionStatus struct {
 	// ID identifies this stream independently of other sessions using the same adapter provider.
 	ID string `json:"id"`
+	// ClientSessionID is the client-provided logical debug session that this stream belongs to; empty for the default
+	// group. The group's lifetime is recorded in debug.clientSessions.
+	ClientSessionID string `json:"clientSessionID,omitempty"`
 	// ExecutionID references an entry in debug.executions when DCP owns its adapter process.
 	ExecutionID string `json:"executionID,omitempty"`
 	// Progress reports bridge-owned connection state and established DAP milestones.
 	Progress *ProjectDebugSessionProgress `json:"progress,omitempty"`
-	// Processes retains adapter-reported targets independently of the stream and adapter lifetimes.
+	// Processes reports adapter-reported targets independently of the adapter lifetime; they are removed with the session
+	// entry when it is pruned.
 	// +listType=map
 	// +listMapKey=id
 	Processes []ProjectDebugProcessStatus `json:"processes,omitempty"`
@@ -465,7 +518,7 @@ const (
 type ProjectProcessTemplate struct {
 	LogicalProcessConfig `json:",inline"`
 	// Ports declares named service-backed endpoints for the process.
-	// Endpoints are published while a direct application is running or a ready debug session's launch or attach succeeded.
+	// Endpoints are published while a ready debug session's launch or attach succeeded.
 	// +listType=atomic
 	Ports []LogicalProcessPort `json:"ports,omitempty"`
 }
@@ -475,21 +528,10 @@ type ProjectProcessTemplate struct {
 type ProjectContainerTemplate struct {
 	LogicalContainerConfig `json:",inline"`
 	// Ports declares named service-backed endpoints for the container.
-	// Endpoints are published while a direct application is running or a ready debug session's launch or attach succeeded.
+	// Endpoints are published while a ready debug session's launch or attach succeeded.
 	// +listType=atomic
 	Ports []LogicalContainerPort `json:"ports,omitempty"`
 }
-
-// ProjectLaunchMode selects whether the application is launched by an adapter or directly by DCP.
-// +kubebuilder:validation:Enum=adapter;direct
-type ProjectLaunchMode string
-
-const (
-	// ProjectLaunchModeAdapter leaves application launch to the configured adapter through DAP.
-	ProjectLaunchModeAdapter ProjectLaunchMode = "adapter"
-	// ProjectLaunchModeDirect launches the application template directly for subsequent debug attachment.
-	ProjectLaunchModeDirect ProjectLaunchMode = "direct"
-)
 
 // ProjectCommonSpec contains source configuration and lifecycle requests shared by Project kinds.
 // +k8s:openapi-gen=true
@@ -497,11 +539,6 @@ type ProjectCommonSpec struct {
 	// RootDirectory is an absolute source directory on the DCP host. It does not default working directories or
 	// resolve paths; a ProjectContainer mounts it only when source.bind is set.
 	RootDirectory string `json:"rootDirectory"`
-	// LaunchMode selects adapter-driven application launch or direct execution of the application template.
-	// Defaults to adapter. Direct execution launches the application without waiting for a debug connection;
-	// the required debug adapter runs only when a debug session is requested.
-	// +kubebuilder:default:=adapter
-	LaunchMode ProjectLaunchMode `json:"launchMode,omitempty"`
 	// Start permits initial execution after preparation. Defaults to true.
 	// Once true, it cannot be reset. Stop takes precedence over start.
 	// +kubebuilder:default:=true
@@ -524,14 +561,6 @@ func (status *ProjectCommonStatus) runtimeLogStreams() LogStreams {
 	return streams
 }
 
-// EffectiveLaunchMode returns the selected launch mode, defaulting to adapter-driven launch.
-func (spec *ProjectCommonSpec) EffectiveLaunchMode() ProjectLaunchMode {
-	if spec.LaunchMode == "" {
-		return ProjectLaunchModeAdapter
-	}
-	return spec.LaunchMode
-}
-
 // ProjectCommonStatus describes launch inputs, execution, and debugging progress shared by Project kinds.
 // +k8s:openapi-gen=true
 type ProjectCommonStatus struct {
@@ -552,15 +581,14 @@ type ProjectCommonStatus struct {
 	// Phase summarizes Project preparation, execution, debug activity and shutdown.
 	// +kubebuilder:validation:Enum=Pending;Ready;Active;Exited;Stopping;Stopped;Unknown;Failed
 	Phase ProjectPhase `json:"phase,omitempty"`
-	// FinishedAt is when the run ended: when the physical container's primary process exited (the application in
-	// direct mode, the adapter in adapter mode), when the direct-mode physical process exited, or when the main debug
-	// session of an adapter-mode ProjectProcess ended.
+	// FinishedAt is when the run ended: when the container's primary adapter process exited, or when the main debug
+	// session of a ProjectProcess ended.
 	FinishedAt metav1.MicroTime `json:"finishedAt,omitempty"`
-	// ExitCode is the exit code of the physical container's primary process (the application in direct mode, the
-	// adapter in adapter mode) or of the direct-mode physical process, when available. It is not set for adapter-mode
+	// ExitCode is the exit code of the container's primary adapter process, when available. It is not set for
 	// ProjectProcess runs, whose adapter-launched applications DCP does not own.
 	ExitCode *int32 `json:"exitCode,omitempty"`
-	// RuntimeLogs describes capture owned by the immediate physical execution.
+	// RuntimeLogs describes capture owned by the physical container, whose primary process is the adapter (see
+	// debugAdapter.captureOutput). A ProjectProcess owns no physical execution and reports no runtime capture.
 	RuntimeLogs *LogSource `json:"runtimeLogs,omitempty"`
 	// SourceDirectory is the Project source directory in the execution context: rootDirectory for processes,
 	// source.containerDirectory for containers, and absent when a container declares no source.
@@ -616,12 +644,6 @@ func validateProject(resource ProjectObject, specPath *field.Path) field.ErrorLi
 	root := resource.GetProjectSpec().RootDirectory
 	if !filepath.IsAbs(root) || strings.ContainsRune(root, '\x00') {
 		errorList = append(errorList, field.Invalid(specPath.Child("rootDirectory"), root, "rootDirectory must be an absolute host directory path"))
-	}
-	switch resource.GetProjectSpec().EffectiveLaunchMode() {
-	case ProjectLaunchModeAdapter, ProjectLaunchModeDirect:
-	default:
-		errorList = append(errorList, field.NotSupported(specPath.Child("launchMode"), resource.GetProjectSpec().LaunchMode,
-			[]ProjectLaunchMode{ProjectLaunchModeAdapter, ProjectLaunchModeDirect}))
 	}
 	return errorList
 }

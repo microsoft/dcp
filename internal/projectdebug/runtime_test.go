@@ -8,6 +8,7 @@ package projectdebug
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/registry/rest"
@@ -36,7 +38,7 @@ func TestProjectDebugReleasePreservesDescendantCleanupWarning(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, 0)
 	defer cancel()
 	apiClient, writer := startProjectDebugStatusServer(t, ctx)
-	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnectShared, "listen")
 	executor := newAdapterServingExecutor(ctx)
 	t.Cleanup(executor.Dispose)
 	debugRuntime := newProjectDebugRuntime(ctx, executor, writer, logr.Discard())
@@ -62,7 +64,9 @@ func TestProjectDebugReleasePreservesDescendantCleanupWarning(t *testing.T) {
 	require.NoError(t, replacementTransport.Close())
 	require.NoError(t, releaseReplacement())
 	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
-	require.Len(t, project.GetProjectStatus().Debug.Executions, 2)
+	// The cleanly exited replacement, referenced by no session, is pruned; the cleanup warning is retained.
+	require.Len(t, project.GetProjectStatus().Debug.Executions, 1)
+	require.Equal(t, execution.status.ID, project.GetProjectStatus().Debug.Executions[0].ID)
 	require.Equal(t, "DescendantCleanupUnconfirmed", project.GetProjectStatus().Debug.Executions[0].Conditions[0].Reason)
 }
 
@@ -86,7 +90,7 @@ func TestProjectDebugAcquireFencesStoppingProvider(t *testing.T) {
 				executor := internaltest.NewTestProcessExecutor(ctx)
 				defer executor.Dispose()
 				meta := metav1.ObjectMeta{Name: "project", Namespace: "debug", UID: "project-uid"}
-				adapterConfig := apiv2.DebugAdapterConfig{Mode: apiv2.DebugAdapterModeTCPConnect}
+				adapterConfig := apiv2.DebugAdapterConfig{Mode: apiv2.DebugAdapterModeTCPConnectShared}
 				var project apiv2.ProjectObject = &apiv2.ProjectProcess{ObjectMeta: meta, Spec: apiv2.ProjectProcessSpec{DebugAdapter: &adapterConfig}}
 				var containerID, adapterAddress string
 				if mode == "container" {
@@ -178,7 +182,7 @@ func TestProjectDebugAcquireFencesStoppingProvider(t *testing.T) {
 	}
 }
 
-// Verifies that an acquisition waiting behind a releasing tcp-connect provider is refused as soon as the release
+// Verifies that an acquisition waiting behind a releasing tcp-connect-shared provider is refused as soon as the release
 // fences the provider for unconfirmed termination, rather than waiting until its own deadline.
 func TestProjectDebugAcquireRefusesWaiterWhenReleaseFencesProvider(t *testing.T) {
 	synctest.Test(t, func(test *testing.T) {
@@ -187,7 +191,7 @@ func TestProjectDebugAcquireRefusesWaiterWhenReleaseFencesProvider(t *testing.T)
 		defer executor.Dispose()
 		project := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "debug", UID: "project-uid"},
 			Spec: apiv2.ProjectContainerSpec{DebugAdapter: &apiv2.ContainerDebugAdapterConfig{
-				DebugAdapterConfig: apiv2.DebugAdapterConfig{Mode: apiv2.DebugAdapterModeTCPConnect}}},
+				DebugAdapterConfig: apiv2.DebugAdapterConfig{Mode: apiv2.DebugAdapterModeTCPConnectShared}}},
 			Status: apiv2.ProjectContainerStatus{ContainerID: "container"}}
 		// The release keeps stopping while publication of the termination outcome is blocked, then fences the provider
 		// once the publication fails.
@@ -198,7 +202,7 @@ func TestProjectDebugAcquireRefusesWaiterWhenReleaseFencesProvider(t *testing.T)
 			cancel: func() {}, status: apiv2.ProjectDebugExecutionStatus{ID: "execution", Phase: apiv2.ProjectDebugPhaseRunning}}
 		// The attachment ended without confirming the adapter's exit.
 		close(execution.done)
-		provider := &projectDebugProvider{ready: make(chan struct{}), stopped: make(chan struct{}),
+		provider := &projectDebugProvider{shared: true, ready: make(chan struct{}), stopped: make(chan struct{}),
 			execution: execution, refs: 1, cancel: func() {}}
 		close(provider.ready)
 		debugRuntime.providers[project.GetUID()] = provider
@@ -225,6 +229,106 @@ func TestProjectDebugAcquireRefusesWaiterWhenReleaseFencesProvider(t *testing.T)
 		require.ErrorContains(test, acquireErr, "recreate the Project")
 		require.Less(test, time.Since(started), time.Minute)
 	})
+}
+
+// Verifies that acquire settles an idle shared host provider whose execution has already exited before its release,
+// fencing an unconfirmed exit immediately and forgetting a confirmed exit instead of dialing the dead adapter.
+func TestProjectDebugAcquireSettlesExitedIdleProvider(t *testing.T) {
+	t.Parallel()
+	for _, confirmed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("confirmed=%t", confirmed), func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := testutil.GetTestContext(t, time.Minute)
+			defer cancel()
+			apiClient, writer := startProjectDebugStatusServer(t, ctx)
+			project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnectShared, "listen")
+			executor := newAdapterServingExecutor(ctx)
+			t.Cleanup(executor.Dispose)
+			debugRuntime := newProjectDebugRuntime(ctx, executor, writer, logr.Discard())
+
+			staleStatus := apiv2.ProjectDebugExecutionStatus{ID: "stale", Phase: apiv2.ProjectDebugPhaseFailed}
+			if confirmed {
+				staleStatus = apiv2.ProjectDebugExecutionStatus{ID: "stale", Phase: apiv2.ProjectDebugPhaseExited, FinishedAt: metav1.NowMicro()}
+			}
+			stale := &projectDebugExecution{runtime: debugRuntime, done: make(chan struct{}), status: staleStatus}
+			close(stale.done)
+			idle := &projectDebugProvider{shared: true, ready: make(chan struct{}), stopped: make(chan struct{}), execution: stale}
+			close(idle.ready)
+			debugRuntime.providers[project.GetUID()] = idle
+
+			execution, transport, release, acquireErr := debugRuntime.acquire(ctx, project)
+			if !confirmed {
+				require.True(t, apierrors.IsConflict(acquireErr), "%v", acquireErr)
+				require.ErrorContains(t, acquireErr, "recreate the Project")
+				return
+			}
+			require.NoError(t, acquireErr)
+			require.NotEqual(t, "stale", execution.status.ID)
+			require.NoError(t, transport.Close())
+			require.NoError(t, release())
+		})
+	}
+}
+
+// Verifies that a host adapter's exit callback, delivered with its context's cancellation after a stop has already
+// recorded StopFailed or DescendantCleanupUnconfirmed, keeps that outcome instead of replacing it with AdapterStopped.
+func TestProjectDebugExitCallbackPreservesRecordedStopOutcome(t *testing.T) {
+	t.Parallel()
+	for _, outcome := range []struct {
+		phase    apiv2.ProjectDebugPhase
+		reason   string
+		finished bool
+	}{
+		{phase: apiv2.ProjectDebugPhaseFailed, reason: "StopFailed"},
+		{phase: apiv2.ProjectDebugPhaseExited, reason: string(apiv2.PhysicalProcessReasonDescendantCleanupUnconfirmed), finished: true},
+	} {
+		t.Run(outcome.reason, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := testutil.GetTestContext(t, time.Minute)
+			defer cancel()
+			apiClient, writer := startProjectDebugStatusServer(t, ctx)
+			project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeStdio, "stdio")
+			executor := newAdapterServingExecutor(ctx)
+			t.Cleanup(executor.Dispose)
+			executor.gateExitCallbacks.Store(true)
+			debugRuntime := newProjectDebugRuntime(ctx, executor, writer, logr.Discard())
+			execution, transport, launchErr := debugRuntime.launch(ctx, project, apiv2.DebugAdapterModeStdio)
+			require.NoError(t, launchErr)
+			defer transport.Close()
+
+			// Record the outcome a stop publishes when it stops waiting for the exit callback.
+			execution.stopRequested.Store(true)
+			execution.statusMu.Lock()
+			execution.status.Phase, execution.status.FinishedAt = outcome.phase, metav1.MicroTime{}
+			if outcome.finished {
+				execution.status.FinishedAt = metav1.NowMicro()
+			}
+			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition(outcome.reason, "recorded by stop", false, project.GetGeneration()))
+			recordedFinish := execution.status.FinishedAt
+			require.NoError(t, debugRuntime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil))
+			execution.statusMu.Unlock()
+
+			require.NoError(t, executor.StopProcess(ctx, execution.handle))
+			select {
+			case <-execution.done:
+			case <-ctx.Done():
+				t.Fatal("the adapter exit callback did not run")
+			}
+			// The callback publishes while holding statusMu, so acquiring it confirms that publication completed.
+			execution.statusMu.Lock()
+			recorded := execution.status.DeepCopy()
+			execution.statusMu.Unlock()
+			require.Equal(t, outcome.phase, recorded.Phase)
+			require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+			require.Len(t, project.GetProjectStatus().Debug.Executions, 1)
+			published := project.GetProjectStatus().Debug.Executions[0]
+			require.Equal(t, outcome.phase, published.Phase)
+			require.WithinDuration(t, recordedFinish.Time, published.FinishedAt.Time, time.Microsecond)
+			ready := apimeta.FindStatusCondition(published.Conditions, string(apiv2.ConditionReady))
+			require.NotNil(t, ready)
+			require.Equal(t, outcome.reason, ready.Reason)
+		})
+	}
 }
 
 // blockedStatusStorage holds status updates until release is closed, then fails them.

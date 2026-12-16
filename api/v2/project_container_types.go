@@ -86,7 +86,7 @@ func (status ProjectContainerStatus) CopyTo(dest apiserver_resource.ObjectWithSt
 	status.DeepCopyInto(&dest.(*ProjectContainer).Status)
 }
 
-// ProjectContainer runs user code directly or prepares it for adapter-controlled container execution.
+// ProjectContainer prepares user code for adapter-controlled container execution.
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +k8s:openapi-gen=true

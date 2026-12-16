@@ -132,6 +132,10 @@ func (writer *projectDebugStatusWriter) update(
 			((executionSnapshot != nil && executionIndex < 0) || (sessionSnapshot != nil && sessionIndex < 0)) {
 			return apierrors.NewForbidden(project.GetGroupVersionResource().GroupResource(), name.Name, fmt.Errorf("cannot add debug entries to a stopping or deleting project"))
 		}
+		// Rejecting here, rather than after the session is recorded, keeps rejected streams out of the retained history.
+		if sessionSnapshot != nil && sessionIndex < 0 && clientSessionEnded(project, sessionSnapshot.ClientSessionID) {
+			return clientSessionEndedError(project, sessionSnapshot.ClientSessionID)
+		}
 		if executionSnapshot != nil {
 			if executionIndex < 0 {
 				debug.Executions = append(debug.Executions, *executionSnapshot.DeepCopy())
@@ -167,9 +171,95 @@ func (writer *projectDebugStatusWriter) update(
 				nextSession.ProcessTrackingUnconfirmed = storedSession.ProcessTrackingUnconfirmed
 				nextSession.ProcessTrackingMessage = storedSession.ProcessTrackingMessage
 				debug.Sessions[sessionIndex] = *nextSession
+				recordClientSession(project, nextSession)
 			}
 		}
+		pruneDebugHistory(debug)
 		return nil
+	})
+}
+
+// recordClientSession starts the session's client session group when the session is the group's first stream to connect,
+// and ends the group, recording the session's outcome, when the session is the group's last pending or running stream to
+// end. An ended group does not start again. Only a ProjectProcess records its default group, which is its main session
+// and whose end ends the run; a container's run ends with its primary adapter instead.
+func recordClientSession(project apiv2.ProjectObject, session *apiv2.ProjectDebugSessionStatus) {
+	if _, isProcess := project.(*apiv2.ProjectProcess); session.ClientSessionID == "" && !isProcess {
+		return
+	}
+	debug := project.GetProjectStatus().Debug
+	record := debug.ClientSession(session.ClientSessionID)
+	if record == nil {
+		if session.Progress == nil || !session.Progress.StreamsConnected {
+			return
+		}
+		debug.ClientSessions = append(debug.ClientSessions, apiv2.ProjectDebugClientSessionStatus{
+			ClientSessionID: session.ClientSessionID, Phase: apiv2.ProjectDebugPhaseRunning,
+		})
+		record = &debug.ClientSessions[len(debug.ClientSessions)-1]
+	}
+	if record.Phase != apiv2.ProjectDebugPhaseRunning || !debugSessionFinished(session) {
+		return
+	}
+	// Pending streams keep the group alive, so a child session that is still connecting is not rejected as its parent ends.
+	if slices.ContainsFunc(debug.Sessions, func(other apiv2.ProjectDebugSessionStatus) bool {
+		return other.ClientSessionID == session.ClientSessionID && !debugSessionFinished(&other)
+	}) {
+		return
+	}
+	record.Phase, record.FinishedAt = session.Phase, session.FinishedAt
+}
+
+func debugSessionFinished(session *apiv2.ProjectDebugSessionStatus) bool {
+	return session.Phase == apiv2.ProjectDebugPhaseExited || session.Phase == apiv2.ProjectDebugPhaseFailed
+}
+
+// clientSessionEnded reports whether the client session group has ended. Ending a ProjectProcess's default group, its main
+// session, ends the run, so it admits no new streams even before the controller observes the end. A container records no
+// default group, so its default-group streams are admitted until its run ends.
+func clientSessionEnded(project apiv2.ProjectObject, clientSessionID string) bool {
+	record := project.GetProjectStatus().Debug.ClientSession(clientSessionID)
+	return record != nil && record.Phase != apiv2.ProjectDebugPhaseRunning
+}
+
+func clientSessionEndedError(project apiv2.ProjectObject, clientSessionID string) error {
+	endedErr := fmt.Errorf("debug session %q has ended", clientSessionID)
+	if clientSessionID == "" {
+		endedErr = fmt.Errorf("the main debug session has ended")
+	}
+	return apierrors.NewConflict(project.GetGroupVersionResource().GroupResource(), project.GetName(), endedErr)
+}
+
+// pruneDebugHistory bounds finished history. It removes sessions that ended successfully, and removes successfully
+// finished executions that are not a container's primary adapter, report neither a failed launch nor unconfirmed
+// descendant cleanup, exited with code zero or were stopped by DCP, and that no remaining session references. Executions are kept while a
+// session is still acquiring its adapter, because it may yet reference an execution that has already finished. Client
+// session records are never pruned.
+func pruneDebugHistory(debug *apiv2.ProjectDebugStatus) {
+	debug.Sessions = slices.DeleteFunc(debug.Sessions, func(session apiv2.ProjectDebugSessionStatus) bool {
+		return session.Phase == apiv2.ProjectDebugPhaseExited
+	})
+	referenced := make(map[string]bool, len(debug.Sessions))
+	for _, session := range debug.Sessions {
+		if session.Phase == apiv2.ProjectDebugPhasePending && session.ExecutionID == "" {
+			return
+		}
+		referenced[session.ExecutionID] = true
+	}
+	debug.Executions = slices.DeleteFunc(debug.Executions, func(execution apiv2.ProjectDebugExecutionStatus) bool {
+		if execution.Phase != apiv2.ProjectDebugPhaseExited || execution.Primary || referenced[execution.ID] {
+			return false
+		}
+		// A container adapter that exited during failed setup stays Exited, because its termination is confirmed, but
+		// no session references it; it is kept like a failure, as is a cleanup warning.
+		ready := apimeta.FindStatusCondition(execution.Conditions, string(apiv2.ConditionReady))
+		if ready != nil && (ready.Reason == string(apiv2.PhysicalProcessReasonLaunchFailed) ||
+			ready.Reason == string(apiv2.PhysicalProcessReasonDescendantCleanupUnconfirmed)) {
+			return false
+		}
+		// A nonzero exit code is a failure diagnostic unless DCP stopped the adapter, which can leave one on Windows. An
+		// adapter that ended on its own without an exit code, such as one killed by a signal, is kept like a crash.
+		return (execution.ExitCode != nil && *execution.ExitCode == 0) || (ready != nil && ready.Reason == adapterStoppedReason)
 	})
 }
 
