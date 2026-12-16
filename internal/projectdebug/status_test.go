@@ -292,8 +292,8 @@ func TestProjectDebugStatusDeletionAndReplacement(t *testing.T) {
 // Verifies that pruneDebugHistory removes successfully finished sessions, including client session group streams and
 // sessions holding reported processes and sessions ended by DCP-initiated shutdown, and successfully finished executions no
 // remaining session references, while keeping active and failed sessions, client session records, failed, primary and referenced
-// executions, exited executions reporting a failed launch, unconfirmed descendant cleanup or a nonzero exit code of their
-// own, and every execution while a session may still reference one it is acquiring.
+// executions, exited executions reporting a failed launch, unconfirmed descendant cleanup, a nonzero exit code of their
+// own or no exit code without a DCP-initiated stop, and every execution while a session may still reference one it is acquiring.
 func TestProjectDebugHistoryPruning(t *testing.T) {
 	t.Parallel()
 	connected := &apiv2.ProjectDebugSessionProgress{Phase: apiv2.ProjectDebugConnectionDisconnected, StreamsConnected: true}
@@ -317,13 +317,16 @@ func TestProjectDebugHistoryPruning(t *testing.T) {
 				Phase: apiv2.ProjectDebugConnectionDisconnected, StreamsConnected: true, ResourceTerminating: true}},
 		},
 		Executions: []apiv2.ProjectDebugExecutionStatus{
-			{ID: "setup", Phase: exited}, {ID: "main", Phase: exited}, {ID: "shared", Phase: exited},
-			{ID: "failed-session", Phase: exited}, {ID: "target", Phase: exited},
-			{ID: "container-primary", Phase: exited, Primary: true}, {ID: "failed", Phase: failed}, {ID: "unreferenced", Phase: exited},
+			{ID: "setup", Phase: exited, ExitCode: &successCode}, {ID: "main", Phase: exited, ExitCode: &successCode},
+			{ID: "shared", Phase: exited, ExitCode: &successCode}, {ID: "failed-session", Phase: exited, ExitCode: &successCode},
+			{ID: "target", Phase: exited, ExitCode: &successCode}, {ID: "container-primary", Phase: exited, Primary: true},
+			{ID: "failed", Phase: failed}, {ID: "unreferenced", Phase: exited, ExitCode: &successCode},
 			{ID: "descendants", Phase: exited, Conditions: condition(apiv2.PhysicalProcessReasonDescendantCleanupUnconfirmed)},
 			{ID: "exited-launch-failure", Phase: exited, Conditions: condition(apiv2.PhysicalProcessReasonLaunchFailed)},
 			{ID: "nonzero", Phase: exited, ExitCode: &failureCode, Conditions: condition("AdapterExited")},
 			{ID: "stopped-nonzero", Phase: exited, ExitCode: &stopCode, Conditions: condition(adapterStoppedReason)},
+			{ID: "stopped-without-code", Phase: exited, Conditions: condition(adapterStoppedReason)},
+			{ID: "signaled", Phase: exited, Conditions: condition("AdapterExited")},
 			{ID: "zero", Phase: exited, ExitCode: &successCode, Conditions: condition("AdapterExited")},
 		},
 		ClientSessions: []apiv2.ProjectDebugClientSessionStatus{
@@ -344,7 +347,7 @@ func TestProjectDebugHistoryPruning(t *testing.T) {
 		}
 		return ids
 	}
-	retainedExecutions := []string{"shared", "failed-session", "container-primary", "failed", "descendants", "exited-launch-failure", "nonzero"}
+	retainedExecutions := []string{"shared", "failed-session", "container-primary", "failed", "descendants", "exited-launch-failure", "nonzero", "signaled"}
 
 	pruneDebugHistory(debug)
 	require.Equal(t, []string{"failed", "running"}, sessionIDs())
@@ -353,7 +356,7 @@ func TestProjectDebugHistoryPruning(t *testing.T) {
 
 	// An adapter can finish before the session acquiring it records its execution ID.
 	debug.Sessions = append(debug.Sessions, apiv2.ProjectDebugSessionStatus{ID: "acquiring", Phase: apiv2.ProjectDebugPhasePending})
-	debug.Executions = append(debug.Executions, apiv2.ProjectDebugExecutionStatus{ID: "finished-early", Phase: exited})
+	debug.Executions = append(debug.Executions, apiv2.ProjectDebugExecutionStatus{ID: "finished-early", Phase: exited, ExitCode: &successCode})
 	pruneDebugHistory(debug)
 	require.Equal(t, append(slices.Clone(retainedExecutions), "finished-early"), executionIDs())
 	acquiring := &debug.Sessions[len(debug.Sessions)-1]
@@ -367,8 +370,8 @@ func TestProjectDebugHistoryPruning(t *testing.T) {
 }
 
 // Verifies that projectDebugStatusWriter starts a client session group's record when its first stream connects, keeps
-// the group running while any of its streams is pending or running, records the outcome of its last stream to end, does
-// not restart an ended group, and rejects new streams for an ended named group.
+// the group running while any of its streams is pending or running, records the outcome of its last stream to end, and
+// rejects new streams for an ended named group and for the ended main session of a ProjectProcess.
 func TestProjectDebugClientSessionRecords(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -432,10 +435,49 @@ func TestProjectDebugClientSessionRecords(t *testing.T) {
 	require.Equal(t, apiv2.ProjectDebugPhaseExited, record.Phase)
 	require.Equal(t, attached.FinishedAt.Time.Truncate(time.Microsecond), record.FinishedAt.Time.Truncate(time.Microsecond))
 
-	// The default group admits streams until its run ends, but an ended group does not start again.
-	debug = connect(register("after", "", running), connected)
-	require.Equal(t, apiv2.ProjectDebugPhaseExited, debug.ClientSession("").Phase)
+	// The end of the main session ends the run, so it admits no new stream before the controller observes the end.
+	_, afterErr := writer.update(ctx, project.NamespacedName(), project.UID, nil,
+		&apiv2.ProjectDebugSessionStatus{ID: "after", Phase: running})
+	require.True(t, apierrors.IsConflict(afterErr), "%v", afterErr)
+	require.ErrorContains(t, afterErr, "the main debug session has ended")
+	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+	debug = project.Status.Debug
 	require.Len(t, debug.ClientSessions, 2)
-	require.Len(t, debug.Sessions, 2, "group records outlive their pruned session entries")
-	require.Equal(t, []string{"child", "after"}, []string{debug.Sessions[0].ID, debug.Sessions[1].ID})
+	require.Len(t, debug.Sessions, 1, "group records outlive their pruned session entries")
+	require.Equal(t, "child", debug.Sessions[0].ID)
+}
+
+// Verifies that a ProjectContainer's status writer records named client session groups but not the default group, whose
+// streams it keeps admitting after earlier ones ended because the container's run ends with its primary adapter instead.
+func TestProjectDebugContainerRecordsOnlyNamedClientSessions(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	var writer *projectDebugStatusWriter
+	apiClient, _ := startProjectDebugStatusServer(t, ctx, func(_ *tiltapiserver.Config, configured *projectDebugStatusWriter) {
+		if _, isContainer := configured.prototype.(*apiv2.ProjectContainer); isContainer {
+			writer = configured
+		}
+	})
+	project := createDebugServingContainerProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnectShared, "listen")
+	connected := &apiv2.ProjectDebugSessionProgress{Phase: apiv2.ProjectDebugConnectionConnected, StreamsConnected: true}
+	run := func(id, clientSessionID string) *apiv2.ProjectDebugStatus {
+		t.Helper()
+		session := &apiv2.ProjectDebugSessionStatus{ID: id, ClientSessionID: clientSessionID, Phase: apiv2.ProjectDebugPhaseRunning}
+		_, registerErr := writer.update(ctx, project.NamespacedName(), project.UID, nil, session)
+		require.NoError(t, registerErr)
+		_, progressErr := writer.updateProgress(ctx, project.NamespacedName(), project.UID, id, connected)
+		require.NoError(t, progressErr)
+		session.Phase, session.FinishedAt = apiv2.ProjectDebugPhaseExited, metav1.NowMicro()
+		updated, finishErr := writer.update(ctx, project.NamespacedName(), project.UID, nil, session)
+		require.NoError(t, finishErr)
+		return updated.GetProjectStatus().Debug
+	}
+
+	debug := run("first", "")
+	require.Empty(t, debug.ClientSessions)
+	debug = run("second", "")
+	require.Empty(t, debug.ClientSessions)
+	debug = run("tab", "tab")
+	require.Equal(t, []apiv2.ProjectDebugClientSessionStatus{{ClientSessionID: "tab", Phase: apiv2.ProjectDebugPhaseExited,
+		FinishedAt: debug.ClientSessions[0].FinishedAt}}, debug.ClientSessions)
 }

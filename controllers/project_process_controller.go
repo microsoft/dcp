@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"maps"
 	"reflect"
-	"slices"
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -25,7 +24,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
-	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/logger"
 	"github.com/microsoft/dcp/pkg/process"
 )
@@ -42,21 +40,21 @@ type projectProcessDataHandlerFunc = stateInitializerFunc[
 var projectProcessDataHandlers = map[projectState]projectProcessDataHandlerFunc{
 	projectStatePending:       handleProjectProcessPending,
 	projectStateAwaitingStart: handleProjectProcessAwaitingStart,
-	projectStateCreating:      handleProjectProcessPhysical,
 	projectStateReady:         handleProjectProcessReady,
 	projectStateActive:        handleProjectProcessReady,
-	projectStateRunning:       handleProjectProcessPhysical,
 	projectStateExited:        handleProjectProcessTerminal,
-	projectStateUnknown:       handleProjectProcessPhysical,
 	projectStateStopping:      handleProjectProcessStopping,
 	projectStateStopped:       handleProjectProcessTerminal,
 	projectStateFailed:        handleProjectProcessTerminal,
-	// Processes cannot pause; the state exists for ProjectContainer in the shared projection table.
-	projectStatePaused: handleInvalidProjectProcessState,
-	0:                  handleInvalidProjectProcessState,
+	// A ProjectProcess owns no physical resource to create, observe, or pause; these states exist for ProjectContainer
+	// in the shared projection table.
+	projectStateCreating: handleInvalidProjectProcessState,
+	projectStateUnknown:  handleInvalidProjectProcessState,
+	projectStatePaused:   handleInvalidProjectProcessState,
+	0:                    handleInvalidProjectProcessState,
 }
 
-// ProjectProcessReconciler manages direct or adapter-controlled execution of user code.
+// ProjectProcessReconciler prepares user code for adapter-controlled host execution.
 type ProjectProcessReconciler struct {
 	*ReconcilerBase[apiv2.ProjectProcess, *apiv2.ProjectProcess]
 	projects        *ObjectStateMap[types.UID, projectProcessData, *projectProcessData, *apiv2.ProjectProcess]
@@ -74,22 +72,19 @@ func NewProjectProcessReconciler(
 }
 
 func (r *ProjectProcessReconciler) SetupWithManager(mgr ctrl.Manager, name string) error {
-	for _, physicalResource := range []ctrl_client.Object{&apiv2.PhysicalProcess{}, &apiv2.ServiceEndpoint{}} {
-		indexErr := mgr.GetFieldIndexer().IndexField(r.LifetimeCtx, physicalResource, projectProcessOwnerUIDField, func(obj ctrl_client.Object) []string {
-			owner := metav1.GetControllerOf(obj)
-			if owner == nil || owner.Kind != "ProjectProcess" {
-				return nil
-			}
-			return []string{string(owner.UID)}
-		})
-		if indexErr != nil {
-			return fmt.Errorf("index process project physical resource owner: %w", indexErr)
+	indexErr := mgr.GetFieldIndexer().IndexField(r.LifetimeCtx, &apiv2.ServiceEndpoint{}, projectProcessOwnerUIDField, func(obj ctrl_client.Object) []string {
+		owner := metav1.GetControllerOf(obj)
+		if owner == nil || owner.Kind != "ProjectProcess" {
+			return nil
 		}
+		return []string{string(owner.UID)}
+	})
+	if indexErr != nil {
+		return fmt.Errorf("index process project endpoint owner: %w", indexErr)
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		WithOptions(controller.Options{MaxConcurrentReconciles: MaxConcurrentReconciles}).
 		For(&apiv2.ProjectProcess{}).
-		Owns(&apiv2.PhysicalProcess{}).
 		Owns(&apiv2.ServiceEndpoint{}, builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
 		Watches(&apiv2.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToReconcileRequests(&apiv2.ProjectProcessList{}))).
 		Named(name).Complete(r)
@@ -211,195 +206,11 @@ func (r *ProjectProcessReconciler) syncProjectEndpoints(
 		projectProcessOwnerUIDField, nil, log)
 }
 
-func projectProcessPhysicalName(resource *apiv2.ProjectProcess) string {
-	return "project-" + string(resource.UID)
-}
-
-func projectProcessPhysicalSpec(resource *apiv2.ProjectProcess, data *projectProcessData) apiv2.PhysicalProcessSpec {
-	config := resource.Spec.Process.LogicalProcessConfig
-	return apiv2.PhysicalProcessSpec{Process: &apiv2.PhysicalProcessConfig{
-		ExecutablePath: config.ExecutablePath, WorkingDirectory: config.WorkingDirectory,
-		Args: append([]string(nil), data.effectiveArgs...), Env: append([]commonapi.EnvVar(nil), data.effectiveEnv...),
-		AmbientEnvironment: apiv2.AmbientEnvironment{Behavior: apiv2.EnvironmentBehaviorDoNotInherit},
-	}}
-}
-
-func (r *ProjectProcessReconciler) findProjectProcess(
-	ctx context.Context, resource *apiv2.ProjectProcess, data *projectProcessData,
-) (*apiv2.PhysicalProcess, error) {
-	name := types.NamespacedName{Namespace: resource.Namespace, Name: projectProcessPhysicalName(resource)}
-	var children apiv2.PhysicalProcessList
-	listErr := r.List(ctx, &children, ctrl_client.InNamespace(resource.Namespace),
-		ctrl_client.MatchingFields{projectProcessOwnerUIDField: string(resource.UID)})
-	if listErr != nil {
-		return nil, fmt.Errorf("list Project physical processes: %w", listErr)
-	}
-	var physical *apiv2.PhysicalProcess
-	for index := range children.Items {
-		child := &children.Items[index]
-		if !metav1.IsControlledBy(child, resource) {
-			continue
-		}
-		if physical != nil || child.Name != name.Name {
-			identityErr := fmt.Errorf("ProjectProcess has unexpected or multiple PhysicalProcess physical resources")
-			data.failMissing(identityErr.Error())
-			return nil, identityErr
-		}
-		physical = child
-		data.unobservedChildren.observeCached(child)
-	}
-	if physical == nil {
-		physical = &apiv2.PhysicalProcess{}
-		getErr := r.NoCacheClient.Get(ctx, name, physical)
-		if apierrors.IsNotFound(getErr) {
-			if data.physicalUID != "" {
-				data.failMissing("The owned PhysicalProcess no longer exists.")
-				data.runtimeLogs = &apiv2.LogSource{Name: data.physicalName, UID: data.physicalUID, Complete: true}
-				return nil, getErr
-			}
-			return nil, nil
-		}
-		if getErr != nil {
-			return nil, fmt.Errorf("get Project physical process: %w", getErr)
-		}
-	}
-	// A held physical resource that is being deleted is still ours; its controller reports the teardown through its lifecycle.
-	if !metav1.IsControlledBy(physical, resource) || (data.physicalUID != "" && physical.UID != data.physicalUID) ||
-		!hasFinalizer(physical, LogicalPhysicalHoldFinalizer) {
-		identityErr := fmt.Errorf("physical process %q has a different owner, UID, or logical hold", physical.NamespacedName())
-		data.failMissing(identityErr.Error())
-		return nil, identityErr
-	}
-	data.physicalUID, data.physicalName = physical.UID, physical.Name
-	return physical, nil
-}
-
-func (r *ProjectProcessReconciler) createProjectProcess(
-	ctx context.Context, resource *apiv2.ProjectProcess, data *projectProcessData,
-) (*apiv2.PhysicalProcess, error) {
-	physical := &apiv2.PhysicalProcess{
-		ObjectMeta: metav1.ObjectMeta{Name: projectProcessPhysicalName(resource), Namespace: resource.Namespace},
-		Spec:       projectProcessPhysicalSpec(resource, data),
-	}
-	declared, declarationErr := createPhysicalResource(ctx, r.Client, r.NoCacheClient, resource, physical,
-		&data.physicalUID, &data.unobservedChildren, nil)
-	if declarationErr == nil && declared != physical {
-		data.adoptPreparedProcess(declared)
-	}
-	return declared, declarationErr
-}
-
-// adoptPreparedProcess takes the launch values an earlier preparation recorded on the owned physical process.
-func (data *projectProcessData) adoptPreparedProcess(physical *apiv2.PhysicalProcess) {
-	if physical.Spec.Process == nil {
-		return
-	}
-	data.effectiveArgs = slices.Clone(physical.Spec.Process.Args)
-	data.effectiveEnv = slices.Clone(physical.Spec.Process.Env)
-	data.inputsPrepared = true
-}
-
-func (data *projectProcessData) observePhysical(physical *apiv2.PhysicalProcess) {
-	data.physicalStatus = physical.Status.DeepCopy()
-	data.runtimeLogs = physical.GetLogSource()
-	data.finishedAt = physical.Status.FinishedAt
-	data.exitCode = cloneInt32Pointer(physical.Status.ExitCode)
-}
-
-func (data *projectProcessData) updateLifecycleFromProcess(physical *apiv2.PhysicalProcess) {
-	message := physicalStatusMessage("PhysicalProcess", physical.Status.Conditions)
-	switch logicalProcessPhysicalState(physical) {
-	case logicalProcessStateRunning:
-		data.prepared = true
-		data.state, data.reason, data.message = projectStateRunning, "", ""
-	case logicalProcessStateExited:
-		data.prepared = true
-		data.state, data.reason, data.message = projectStateExited, apiv2.ProjectReasonCompleted, message
-	case logicalProcessStateMissing, logicalProcessStateRuntimeFailed:
-		data.failMissing(message)
-	case logicalProcessStateCreating, logicalProcessStateStopping, logicalProcessStateUnknown:
-		data.state, data.reason, data.message = projectStateCreating, apiv2.ProjectReasonPreparing, message
-		if data.prepared {
-			data.state, data.reason = projectStateUnknown, apiv2.ProjectReasonLookupFailed
-		}
-	default:
-		data.state, data.reason, data.message = projectStateFailed, apiv2.PhysicalResourceReasonOperationStateInvalid,
-			fmt.Sprintf("Unrecognized physical process phase %q.", physical.Status.Phase)
-	}
-}
-
-func (r *ProjectProcessReconciler) cleanupProjectProcesses(
-	ctx context.Context, resource *apiv2.ProjectProcess, data *projectProcessData, log logr.Logger,
-) (bool, error) {
-	var children apiv2.PhysicalProcessList
-	listErr := r.List(ctx, &children, ctrl_client.InNamespace(resource.Namespace),
-		ctrl_client.MatchingFields{projectProcessOwnerUIDField: string(resource.UID)})
-	if listErr != nil {
-		log.Error(listErr, "Failed to list Project physical processes")
-		return false, listErr
-	}
-	data.unobservedChildren.recordCreateAttempt(&apiv2.PhysicalProcess{ObjectMeta: metav1.ObjectMeta{Name: projectProcessPhysicalName(resource)}})
-	resolveErr := resolveUnobservedLogicalChildren(ctx, r.NoCacheClient, resource, data.unobservedChildren, &children.Items)
-	if resolveErr != nil {
-		log.Error(resolveErr, "Failed to resolve Project physical processes")
-		return false, resolveErr
-	}
-	var cleanupErr error
-	found := false
-	for index := range children.Items {
-		physical := &children.Items[index]
-		if !metav1.IsControlledBy(physical, resource) {
-			continue
-		}
-		found = true
-		if physical.Name == projectProcessPhysicalName(resource) && (data.physicalUID == "" || data.physicalUID == physical.UID) {
-			data.physicalUID, data.physicalName = physical.UID, physical.Name
-			data.observePhysical(physical)
-			if !data.terminal() {
-				data.updateLifecycleFromProcess(physical)
-				if data.state == projectStateExited && !physical.DeletionTimestamp.IsZero() {
-					data.reason = apiv2.ProjectReasonStopped
-				}
-			}
-		}
-		if physical.DeletionTimestamp.IsZero() {
-			uid := physical.UID
-			deleteErr := r.Delete(ctx, physical, ctrl_client.Preconditions{UID: &uid})
-			if deleteErr != nil && !apierrors.IsNotFound(deleteErr) {
-				log.Error(deleteErr, "Failed to delete Project physical process")
-				cleanupErr = errors.Join(cleanupErr, deleteErr)
-			}
-			continue
-		}
-		if hasFinalizer(physical, physicalProcessFinalizer) {
-			continue
-		}
-		releaseErr := ReleaseLogicalPhysicalHoldFinalizer(ctx, r.Client, physical)
-		if releaseErr != nil && !apierrors.IsNotFound(releaseErr) {
-			log.Error(releaseErr, "Failed to release Project physical process")
-			cleanupErr = errors.Join(cleanupErr, releaseErr)
-		}
-	}
-	return !found, cleanupErr
-}
-
 func handleProjectProcessPending(
 	ctx context.Context, reconciler *ProjectProcessReconciler, resource *apiv2.ProjectProcess,
 	_ projectState, data *projectProcessData, log logr.Logger,
 ) objectChange {
 	data.reason, data.message = "", ""
-	if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeDirect {
-		physical, lookupErr := reconciler.findProjectProcess(ctx, resource, data)
-		if lookupErr != nil {
-			log.Error(lookupErr, "Failed to discover Project physical process")
-			return additionalReconciliationNeeded
-		}
-		if physical != nil {
-			data.adoptPreparedProcess(physical)
-			data.state = projectStateCreating
-			return additionalReconciliationNeeded
-		}
-	}
 	if preparationErr := reconciler.prepareProjectValues(ctx, resource, data, log); preparationErr != nil {
 		if errors.Is(preparationErr, errLogicalValuePreparationFailed) {
 			data.state = projectStateFailed
@@ -409,20 +220,6 @@ func handleProjectProcessPending(
 	}
 	if !resource.Spec.ShouldStart() {
 		data.state = projectStateAwaitingStart
-		return additionalReconciliationNeeded
-	}
-	if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeDirect {
-		physical, createErr := reconciler.createProjectProcess(ctx, resource, data)
-		if createErr != nil {
-			log.Error(createErr, "Failed to create Project physical process")
-			if apierrors.IsAlreadyExists(createErr) {
-				data.state, data.reason, data.message = projectStateFailed, apiv2.ProjectReasonPreparationFailed, createErr.Error()
-				return noChange
-			}
-			return additionalReconciliationNeeded
-		}
-		data.physicalUID, data.physicalName = physical.UID, physical.Name
-		data.state = projectStateCreating
 		return additionalReconciliationNeeded
 	}
 	data.state, data.prepared = projectStateReady, true
@@ -440,43 +237,13 @@ func handleProjectProcessAwaitingStart(
 	return noChange
 }
 
-func handleProjectProcessPhysical(
-	ctx context.Context, reconciler *ProjectProcessReconciler, resource *apiv2.ProjectProcess,
-	state projectState, data *projectProcessData, log logr.Logger,
-) objectChange {
-	if !data.inputsPrepared {
-		if state == projectStateUnknown {
-			return reconciler.syncProjectEndpoints(ctx, resource, data, log)
-		}
-		data.state = projectStatePending
-		return additionalReconciliationNeeded
-	}
-	physical, lookupErr := reconciler.findProjectProcess(ctx, resource, data)
-	if lookupErr != nil && data.state == projectStateFailed {
-		log.Error(lookupErr, "Owned Project physical process is no longer available")
-		return reconciler.syncProjectEndpoints(ctx, resource, data, log) | additionalReconciliationNeeded
-	}
-	if lookupErr != nil || physical == nil {
-		// An inconclusive observation keeps the established lifecycle and endpoints until the next observation.
-		if lookupErr != nil {
-			log.Error(lookupErr, "Failed to observe Project physical process")
-		} else {
-			data.message = "Waiting to observe the owned PhysicalProcess."
-		}
-		return additionalReconciliationNeeded
-	}
-	data.observePhysical(physical)
-	data.updateLifecycleFromProcess(physical)
-	return reconciler.syncProjectEndpoints(ctx, resource, data, log)
-}
-
 // handleProjectProcessReady tracks debug session activity; a prepared process context has no physical resource to observe.
 func handleProjectProcessReady(
 	ctx context.Context, reconciler *ProjectProcessReconciler, resource *apiv2.ProjectProcess,
 	_ projectState, data *projectProcessData, log logr.Logger,
 ) objectChange {
 	// The main session is the default client session group. Like the primary adapter of a container Project, its end ends
-	// an adapter-mode run; sessions that name a client session group do not end the run. A stop requested before the run
+	// the run; sessions that name a client session group do not end the run. A stop requested before the run
 	// ended reports Stopped however its streams ended, while an ended run is not rewritten by a later stop.
 	if mainSession := resource.Status.Debug.ClientSession(""); mainSession != nil &&
 		mainSession.Phase != apiv2.ProjectDebugPhaseRunning && !resource.Spec.Stop {
@@ -491,7 +258,7 @@ func handleProjectProcessReady(
 	return reconciler.syncProjectEndpoints(ctx, resource, data, log)
 }
 
-// handleProjectProcessStopping waits for active debug sessions to end and then forwards stop to any owned physical process.
+// handleProjectProcessStopping waits for active debug sessions to end before reporting Stopped.
 func handleProjectProcessStopping(
 	ctx context.Context, reconciler *ProjectProcessReconciler, resource *apiv2.ProjectProcess,
 	_ projectState, data *projectProcessData, log logr.Logger,
@@ -502,34 +269,10 @@ func handleProjectProcessStopping(
 		data.reason, data.message = apiv2.ProjectReasonStopping, "Waiting for debug sessions and adapter cleanup to finish."
 		return change | additionalReconciliationNeeded
 	}
-	if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeAdapter {
-		if mainSession := resource.Status.Debug.ClientSession(""); mainSession != nil && !mainSession.FinishedAt.IsZero() {
-			data.finishedAt = mainSession.FinishedAt
-		}
-		data.state, data.message = projectStateStopped, "Stop was requested."
-		return change | additionalReconciliationNeeded
+	if mainSession := resource.Status.Debug.ClientSession(""); mainSession != nil && !mainSession.FinishedAt.IsZero() {
+		data.finishedAt = mainSession.FinishedAt
 	}
-	physical, lookupErr := reconciler.findProjectProcess(ctx, resource, data)
-	if lookupErr != nil {
-		log.Error(lookupErr, "Failed to observe stopping Project process")
-		return change | additionalReconciliationNeeded
-	}
-	if physical == nil {
-		data.state, data.message = projectStateStopped, "Stop was requested before a process was created."
-		return change | additionalReconciliationNeeded
-	}
-	data.observePhysical(physical)
-	message := physicalStatusMessage("PhysicalProcess", physical.Status.Conditions)
-	switch logicalProcessPhysicalState(physical) {
-	case logicalProcessStateExited:
-		data.state, data.message = projectStateStopped, message
-	case logicalProcessStateMissing, logicalProcessStateRuntimeFailed:
-		data.failMissing(message)
-	default:
-		if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
-			data.message = fmt.Sprintf("Failed to forward Project stop request: %v", stopErr)
-		}
-	}
+	data.state, data.message = projectStateStopped, "Stop was requested."
 	return change | additionalReconciliationNeeded
 }
 
@@ -537,26 +280,7 @@ func handleProjectProcessTerminal(
 	ctx context.Context, reconciler *ProjectProcessReconciler, resource *apiv2.ProjectProcess,
 	_ projectState, data *projectProcessData, log logr.Logger,
 ) objectChange {
-	change := reconciler.syncProjectEndpoints(ctx, resource, data, log)
-	if data.physicalUID != "" {
-		// The lookup copy keeps lookup failures from replacing the terminal outcome.
-		lookupData := data.Clone()
-		if physical, lookupErr := reconciler.findProjectProcess(ctx, resource, lookupData); lookupErr == nil && physical != nil {
-			data.observePhysical(physical)
-			// A terminal Project never leaves its process running; stop failures are retried and only logged so
-			// the outcome message is preserved.
-			if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
-				change |= additionalReconciliationNeeded
-			}
-		} else if lookupErr != nil {
-			log.Error(lookupErr, "Failed to observe terminal Project physical process")
-			if apierrors.IsNotFound(lookupErr) {
-				// Confirmed absence completes the original capture, as for LogicalProcess.
-				data.runtimeLogs = lookupData.runtimeLogs
-			}
-		}
-	}
-	return change
+	return reconciler.syncProjectEndpoints(ctx, resource, data, log)
 }
 
 func handleInvalidProjectProcessState(
@@ -571,7 +295,6 @@ func (r *ProjectProcessReconciler) handleDeletionRequest(
 	delay = StandardDelay
 	if data == nil {
 		data = &projectProcessData{projectData: projectData{state: projectStatePending}}
-		data.unobservedChildren.recordCreateAttempt(&apiv2.PhysicalProcess{ObjectMeta: metav1.ObjectMeta{Name: projectProcessPhysicalName(resource)}})
 		for _, request := range projectProcessPortRequests(resource) {
 			data.unobservedChildren.recordCreateAttempt(&apiv2.ServiceEndpoint{ObjectMeta: metav1.ObjectMeta{Name: logicalPortResourceName(resource, request.binding.Name)}})
 		}
@@ -596,8 +319,7 @@ func (r *ProjectProcessReconciler) handleDeletionRequest(
 		return additionalReconciliationNeeded, delay
 	}
 	_ = observeProjectProcesses(r.processExecutor, &resource.Status.ProjectCommonStatus, data, log)
-	cleaned, cleanupErr := r.cleanupProjectProcesses(ctx, resource, data, log)
-	if !cleaned || cleanupErr != nil || !endpointsDeleted || endpointDeleteErr != nil {
+	if !endpointsDeleted || endpointDeleteErr != nil {
 		return additionalReconciliationNeeded, delay
 	}
 	r.discardProjectData(resource.NamespacedName())
@@ -617,18 +339,12 @@ func (r *ProjectProcessReconciler) discardProjectData(name types.NamespacedName)
 
 type projectProcessData struct {
 	projectData
-	physicalUID    types.UID
-	physicalName   string
-	physicalStatus *apiv2.PhysicalProcessStatus
-	runtimeLogs    *apiv2.LogSource
-	processes      map[process.ProcessHandle]apiv2.ProjectDebugProcessObservation
+	processes map[process.ProcessHandle]apiv2.ProjectDebugProcessObservation
 }
 
 func (data *projectProcessData) Clone() *projectProcessData {
 	cloned := *data
 	cloned.projectData = data.cloneProjectData()
-	cloned.physicalStatus = data.physicalStatus.DeepCopy()
-	cloned.runtimeLogs = data.runtimeLogs.DeepCopy()
 	cloned.processes = maps.Clone(data.processes)
 	return &cloned
 }
@@ -647,23 +363,6 @@ func (data *projectProcessData) portData(resource *apiv2.ProjectProcess) []logic
 
 func (data *projectProcessData) applyTo(resource *apiv2.ProjectProcess) (objectChange, AdditionalReconciliationDelay, bool) {
 	change := projectProcessObservations(&resource.Status.ProjectCommonStatus, data.processes)
-	physicalRef := ""
-	if data.physicalUID != "" {
-		physicalRef = data.physicalName
-	}
-	change |= setValue(&resource.Status.PhysicalProcessRef, physicalRef)
-	if data.physicalStatus != nil {
-		if !reflect.DeepEqual(resource.Status.PID, data.physicalStatus.PID) {
-			resource.Status.PID = data.physicalStatus.DeepCopy().PID
-			change |= statusChanged
-		}
-		change |= setTimestamp(&resource.Status.IdentityTimestamp, data.physicalStatus.IdentityTimestamp)
-	}
-	source := data.runtimeLogs
-	if !reflect.DeepEqual(resource.Status.RuntimeLogs, source) {
-		resource.Status.RuntimeLogs = source.DeepCopy()
-		change |= statusChanged
-	}
 	commonChange, delay, valid := data.applyCommonTo(resource, projectProcessPortRequests(resource))
 	return change | commonChange, delay, valid
 }

@@ -49,11 +49,6 @@ func (data *projectContainerData) updateLifecycleFromContainer(resource *apiv2.P
 	switch physical.Status.Phase {
 	case apiv2.PhysicalContainerPhaseRunning:
 		if condition != nil && condition.Status == metav1.ConditionTrue {
-			if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeDirect {
-				data.prepared = true
-				data.state, data.reason, data.message = projectStateRunning, "", ""
-				return
-			}
 			data.markAdapterReady()
 			return
 		}
@@ -64,9 +59,7 @@ func (data *projectContainerData) updateLifecycleFromContainer(resource *apiv2.P
 	case apiv2.PhysicalContainerPhaseExited:
 		data.prepared = true
 		// If a stop was requested, enter Stopping so active debug sessions finish before reporting Stopped.
-		// In direct mode, the stop must have already been forwarded to PhysicalContainer; otherwise the
-		// application exited on its own and reports Completed.
-		if resource.Spec.Stop && (physical.Spec.Stop || resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeAdapter) {
+		if resource.Spec.Stop {
 			data.enterStopping()
 			return
 		}
@@ -77,12 +70,11 @@ func (data *projectContainerData) updateLifecycleFromContainer(resource *apiv2.P
 		return
 	case apiv2.PhysicalContainerPhaseUnknown:
 	case apiv2.PhysicalContainerPhasePending, "":
-		// The debug runtime starts an adapter-mode container when the first debug session is requested. Waiting for
+		// The debug runtime starts the container when the first debug session is requested. Waiting for
 		// CreatedAt ensures PhysicalContainer has completed its initial inspection and populated ContainerName, Image,
 		// and CreatedAt before the Project reports Ready.
 		if condition != nil && condition.Reason == string(apiv2.PhysicalContainerReasonAwaitingStart) &&
-			resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeAdapter && physical.Status.ContainerID != "" &&
-			!physical.Status.CreatedAt.IsZero() {
+			physical.Status.ContainerID != "" && !physical.Status.CreatedAt.IsZero() {
 			data.markAdapterReady()
 			return
 		}

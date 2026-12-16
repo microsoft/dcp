@@ -276,7 +276,6 @@ type bridgeSession struct {
 	toAdapter, toClient    *messageWriter
 	tracker                *sessionTracker
 	observe                func(Direction, Message) (func() error, error)
-	admit                  func(Message) error
 	results                chan bridgeResult
 	disconnectAcknowledged atomic.Bool
 	drainTimer             *time.Timer
@@ -300,15 +299,13 @@ type bridgeSession struct {
 // Private shutdown replies and uncorrelated responses are not observed.
 // ObserveState receives serialized snapshots of the latest state after connection state or DAP milestones change;
 // intermediate states may be coalesced.
-// Admit, when set, runs for each client request before forwarding; a non-nil error is returned to the client as a
-// failed response carrying the error message, the request is not forwarded, and the session continues.
 func Bridge(ctx context.Context, client, adapter Transport, exited, readDone <-chan struct{}, grace time.Duration,
-	observe func(Direction, Message) (func() error, error), observeState func(SessionState) error, admit func(Message) error,
+	observe func(Direction, Message) (func() error, error), observeState func(SessionState) error,
 ) error {
 	session := &bridgeSession{
 		client: client, adapter: adapter,
 		toAdapter: newMessageWriter(adapter), toClient: newMessageWriter(client),
-		tracker: newSessionTracker(observeState), observe: observe, admit: admit,
+		tracker: newSessionTracker(observeState), observe: observe,
 		results: make(chan bridgeResult, 5), drainExpired: make(chan struct{}), stopPublishing: make(chan struct{}),
 		clientReaderDone: make(chan struct{}), adapterReaderDone: make(chan struct{}),
 		clientWriterDone: make(chan struct{}), adapterWriterDone: make(chan struct{}), publisherDone: make(chan struct{}),
@@ -390,17 +387,8 @@ func (session *bridgeSession) forwardClientToAdapter() bridgeResult {
 			continue
 		}
 		if message.text("type") == "request" && session.toAdapter.discardsRequests() {
-			// After disconnect the adapter accepts no further requests, so a dropped request is neither admitted,
-			// tracked nor observed.
+			// After disconnect the adapter accepts no further requests, so a dropped request is neither tracked nor observed.
 			continue
-		}
-		if session.admit != nil && message.text("type") == "request" {
-			if rejection := session.admit(message); rejection != nil {
-				if rejectErr := session.rejectClientRequest(message, rejection); rejectErr != nil {
-					return *rejectErr
-				}
-				continue
-			}
 		}
 		if message.text("type") != "response" || matched {
 			if progressErr := session.tracker.message(ClientToAdapter, message); progressErr != nil {
@@ -414,32 +402,6 @@ func (session *bridgeSession) forwardClientToAdapter() bridgeResult {
 			return bridgeResult{endpoint: bridgeAdapter, err: writeErr, progressErr: session.tracker.disconnect(false, writeErr.Error())}
 		}
 	}
-}
-
-// rejectClientRequest records the rejection of a request refused by admission, without tracking the request itself,
-// and answers it with a failed response, returning a result only when the session can no longer continue.
-func (session *bridgeSession) rejectClientRequest(request Message, rejection error) *bridgeResult {
-	command := request.text("command")
-	if progressErr := session.tracker.update(func(state *SessionState) error {
-		state.Message = fmt.Sprintf("Rejected %s: %s", command, rejection.Error())
-		return nil
-	}); progressErr != nil {
-		return &bridgeResult{endpoint: bridgeClient, progressErr: progressErr}
-	}
-	encodedCommand, commandErr := json.Marshal(command)
-	encodedMessage, messageErr := json.Marshal(rejection.Error())
-	if encodeErr := errors.Join(commandErr, messageErr); encodeErr != nil {
-		return &bridgeResult{endpoint: bridgeClient, err: fmt.Errorf("encode DAP rejection response: %w", encodeErr)}
-	}
-	response := Message{
-		"type": json.RawMessage(`"response"`), "command": encodedCommand,
-		"success": json.RawMessage("false"), "message": encodedMessage,
-	}
-	response.setNumber("request_seq", request.number("seq"))
-	if writeErr := session.toClient.send(response, false); writeErr != nil {
-		return &bridgeResult{endpoint: bridgeClient, err: writeErr, progressErr: session.tracker.disconnect(true, writeErr.Error())}
-	}
-	return nil
 }
 
 func (session *bridgeSession) forwardAdapterToClient() bridgeResult {

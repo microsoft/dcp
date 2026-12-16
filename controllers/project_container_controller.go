@@ -53,7 +53,6 @@ var projectContainerDataHandlers = map[projectState]projectContainerDataHandlerF
 	projectStateAwaitingStart: handleProjectContainerAwaitingStart,
 	projectStateReady:         handleProjectContainerReady,
 	projectStateActive:        handleProjectContainerActive,
-	projectStateRunning:       handleProjectContainerRunning,
 	projectStateExited:        handleProjectContainerTerminal,
 	projectStatePaused:        handleProjectContainerReady,
 	projectStateStopping:      handleProjectContainerStopping,
@@ -63,7 +62,7 @@ var projectContainerDataHandlers = map[projectState]projectContainerDataHandlerF
 	0:                         handleInvalidProjectContainerState,
 }
 
-// ProjectContainerReconciler manages direct or adapter-controlled execution of user code in a container.
+// ProjectContainerReconciler manages adapter-controlled execution of user code in a container.
 type ProjectContainerReconciler struct {
 	*ReconcilerBase[apiv2.ProjectContainer, *apiv2.ProjectContainer]
 	projects             *ObjectStateMap[types.UID, projectContainerData, *projectContainerData, *apiv2.ProjectContainer]
@@ -415,9 +414,6 @@ func handleProjectContainerReady(
 	if !contextReady {
 		return change | reconciler.withdrawUnreadyProjectEndpoints(ctx, resource, data, log)
 	}
-	if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeDirect {
-		return change | reconciler.syncProjectEndpoints(ctx, resource, data, physical, log)
-	}
 	if failOnPrimaryAdapterFailure(resource, data) {
 		return change | reconciler.syncProjectEndpoints(ctx, resource, data, nil, log) | additionalReconciliationNeeded
 	}
@@ -440,9 +436,6 @@ func handleProjectContainerActive(
 	if !contextReady {
 		return change | reconciler.withdrawUnreadyProjectEndpoints(ctx, resource, data, log)
 	}
-	if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeDirect {
-		return change | reconciler.syncProjectEndpoints(ctx, resource, data, physical, log)
-	}
 	if failOnPrimaryAdapterFailure(resource, data) {
 		return change | reconciler.syncProjectEndpoints(ctx, resource, data, nil, log) | additionalReconciliationNeeded
 	}
@@ -452,20 +445,6 @@ func handleProjectContainerActive(
 	}
 	data.message = "Project has active debug sessions."
 	data.state, data.reason = projectStateActive, ""
-	return change | reconciler.syncProjectEndpoints(ctx, resource, data, physical, log)
-}
-
-func handleProjectContainerRunning(
-	ctx context.Context, reconciler *ProjectContainerReconciler, resource *apiv2.ProjectContainer,
-	_ projectState, data *projectContainerData, log logr.Logger,
-) objectChange {
-	physical, change, ready, observeErr := reconciler.observePreparedProject(ctx, resource, data, log)
-	if observeErr != nil {
-		return change | additionalReconciliationNeeded
-	}
-	if !ready {
-		return change | reconciler.withdrawUnreadyProjectEndpoints(ctx, resource, data, log)
-	}
 	return change | reconciler.syncProjectEndpoints(ctx, resource, data, physical, log)
 }
 
@@ -481,7 +460,7 @@ func (r *ProjectContainerReconciler) withdrawUnreadyProjectEndpoints(
 	return change | additionalReconciliationNeeded
 }
 
-// failOnPrimaryAdapterFailure ends an adapter-mode run whose primary adapter failed. The container cannot start another
+// failOnPrimaryAdapterFailure ends a run whose primary adapter failed. The container cannot start another
 // primary adapter, so the failure is terminal and the terminal handler stops the container.
 func failOnPrimaryAdapterFailure(resource *apiv2.ProjectContainer, data *projectContainerData) bool {
 	if resource.Status.Debug == nil {
@@ -516,7 +495,7 @@ func (r *ProjectContainerReconciler) observePreparedProject(
 		return nil, change, false, getErr
 	}
 	data.updateLifecycleFromContainer(resource, physical)
-	if data.state != projectStateReady && data.state != projectStateActive && data.state != projectStateRunning {
+	if data.state != projectStateReady && data.state != projectStateActive {
 		return nil, change, false, nil
 	}
 	image, imageErr := findOwnedPhysicalContainerImage(ctx, r.Client, r.NoCacheClient,
@@ -588,9 +567,6 @@ func handleProjectContainerUnknown(
 	}
 	if !ready {
 		return change | reconciler.syncProjectEndpoints(ctx, resource, data, nil, log) | additionalReconciliationNeeded
-	}
-	if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeDirect {
-		return change | reconciler.syncProjectEndpoints(ctx, resource, data, physical, log)
 	}
 	data.state, data.reason, data.message = projectStateReady, "", ""
 	if projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) {
@@ -911,24 +887,19 @@ func projectContainerSpec(resource *apiv2.ProjectContainer, data *projectContain
 			Umask:           resource.Spec.DebugAdapter.Umask,
 		})
 	}
-	entrypoint, command, env := desired.Entrypoint, desired.Command, desired.Env
-	var start *bool
-	openStdin, disableLogCapture := false, false
-	if resource.Spec.EffectiveLaunchMode() == apiv2.ProjectLaunchModeAdapter {
-		// The adapter is the container's primary process; the debug runtime starts the container attached to it.
-		adapter := resource.Spec.DebugAdapter
-		args := resource.GetDebugAdapterArgs()
-		if port := adapter.GetTCPPort(); port != 0 {
-			for index := range args {
-				args[index] = strings.ReplaceAll(args[index], "{{port}}", strconv.Itoa(int(port)))
-			}
+	// The adapter is the container's primary process; the debug runtime starts the container attached to it.
+	adapter := resource.Spec.DebugAdapter
+	args := resource.GetDebugAdapterArgs()
+	if port := adapter.GetTCPPort(); port != 0 {
+		for index := range args {
+			args[index] = strings.ReplaceAll(args[index], "{{port}}", strconv.Itoa(int(port)))
 		}
-		entrypoint, command = args[0], args[1:]
-		env = projectAdapterContainerEnv(env, adapter.Env)
-		openStdin = adapter.EffectiveMode() == apiv2.DebugAdapterModeStdio
-		disableLogCapture = !adapter.CaptureOutput
-		start = new(bool)
 	}
+	entrypoint, command := args[0], args[1:]
+	env := projectAdapterContainerEnv(desired.Env, adapter.Env)
+	openStdin := adapter.EffectiveMode() == apiv2.DebugAdapterModeStdio
+	disableLogCapture := !adapter.CaptureOutput
+	start := new(bool)
 	volumeMounts := desired.VolumeMounts
 	if source := resource.Spec.Source; source != nil && source.Bind {
 		volumeMounts = append(slices.Clone(volumeMounts), apiv2.VolumeMount{
