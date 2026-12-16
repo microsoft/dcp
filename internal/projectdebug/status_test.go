@@ -469,7 +469,7 @@ func TestProjectDebugClientSessionRecords(t *testing.T) {
 	debug = finish(child, apiv2.ProjectDebugPhaseFailed)
 	record := debug.ClientSession("tab")
 	require.Equal(t, apiv2.ProjectDebugPhaseFailed, record.Phase, "the group ends with its last stream's outcome")
-	require.Equal(t, child.FinishedAt.Time.Truncate(time.Microsecond), record.FinishedAt.Time.Truncate(time.Microsecond))
+	require.WithinDuration(t, child.FinishedAt.Time, record.FinishedAt.Time, time.Microsecond)
 	_, endedErr := writer.update(ctx, project.NamespacedName(), project.UID, nil,
 		&apiv2.ProjectDebugSessionStatus{ID: "late-child", ClientSessionID: "tab", Phase: pending})
 	require.True(t, apierrors.IsConflict(endedErr), "%v", endedErr)
@@ -482,7 +482,7 @@ func TestProjectDebugClientSessionRecords(t *testing.T) {
 	debug = finish(attached, apiv2.ProjectDebugPhaseExited)
 	record = debug.ClientSession("")
 	require.Equal(t, apiv2.ProjectDebugPhaseExited, record.Phase)
-	require.Equal(t, attached.FinishedAt.Time.Truncate(time.Microsecond), record.FinishedAt.Time.Truncate(time.Microsecond))
+	require.WithinDuration(t, attached.FinishedAt.Time, record.FinishedAt.Time, time.Microsecond)
 
 	// The end of the main session ends the run, so it admits no new stream before the controller observes the end.
 	_, afterErr := writer.update(ctx, project.NamespacedName(), project.UID, nil,

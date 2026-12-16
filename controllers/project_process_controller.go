@@ -231,7 +231,7 @@ func handleProjectProcessPending(
 		data.state = projectStateAwaitingStart
 		return additionalReconciliationNeeded
 	}
-	data.state, data.prepared = projectStateReady, true
+	data.state = projectStateReady
 	return additionalReconciliationNeeded
 }
 
