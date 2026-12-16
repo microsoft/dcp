@@ -23,6 +23,8 @@ type projectContainerData struct {
 	imageUID       types.UID
 	imageName      string
 	adapterAddress string
+	// debugSessionEnded records that the run ended with the only debug session of a tcp-connect container.
+	debugSessionEnded bool
 }
 
 func (data *projectContainerData) Clone() *projectContainerData {

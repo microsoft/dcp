@@ -1555,6 +1555,48 @@ func TestProjectDebugServingRejectsUnclaimedRunningTCPContainer(t *testing.T) {
 	require.Empty(t, containerExec.options, "a TCP adapter must not be exec'd into a running container")
 }
 
+// Verifies that ProjectDebugStorage admits only one debug session for a container tcp-connect adapter, rejecting a second
+// session while the first is running and after it ended, without recording it or starting another adapter.
+func TestProjectDebugServingContainerTCPConnectAdmitsOneSession(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	listener, listenErr := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, listenErr)
+	defer listener.Close()
+	containerExec := &containerAdapterExecutor{tcpListener: listener, tcpComplete: make(chan int32, 1), created: true}
+	apiClient, config, _ := startDebugServingTest(t, ctx,
+		func(string) (containerAdapterRuntime, error) { return containerExec, nil })
+	project := createDebugServingContainerProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
+	primary, primaryErr := connectDebugServing(ctx, config, project)
+	require.NoError(t, primaryErr)
+	defer primary.Close()
+	exchangeDebugBytes(t, ctx, primary)
+
+	requireRejected := func() {
+		require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+		recordedSessions := len(project.Status.Debug.Sessions)
+		connection, connectErr := connectDebugServing(ctx, config, project)
+		if connection != nil {
+			_ = connection.Close()
+		}
+		require.ErrorContains(t, connectErr, "a container tcp-connect debug adapter supports only one debug session")
+		require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+		require.Len(t, project.Status.Debug.Sessions, recordedSessions, "a rejected session is not recorded")
+		require.Len(t, containerExec.attachedStarts(), 1)
+	}
+	requireRejected()
+	closeDebugServing(t, primary)
+	require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
+		if getErr := apiClient.Get(pollCtx, project.NamespacedName(), project); getErr != nil {
+			return false, getErr
+		}
+		return !slices.ContainsFunc(project.Status.Debug.Sessions, func(session apiv2.ProjectDebugSessionStatus) bool {
+			return !debugSessionFinished(&session)
+		}), nil
+	}))
+	requireRejected()
+}
+
 // Verifies that ProjectDebugStorage starts a created container attached to its first stdio adapter session as the
 // primary process, and runs later concurrent stdio sessions as additional adapters exec'd into the running container.
 func TestProjectDebugServingContainerStdioPrimary(t *testing.T) {

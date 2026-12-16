@@ -47,8 +47,9 @@ const (
 	ProjectReasonPrepared ConditionReason = "Prepared"
 	// ProjectReasonAwaitingStart indicates that prepared execution is waiting for start.
 	ProjectReasonAwaitingStart ConditionReason = "AwaitingStart"
-	// ProjectReasonCompleted indicates that the run has ended: the container's primary adapter exited, or the last
-	// pending or running stream of the main debug session (the default client session group) of a ProjectProcess ended.
+	// ProjectReasonCompleted indicates that the run has ended: the container's primary adapter exited, the only debug
+	// session of a container tcp-connect adapter ended, or the last pending or running stream of the main debug session
+	// (the default client session group) of a ProjectProcess ended.
 	// Runs are one-shot; recreate the Project to run again.
 	ProjectReasonCompleted ConditionReason = "Completed"
 	// ProjectReasonDebugSessionsActive indicates that the prepared context has active debug sessions.
@@ -80,7 +81,9 @@ type DebugAdapterMode string
 const (
 	// DebugAdapterModeStdio uses a separate adapter's stdin/stdout for each debug stream.
 	DebugAdapterModeStdio DebugAdapterMode = "stdio"
-	// DebugAdapterModeTCPConnect connects each debug stream to its own listening adapter instance.
+	// DebugAdapterModeTCPConnect connects each debug stream to its own listening adapter instance. In a ProjectContainer,
+	// the only instance is the container's primary adapter, so a run serves one debug session and ends when it ends; use
+	// stdio or tcp-connect-shared for concurrent or child sessions.
 	// The adapter's listener is unauthenticated and reachable by any local process that can reach loopback.
 	DebugAdapterModeTCPConnect DebugAdapterMode = "tcp-connect"
 	// DebugAdapterModeTCPConnectShared connects debug streams to a shared listening adapter provider. A ProjectProcess's

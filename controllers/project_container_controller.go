@@ -414,7 +414,7 @@ func handleProjectContainerReady(
 	if !contextReady {
 		return change | reconciler.withdrawUnreadyProjectEndpoints(ctx, resource, data, log)
 	}
-	if failOnPrimaryAdapterFailure(resource, data) {
+	if failOnPrimaryAdapterFailure(resource, data) || endOnSingleDebugSessionEnd(resource, data) {
 		return change | reconciler.syncProjectEndpoints(ctx, resource, data, nil, log) | additionalReconciliationNeeded
 	}
 	if projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) {
@@ -436,7 +436,7 @@ func handleProjectContainerActive(
 	if !contextReady {
 		return change | reconciler.withdrawUnreadyProjectEndpoints(ctx, resource, data, log)
 	}
-	if failOnPrimaryAdapterFailure(resource, data) {
+	if failOnPrimaryAdapterFailure(resource, data) || endOnSingleDebugSessionEnd(resource, data) {
 		return change | reconciler.syncProjectEndpoints(ctx, resource, data, nil, log) | additionalReconciliationNeeded
 	}
 	if !projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) {
@@ -478,6 +478,20 @@ func failOnPrimaryAdapterFailure(resource *apiv2.ProjectContainer, data *project
 		return true
 	}
 	return false
+}
+
+// endOnSingleDebugSessionEnd ends the run of a tcp-connect container once its only debug session has ended. The
+// container's primary adapter publishes its only adapter port, so no further session can run and the terminal handler
+// stops the container.
+func endOnSingleDebugSessionEnd(resource *apiv2.ProjectContainer, data *projectContainerData) bool {
+	if resource.Spec.DebugAdapter == nil || resource.Spec.DebugAdapter.EffectiveMode() != apiv2.DebugAdapterModeTCPConnect ||
+		resource.Status.Debug == nil || projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) ||
+		!slices.ContainsFunc(resource.Status.Debug.Executions, func(execution apiv2.ProjectDebugExecutionStatus) bool { return execution.Primary }) {
+		return false
+	}
+	data.state, data.reason, data.message = projectStateExited, apiv2.ProjectReasonCompleted, "The debug session has ended."
+	data.debugSessionEnded = true
+	return true
 }
 
 // observePreparedProject observes the owned physical resources of a prepared Project and returns the observed container.
@@ -536,8 +550,12 @@ func handleProjectContainerTerminal(
 		if getErr != nil {
 			log.Error(getErr, "Failed to observe terminal Project container")
 		} else {
-			// Completion observed after failure is reported; the lookup copy keeps the failure diagnosis intact.
-			data.finishedAt, data.exitCode = lookupData.finishedAt, lookupData.exitCode
+			// Completion observed after failure is reported; the lookup copy keeps the failure diagnosis intact. A run
+			// ended by its debug session reports no exit code, because the container exits when it is stopped.
+			data.finishedAt = lookupData.finishedAt
+			if !data.debugSessionEnded {
+				data.exitCode = lookupData.exitCode
+			}
 			// A terminal Project never leaves its container running; stop failures are retried and only logged so
 			// the outcome message is preserved.
 			if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {

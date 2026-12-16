@@ -398,6 +398,82 @@ func TestV2ProjectContainerTCPAdapterWithRealOrchestrator(t *testing.T) {
 	})
 }
 
+// Verifies through each enabled real runtime that a container tcp-connect adapter serves only one debug session: a second
+// session is rejected while the first is running and after it ended, and the end of the first session ends the run as
+// Completed without an exit code and stops the container.
+func TestV2ProjectContainerTCPConnectSingleSessionWithRealOrchestrator(t *testing.T) {
+	t.Parallel()
+	testCtx, testCancel := testutil.GetTestContext(t, 3*time.Minute)
+	t.Cleanup(testCancel)
+	containertest.ForEachHealthyRuntime(t, testCtx, func(t *testing.T, runtimeCtx context.Context, runtime containertest.Runtime) {
+		ctx, cancel := context.WithCancel(runtimeCtx)
+		defer cancel()
+		tracker := containertest.NewResourceTracker(t, runtime)
+		server, environment, startupErr := StartAdvancedTestEnvironmentWithOptions(ctx,
+			projectTestControllers, containertest.UniqueName(t, "project-tcp-single-environment"), t.TempDir(),
+			AdvancedTestEnvironmentOptions{ApiServerFlags: ctrl_testutil.ApiServerUseTrueContainerOrchestrator, ContainerOrchestrator: runtime.Orchestrator})
+		require.NoError(t, startupErr)
+		defer environment.ProcessExecutor.Dispose()
+		defer shutdownAdvancedTestEnvironment(t, ctx, cancel, server)
+		namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: containertest.UniqueName(t, "project-tcp-single-namespace")}}
+		require.NoError(t, server.Client.Create(ctx, namespace))
+		var labels []commonapi.Label
+		for name, value := range tracker.MapLabels() {
+			labels = append(labels, commonapi.Label{Key: name, Value: value})
+		}
+
+		// Busybox nc with a repeated -l keeps listening after its session ends, so only DCP can end the run.
+		project := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
+			Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{
+				Image: &apiv2.PhysicalContainerImageConfig{Image: "busybox:latest"}, Labels: labels,
+			}},
+				DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Mode: apiv2.DebugAdapterModeTCPConnect,
+					Args: []string{"nc", "-ll", "-p", "{{port}}", "-e", "cat"}}},
+			}}
+		require.NoError(t, server.Client.Create(ctx, project))
+		require.NoError(t, tracker.TrackContainer("project-"+string(project.UID)))
+		waitProjectPhase(t, ctx, server.Client, project, apiv2.ProjectPhaseReady)
+
+		requireRejected := func() {
+			connection, connectErr := connectProjectDebug(t, ctx, server.ClientConfig, project)
+			if connection != nil {
+				_ = connection.Close()
+			}
+			require.ErrorContains(t, connectErr, "a container tcp-connect debug adapter supports only one debug session")
+		}
+		primary, primaryErr := connectProjectDebug(t, ctx, server.ClientConfig, project)
+		require.NoError(t, primaryErr)
+		defer primary.Close()
+		sendProjectProtocolRequest(t, primary, `{"seq":41,"type":"request","command":"initialize","arguments":{"session":0}}`)
+		echo := readProjectDebugMessage(t, primary)
+		require.JSONEq(t, `{"session":0}`, string(echo["arguments"]))
+		requireRejected()
+
+		require.NoError(t, primary.Close())
+		exited := waitProjectPhase(t, ctx, server.Client, project, apiv2.ProjectPhaseExited)
+		requireReadyCondition(t, exited.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonCompleted)
+		requireRejected()
+		physical := &apiv2.PhysicalContainer{}
+		require.NoError(t, server.Client.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: exited.Status.PhysicalContainerRef}, physical))
+		stopped := waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+			return current.Spec.Stop && current.Status.Phase == apiv2.PhysicalContainerPhaseExited, nil
+		})
+		require.NotNil(t, stopped.Status.ExitCode)
+		final := waitObjectAssumesStateEx(t, ctx, server.Client, project.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
+			return !current.Status.FinishedAt.IsZero(), nil
+		})
+		require.Equal(t, apiv2.ProjectPhaseExited, final.Status.Phase)
+		require.Nil(t, final.Status.ExitCode, "the exit code of the container stopped by DCP is not the run's outcome")
+		require.Len(t, final.Status.Debug.Executions, 1)
+		require.True(t, final.Status.Debug.Executions[0].Primary)
+
+		require.NoError(t, server.Client.Delete(ctx, project))
+		ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, project)
+		require.NoError(t, server.Client.Delete(ctx, namespace))
+		ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, namespace)
+	})
+}
+
 // Verifies through each enabled real runtime that a ProjectContainer publishes service endpoints once a
 // ready session requests launch, and withdraws them when its container is paused while that session is still connected.
 func TestV2ProjectContainerAdapterEndpointsWithdrawWhenPausedWithRealOrchestrator(t *testing.T) {

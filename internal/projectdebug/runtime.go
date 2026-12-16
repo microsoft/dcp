@@ -1042,14 +1042,8 @@ func (runtime *projectDebugRuntime) acquire(
 			}
 		}
 		if !shared && provider != nil {
-			active := provider.refs > 0
 			runtime.mu.Unlock()
-			if active {
-				return nil, nil, nil, apierrors.NewConflict(project.GetGroupVersionResource().GroupResource(), project.GetName(),
-					fmt.Errorf("container tcp-connect debug adapters support only one active debug session at a time"))
-			}
-			return nil, nil, nil, apierrors.NewConflict(project.GetGroupVersionResource().GroupResource(), project.GetName(),
-				fmt.Errorf("the previous container tcp-connect debug adapter is still running"))
+			return nil, nil, nil, singleDebugSessionError(project)
 		}
 		if provider != nil && provider.executionEnded() {
 			// A shared adapter that exited while a stream still holds it is settled by the release of its last stream,
