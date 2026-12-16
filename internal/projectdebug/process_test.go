@@ -99,7 +99,7 @@ func TestProjectDebugProcessFieldOwnership(t *testing.T) {
 	require.NoError(t, distinctErr)
 	require.Len(t, distinct.GetProjectStatus().Debug.Sessions[0].Processes, 5)
 	_, wrongUIDErr := writer.registerProcess(ctx, project.NamespacedName(), "replacement-uid", session.ID, late)
-	require.True(t, apierrors.IsConflict(wrongUIDErr))
+	require.True(t, apierrors.IsNotFound(wrongUIDErr), "%v", wrongUIDErr)
 }
 
 // Verifies that failed process registration never stops reported targets, regardless of the adapter's start method.
@@ -129,7 +129,7 @@ func TestProjectDebugRegistrationFailurePreservesTargets(t *testing.T) {
 				`{"type":"event","event":"process","body":{"systemProcessId":%d,"startMethod":%q}}`, handle.Pid, method)), &message))
 			publication, observationErr := debugRuntime.observeProcessMessage(project, session.ID, message)
 			require.NoError(t, observationErr)
-			require.True(t, apierrors.IsConflict(publication()))
+			require.True(t, apierrors.IsNotFound(publication()))
 			require.NoError(t, executor.CheckProcessRunning(handle))
 		})
 	}

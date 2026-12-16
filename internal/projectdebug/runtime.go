@@ -395,7 +395,8 @@ func (runtime *projectDebugRuntime) launch(
 		}
 		close(execution.done)
 		publishErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil)
-		// The Project terminates retained adapters before its deletion completes, but their completion can be observed after it.
+		// The Project terminates retained adapters before its deletion completes, but their completion can be observed after
+		// it, including after the Project is recreated under the same name.
 		if publishErr != nil && !apierrors.IsNotFound(publishErr) {
 			runtime.log.Error(publishErr, "Failed to publish debug adapter completion")
 		}
@@ -632,7 +633,9 @@ func (runtime *projectDebugRuntime) launchContainer(
 				"The runtime reported completion of the container adapter command.", false, project.GetGeneration()))
 		}
 		close(execution.done)
-		if completionErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil); completionErr != nil {
+		// The container's teardown can complete the adapter after its Project was deleted or recreated under the same name.
+		if completionErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil); completionErr != nil &&
+			!apierrors.IsNotFound(completionErr) {
 			runtime.log.Error(completionErr, "Failed to publish container adapter completion", "Project", project.NamespacedName())
 		}
 		execution.statusMu.Unlock()

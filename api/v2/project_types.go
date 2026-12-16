@@ -300,7 +300,9 @@ const (
 // Finished history is bounded: a session that ended successfully is removed, along with its reported processes, and an
 // execution that finished successfully is removed once no remaining session references it, unless it is a container's
 // primary adapter, reports a failed launch or unconfirmed descendant cleanup, or ended on its own without a zero exit code.
-// Other entries are retained until Project deletion. The lifetime of each client session group is recorded in
+// Other entries are retained until Project deletion. A ProjectProcess stops its remaining host adapters on stop or
+// deletion through owned PhysicalProcesses, and reports in its Ready condition message any whose termination or
+// descendant cleanup could not be confirmed, because their executions are pruned once their exit is recorded. The lifetime of each client session group is recorded in
 // clientSessions, which is not pruned. Active provider references are not reconstructed from this history.
 // +k8s:openapi-gen=true
 type ProjectDebugStatus struct {

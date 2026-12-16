@@ -256,8 +256,8 @@ func TestProjectDebugStatusConcurrentUpdates(t *testing.T) {
 	require.Equal(t, apiv2.ProjectPhaseReady, project.GetProjectStatus().Phase)
 }
 
-// Verifies that deleting Projects accept completion of existing debug history but reject new entries,
-// and delayed observations cannot mutate a same-name replacement Project.
+// Verifies that deleting Projects accept completion of existing debug history but reject new entries, and that delayed
+// observations report the deleted Project as not found rather than mutating a same-name replacement Project.
 func TestProjectDebugStatusDeletionAndReplacement(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -284,7 +284,7 @@ func TestProjectDebugStatusDeletionAndReplacement(t *testing.T) {
 	replacement := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: project.Name, Namespace: project.Namespace}, Spec: *project.Spec.DeepCopy()}
 	require.NoError(t, apiClient.Create(ctx, replacement))
 	_, staleErr := writer.update(ctx, replacement.NamespacedName(), oldUID, nil, session)
-	require.True(t, apierrors.IsConflict(staleErr), "%v", staleErr)
+	require.True(t, apierrors.IsNotFound(staleErr), "a replacement is not the Project the observation belongs to: %v", staleErr)
 	require.NoError(t, apiClient.Get(ctx, replacement.NamespacedName(), replacement))
 	require.Nil(t, replacement.GetProjectStatus().Debug)
 }

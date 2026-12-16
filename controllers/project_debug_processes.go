@@ -13,189 +13,190 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/go-logr/logr"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
-	"github.com/microsoft/dcp/internal/dcpproc"
 	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
 )
 
-// projectAdapterTermination records a Project's termination of one recorded host debug adapter process.
-type projectAdapterTermination struct {
-	// inProgress reports that a queued stop has not reported its outcome yet.
-	inProgress bool
-	// confirmed reports that the adapter process is gone; it is never stopped again, because its PID may be reused.
-	confirmed bool
-	// cleanupWarning reports that the adapter process is gone, but cleanup of its descendants could not be confirmed.
-	cleanupWarning string
-	// message describes the last failed stop attempt.
-	message string
-	// retryAfter delays the next stop attempt after a failure.
-	retryAfter time.Time
+// projectAdapterTracker records the owned PhysicalProcess that tracks one registered host debug adapter execution.
+type projectAdapterTracker struct {
+	// uid identifies the created PhysicalProcess; it is empty until its creation is confirmed.
+	uid types.UID
+	// pid identifies the adapter process in messages.
+	pid int64
+	// untracked reports that the PhysicalProcess cannot be created, so DCP does not stop the adapter.
+	untracked bool
+	// warning reports unconfirmed termination or descendant cleanup, retained after the PhysicalProcess is removed.
+	warning string
 }
 
-// terminateProjectAdapters stops the recorded host debug adapters whose termination is unconfirmed and reports whether
-// none remains, with a message describing the wait. Callers wait for debug sessions to end first, so sessions can
-// disconnect gracefully, and no new adapter can be recorded once stop or deletion has begun.
-func (r *ProjectProcessReconciler) terminateProjectAdapters(
-	resource *apiv2.ProjectProcess, data *projectProcessData, log logr.Logger,
-) (bool, string) {
+func projectAdapterPhysicalPrefix(resource *apiv2.ProjectProcess) string {
+	return "project-" + string(resource.UID) + "-adapter-"
+}
+
+// trackProjectAdapters keeps an owned, PID-adopting PhysicalProcess for every registered host debug adapter, so that its
+// controller confirms the adapter's termination, requests that they stop when stop is set, and removes those whose
+// adapter has exited. It reports whether no adapter remains tracked and, if some do, a message describing the wait. A
+// non-nil error means the observation is incomplete and must be retried.
+func (r *ProjectProcessReconciler) trackProjectAdapters(
+	ctx context.Context, resource *apiv2.ProjectProcess, data *projectProcessData, stop bool, log logr.Logger,
+) (bool, string, error) {
 	if data.adapters == nil {
-		data.adapters = make(map[process.ProcessHandle]projectAdapterTermination)
+		data.adapters = make(map[string]projectAdapterTracker)
 	}
-	// A finish time confirms termination; container executions and failed launches have no host process identity.
-	var unfinished []process.ProcessHandle
+	var children apiv2.PhysicalProcessList
+	listErr := r.List(ctx, &children, ctrl_client.InNamespace(resource.Namespace),
+		ctrl_client.MatchingFields{projectProcessOwnerUIDField: string(resource.UID)})
+	if listErr != nil {
+		return false, "", fmt.Errorf("list debug adapter physical processes: %w", listErr)
+	}
+	if resolveErr := resolveUnobservedLogicalChildren(ctx, r.NoCacheClient, resource, data.unobservedChildren, &children.Items); resolveErr != nil {
+		return false, "", fmt.Errorf("resolve debug adapter physical processes: %w", resolveErr)
+	}
+	observed := make(map[string]*apiv2.PhysicalProcess)
+	for index := range children.Items {
+		child := &children.Items[index]
+		if metav1.IsControlledBy(child, resource) {
+			observed[strings.TrimPrefix(child.Name, projectAdapterPhysicalPrefix(resource))] = child
+		}
+	}
+
+	var trackingErr error
 	if resource.Status.Debug != nil {
 		for _, execution := range resource.Status.Debug.Executions {
-			if !execution.FinishedAt.IsZero() || execution.PID == nil || execution.IdentityTimestamp.IsZero() {
+			// A finish time confirms termination; container executions and failed launches have no host process identity.
+			if _, tracked := data.adapters[execution.ID]; tracked || observed[execution.ID] != nil ||
+				!execution.FinishedAt.IsZero() || execution.PID == nil || execution.IdentityTimestamp.IsZero() {
 				continue
 			}
-			pid, pidErr := process.Int64_ToPidT(*execution.PID)
-			if pidErr != nil {
+			physical, createErr := r.createProjectAdapterProcess(ctx, resource, data, execution, stop)
+			if apierrors.IsForbidden(createErr) {
+				// A terminating namespace admits no new resources, so this adapter is left to the dcpproc backstop.
+				log.Error(createErr, "Cannot track debug adapter process for termination", "PID", *execution.PID)
+				data.adapters[execution.ID] = projectAdapterTracker{pid: *execution.PID, untracked: true,
+					warning: fmt.Sprintf("Debug adapter process %d could not be tracked for termination: %v", *execution.PID, createErr)}
 				continue
 			}
-			handle := process.NewHandle(pid, execution.IdentityTimestamp.Time)
-			if handle.Validate() == nil {
-				unfinished = append(unfinished, handle)
+			if createErr != nil {
+				trackingErr = errors.Join(trackingErr, createErr)
+				continue
 			}
+			observed[execution.ID] = physical
 		}
 	}
 
-	terminated := true
-	for handle, termination := range data.adapters {
-		switch {
-		case termination.inProgress:
-			// The adapter's finish time is recorded once its root exits, while the queued stop may still be stopping its
-			// descendants, so the stop must settle regardless of the recorded execution.
-			terminated = false
-		case !termination.confirmed && !slices.Contains(unfinished, handle):
-			// The adapter exited after a failed stop attempt, before a retry ran, so its descendants were not stopped.
-			data.adapters[handle] = projectAdapterTermination{confirmed: true, cleanupWarning: adapterExitedAfterFailedStop(handle)}
+	var waits []string
+	for _, executionID := range slices.Sorted(maps.Keys(observed)) {
+		physical := observed[executionID]
+		tracker := data.adapters[executionID]
+		if tracker.uid == "" {
+			tracker.uid = physical.UID
+		}
+		if physical.Spec.PID != nil {
+			tracker.pid = *physical.Spec.PID
+		}
+		if physical.UID != tracker.uid || !hasFinalizer(physical, LogicalPhysicalHoldFinalizer) {
+			trackingErr = errors.Join(trackingErr, fmt.Errorf("debug adapter physical process %q has a different UID or no logical hold", physical.NamespacedName()))
+			continue
+		}
+		ready := apimeta.FindStatusCondition(physical.Status.Conditions, string(apiv2.ConditionReady))
+		switch physical.Status.Phase {
+		case apiv2.PhysicalProcessPhaseExited:
+			if physicalProcessReportsDescendantCleanupUnconfirmed(physical) {
+				tracker.warning = fmt.Sprintf("Debug adapter process %d exited, but cleanup of its descendant processes could not be confirmed: %s",
+					tracker.pid, ready.Message)
+			}
+			data.adapters[executionID] = tracker
+			trackingErr = errors.Join(trackingErr, releaseProjectAdapterProcess(ctx, r.Client, physical))
+		case apiv2.PhysicalProcessPhaseFailed:
+			message := physicalStatusMessage("PhysicalProcess", physical.Status.Conditions)
+			tracker.warning = fmt.Sprintf("Termination of debug adapter process %d could not be confirmed: %s", tracker.pid, message)
+			data.adapters[executionID] = tracker
+			trackingErr = errors.Join(trackingErr, releaseProjectAdapterProcess(ctx, r.Client, physical))
+		default:
+			data.adapters[executionID] = tracker
+			if stop {
+				trackingErr = errors.Join(trackingErr, requestPhysicalStop(ctx, r.Client, physical, log))
+			}
+			if ready != nil && ready.Reason == string(apiv2.PhysicalProcessReasonStopFailed) && ready.Message != "" {
+				waits = append(waits, fmt.Sprintf("Debug adapter process %d: %s", tracker.pid, ready.Message))
+			}
 		}
 	}
+	if len(observed) == 0 {
+		return trackingErr == nil, "", trackingErr
+	}
+	if len(waits) == 0 {
+		return false, "Waiting for debug adapters to stop.", trackingErr
+	}
+	return false, strings.Join(waits, " "), trackingErr
+}
 
-	var failures []string
-	for _, handle := range unfinished {
-		termination := data.adapters[handle]
-		if termination.confirmed {
-			continue
-		}
-		terminated = false
-		if termination.message != "" {
-			failures = append(failures, termination.message)
-		}
-		if termination.inProgress || time.Now().Before(termination.retryAfter) {
-			continue
-		}
-		name, uid := resource.NamespacedName(), resource.UID
-		enqueueErr := r.operationQueue.Enqueue(func(operationCtx context.Context) {
-			r.stopProjectAdapter(operationCtx, name, uid, handle, log)
+// createProjectAdapterProcess declares the owned PhysicalProcess that adopts a registered host debug adapter process.
+func (r *ProjectProcessReconciler) createProjectAdapterProcess(
+	ctx context.Context, resource *apiv2.ProjectProcess, data *projectProcessData, execution apiv2.ProjectDebugExecutionStatus, stop bool,
+) (*apiv2.PhysicalProcess, error) {
+	pid := *execution.PID
+	physical := &apiv2.PhysicalProcess{
+		ObjectMeta: metav1.ObjectMeta{Name: projectAdapterPhysicalPrefix(resource) + execution.ID, Namespace: resource.Namespace},
+		Spec:       apiv2.PhysicalProcessSpec{PID: &pid, IdentityTimestamp: execution.IdentityTimestamp, Stop: stop},
+	}
+	var uid types.UID
+	declared, createErr := createPhysicalResource(ctx, r.Client, r.NoCacheClient, resource, physical, &uid, &data.unobservedChildren,
+		func(existing *apiv2.PhysicalProcess) error {
+			if existing.Spec.PID == nil || *existing.Spec.PID != pid || !osutil.MicroEqual(existing.Spec.IdentityTimestamp, execution.IdentityTimestamp) {
+				return fmt.Errorf("physical process %q tracks a different process", existing.NamespacedName())
+			}
+			return nil
 		})
-		if enqueueErr != nil {
-			log.Error(enqueueErr, "Failed to queue debug adapter termination", "PID", handle.Pid)
-			continue
-		}
-		termination.inProgress = true
-		data.adapters[handle] = termination
+	if uid != "" {
+		data.adapters[execution.ID] = projectAdapterTracker{uid: uid, pid: pid}
 	}
-	if terminated {
-		return true, ""
+	if createErr != nil {
+		return nil, fmt.Errorf("create debug adapter physical process for process %d: %w", pid, createErr)
 	}
-	if len(failures) > 0 {
-		return false, strings.Join(failures, " ")
-	}
-	return false, "Waiting for debug adapters to stop."
+	return declared, nil
 }
 
-// adapterExitedAfterFailedStop describes an adapter whose root exited after a failed stop attempt, which leaves its
-// descendants unidentifiable and their cleanup unconfirmed.
-func adapterExitedAfterFailedStop(handle process.ProcessHandle) string {
-	return fmt.Sprintf("Debug adapter process %d exited after a failed stop attempt, so cleanup of its descendant processes could not be confirmed.",
-		handle.Pid)
-}
-
-// adapterRetryPending reports whether a failed debug adapter termination is waiting out its retry backoff.
-func (data *projectProcessData) adapterRetryPending() bool {
-	for _, termination := range data.adapters {
-		if !termination.inProgress && !termination.confirmed && time.Now().Before(termination.retryAfter) {
-			return true
-		}
+// releaseProjectAdapterProcess removes the PhysicalProcess of an adapter that has exited, releasing the logical hold
+// once its controller has finished with it.
+func releaseProjectAdapterProcess(ctx context.Context, client ctrl_client.Client, physical *apiv2.PhysicalProcess) error {
+	if physical.DeletionTimestamp.IsZero() {
+		return deleteLogicalPhysicalResource(ctx, client, physical)
 	}
-	return false
+	if hasFinalizer(physical, physicalProcessFinalizer) {
+		return nil
+	}
+	if releaseErr := ReleaseLogicalPhysicalHoldFinalizer(ctx, client, physical); releaseErr != nil && !apierrors.IsNotFound(releaseErr) {
+		return fmt.Errorf("release debug adapter physical process: %w", releaseErr)
+	}
+	return nil
 }
 
-// withAdapterCleanupWarnings appends to a stop outcome message the warnings of terminated debug adapters whose
-// descendant cleanup could not be confirmed, because their executions no longer report it once pruned.
-func (data *projectProcessData) withAdapterCleanupWarnings(message string) string {
-	handles := slices.SortedFunc(maps.Keys(data.adapters), func(first, second process.ProcessHandle) int {
-		return cmp.Compare(first.Pid, second.Pid)
+// withAdapterWarnings appends to a status message the warnings of debug adapters whose termination or descendant
+// cleanup could not be confirmed, because neither their pruned executions nor their removed PhysicalProcesses report it.
+func (data *projectProcessData) withAdapterWarnings(message string) string {
+	trackers := slices.SortedFunc(maps.Values(data.adapters), func(first, second projectAdapterTracker) int {
+		return cmp.Compare(first.pid, second.pid)
 	})
-	warnings := []string{message}
-	for _, handle := range handles {
-		if warning := data.adapters[handle].cleanupWarning; warning != "" {
-			warnings = append(warnings, warning)
+	warnings := []string{}
+	if message != "" {
+		warnings = append(warnings, message)
+	}
+	for _, tracker := range trackers {
+		if tracker.warning != "" {
+			warnings = append(warnings, tracker.warning)
 		}
 	}
 	return strings.Join(warnings, " ")
-}
-
-// stopProjectAdapter stops a recorded host debug adapter process tree and queues the outcome for reconciliation.
-func (r *ProjectProcessReconciler) stopProjectAdapter(
-	ctx context.Context, name types.NamespacedName, uid types.UID, handle process.ProcessHandle, log logr.Logger,
-) {
-	var stopErr error
-	if osutil.IsWindows() {
-		// Windows stops through an out-of-process monitor so it can attach to the adapter's console.
-		cleanupCtx, cleanupCancel := process.WithDetachedMonitoredProcessStopTimeout(ctx)
-		defer cleanupCancel()
-		stopErr = dcpproc.StopProcessTree(cleanupCtx, r.processExecutor, handle, log)
-	} else {
-		cleanupCtx, cleanupCancel := process.WithDetachedStopTimeout(ctx)
-		defer cleanupCancel()
-		stopErr = r.processExecutor.StopProcess(cleanupCtx, handle)
-	}
-	termination := projectAdapterTermination{confirmed: true}
-	runningErr := r.processExecutor.CheckProcessRunning(handle)
-	if !process.IsProcessGoneErr(runningErr) {
-		terminationErr := errors.Join(stopErr, runningErr, fmt.Errorf("adapter termination could not be confirmed"))
-		log.Error(terminationErr, "Failed to stop debug adapter", "PID", handle.Pid)
-		termination = projectAdapterTermination{
-			message:    fmt.Sprintf("Failed to stop debug adapter process %d: %v", handle.Pid, terminationErr),
-			retryAfter: time.Now().Add(r.ReconciliationDelay(LongDelay)),
-		}
-	} else if stopErr != nil && !process.IsProcessGoneErr(stopErr) {
-		// The root exited, but the tree stop failed or timed out, so its descendants may still be running.
-		log.Info("Debug adapter exited, but descendant cleanup could not be confirmed", "PID", handle.Pid, "Error", stopErr.Error())
-		termination.cleanupWarning = fmt.Sprintf("Debug adapter process %d exited, but cleanup of its descendant processes could not be confirmed: %v",
-			handle.Pid, stopErr)
-	}
-	// A root that was already gone when this stop began no longer identifies its descendants.
-	rootGoneBeforeStop := process.IsProcessGoneErr(stopErr)
-	queued := r.projects.QueueDeferredOpForStateKey(name, uid, func(current types.NamespacedName, stateKey types.UID, _ *apiv2.ProjectProcess) {
-		_, data := r.projects.BorrowByNamespacedName(current)
-		if data == nil {
-			return
-		}
-		updated := data.Clone()
-		if updated.adapters == nil {
-			updated.adapters = make(map[process.ProcessHandle]projectAdapterTermination)
-		}
-		// After a failed attempt, the root may have exited while its descendants survived, as PhysicalProcess assumes.
-		if previous := updated.adapters[handle]; termination.confirmed && termination.cleanupWarning == "" &&
-			previous.message != "" && rootGoneBeforeStop {
-			termination.cleanupWarning = adapterExitedAfterFailedStop(handle)
-		}
-		updated.adapters[handle] = termination
-		_ = r.projects.Update(current, stateKey, updated)
-	})
-	if queued {
-		r.ScheduleReconciliation(name)
-	}
 }
 
 func registeredProjectProcess(entry apiv2.ProjectDebugProcessStatus) (process.ProcessHandle, error) {

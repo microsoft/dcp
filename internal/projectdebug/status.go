@@ -318,8 +318,9 @@ func (writer *projectDebugStatusWriter) mutate(
 			return nil, apierrors.NewNotFound(writer.prototype.GetGroupVersionResource().GroupResource(), name.Name)
 		}
 		project := current.(apiv2.ProjectObject).DeepCopyObject().(apiv2.ProjectObject)
+		// A Project recreated under the same name is a different object; the one that owned this status is gone.
 		if project.GetUID() != uid {
-			return nil, apierrors.NewConflict(project.GetGroupVersionResource().GroupResource(), name.Name, fmt.Errorf("project UID changed"))
+			return nil, apierrors.NewNotFound(project.GetGroupVersionResource().GroupResource(), name.Name)
 		}
 		if mutationErr := mutate(project); mutationErr != nil {
 			return nil, mutationErr
