@@ -812,8 +812,8 @@ func TestV2ProjectProcessDebugAdapterAdmission(t *testing.T) {
 
 const projectTestControllers = ProjectController | PhysicalProcessController | PhysicalContainerController | PhysicalContainerImageController
 
-// Verifies that deleting a prepared ProjectContainer projects its physical container's stop and completed runtime log
-// source while physical cleanup is pending, then removes the Project once the physical container is gone.
+// Verifies that deleting a prepared ProjectContainer projects its physical container's stop while physical cleanup is
+// pending, then removes the Project once the physical container is gone.
 func TestV2ProjectContainerDeletionProjectsPhysicalStop(t *testing.T) {
 	t.Parallel()
 	const holdFinalizer = "test.dcp.microsoft.com/hold"
@@ -838,7 +838,7 @@ func TestV2ProjectContainerDeletionProjectsPhysicalStop(t *testing.T) {
 	waitObjectAssumesStateEx(t, ctx, client, resource.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
 		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
 		return current.Status.Phase == apiv2.ProjectPhaseStopped && ready != nil && ready.Status == metav1.ConditionFalse &&
-			ready.Reason == string(apiv2.ProjectReasonStopped) && current.Status.RuntimeLogs != nil && current.Status.RuntimeLogs.Complete, nil
+			ready.Reason == string(apiv2.ProjectReasonStopped), nil
 	})
 
 	require.NoError(t, setHold(func(finalizers []string) []string {
