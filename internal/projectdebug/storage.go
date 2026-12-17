@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	requestinfo "k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/generic"
@@ -119,8 +120,20 @@ func newProjectDebugStorage(
 		secureTokenConfigured: os.Getenv(kubeconfig.DCP_SECURE_TOKEN) != "",
 		debugSessionToken:     os.Getenv(DCP_DEBUG_SESSION_TOKEN),
 	}
+	storage.runtime.projectEnding = storage.projectEnding
 	context.AfterFunc(ctx, storage.Destroy)
 	return storage
+}
+
+// projectEnding reports whether stop or deletion of the Project was requested, or the Project is gone.
+func (storage *projectDebugStorage) projectEnding(name types.NamespacedName, uid types.UID) bool {
+	current, getErr := storage.parent.Get(requestinfo.WithNamespace(context.WithoutCancel(storage.ctx), name.Namespace), name.Name, &metav1.GetOptions{})
+	if getErr != nil {
+		// The in-memory store fails only when the Project is gone or the server is stopping.
+		return true
+	}
+	project := current.(apiv2.ProjectObject)
+	return project.GetUID() != uid || !project.GetDeletionTimestamp().IsZero() || project.GetProjectSpec().Stop
 }
 
 func (storage *projectDebugStorage) New() runtime.Object {

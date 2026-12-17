@@ -482,9 +482,9 @@ func failOnPrimaryAdapterFailure(resource *apiv2.ProjectContainer, data *project
 
 // endOnSingleDebugSessionEnd ends the run of a tcp-connect container once its only debug session has ended. The
 // container's primary adapter publishes its only adapter port, so no further session can run and the terminal handler
-// stops the container.
+// stops the container. A stop requested before the run ended reports Stopped however the session ended.
 func endOnSingleDebugSessionEnd(resource *apiv2.ProjectContainer, data *projectContainerData) bool {
-	if resource.Spec.DebugAdapter == nil || resource.Spec.DebugAdapter.EffectiveMode() != apiv2.DebugAdapterModeTCPConnect ||
+	if resource.Spec.Stop || resource.Spec.DebugAdapter == nil || resource.Spec.DebugAdapter.EffectiveMode() != apiv2.DebugAdapterModeTCPConnect ||
 		resource.Status.Debug == nil || projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) ||
 		!slices.ContainsFunc(resource.Status.Debug.Executions, func(execution apiv2.ProjectDebugExecutionStatus) bool { return execution.Primary }) {
 		return false

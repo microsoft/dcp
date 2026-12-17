@@ -32,7 +32,8 @@ type projectAdapterTracker struct {
 	uid types.UID
 	// pid identifies the adapter process in messages.
 	pid int64
-	// untracked reports that the PhysicalProcess cannot be created, so DCP does not stop the adapter.
+	// untracked reports that the PhysicalProcess never acted because its namespace began terminating, so the Project does
+	// not stop the adapter.
 	untracked bool
 	// warning reports unconfirmed termination or descendant cleanup, retained after the PhysicalProcess is removed.
 	warning string
@@ -42,10 +43,12 @@ func projectAdapterPhysicalPrefix(resource *apiv2.ProjectProcess) string {
 	return "project-" + string(resource.UID) + "-adapter-"
 }
 
-// trackProjectAdapters keeps an owned, PID-adopting PhysicalProcess for every registered host debug adapter, so that its
-// controller confirms the adapter's termination, requests that they stop when stop is set, and removes those whose
-// adapter has exited. It reports whether no adapter remains tracked and, if some do, a message describing the wait. A
-// non-nil error means the observation is incomplete and must be retried.
+// trackProjectAdapters keeps an owned, PID-adopting PhysicalProcess for every host debug adapter registered while the
+// Project runs, so that its controller confirms the adapter's termination, requests that they stop when stop is set, and
+// removes those whose adapter has exited. Once stop or deletion is requested, no adapter is registered and none is newly
+// tracked; the API server stops an idle shared adapter that is not yet tracked when its last stream ends. It reports
+// whether no adapter remains tracked and, if some do, a message describing the wait. A non-nil error means the
+// observation is incomplete and must be retried.
 func (r *ProjectProcessReconciler) trackProjectAdapters(
 	ctx context.Context, resource *apiv2.ProjectProcess, data *projectProcessData, stop bool, log logr.Logger,
 ) (bool, string, error) {
@@ -70,21 +73,14 @@ func (r *ProjectProcessReconciler) trackProjectAdapters(
 	}
 
 	var trackingErr error
-	if resource.Status.Debug != nil {
+	if resource.Status.Debug != nil && resource.DeletionTimestamp.IsZero() && !resource.Spec.Stop {
 		for _, execution := range resource.Status.Debug.Executions {
 			// A finish time confirms termination; container executions and failed launches have no host process identity.
 			if _, tracked := data.adapters[execution.ID]; tracked || observed[execution.ID] != nil ||
 				!execution.FinishedAt.IsZero() || execution.PID == nil || execution.IdentityTimestamp.IsZero() {
 				continue
 			}
-			physical, createErr := r.createProjectAdapterProcess(ctx, resource, data, execution, stop)
-			if apierrors.IsForbidden(createErr) {
-				// A terminating namespace admits no new resources, so this adapter is left to the dcpproc backstop.
-				log.Error(createErr, "Cannot track debug adapter process for termination", "PID", *execution.PID)
-				data.adapters[execution.ID] = projectAdapterTracker{pid: *execution.PID, untracked: true,
-					warning: fmt.Sprintf("Debug adapter process %d could not be tracked for termination: %v", *execution.PID, createErr)}
-				continue
-			}
+			physical, createErr := r.createProjectAdapterProcess(ctx, resource, data, execution)
 			if createErr != nil {
 				trackingErr = errors.Join(trackingErr, createErr)
 				continue
@@ -124,7 +120,8 @@ func (r *ProjectProcessReconciler) trackProjectAdapters(
 		case apiv2.PhysicalProcessPhasePending:
 			if ready != nil && ready.Reason == string(apiv2.PhysicalResourceReasonNamespaceTerminating) {
 				// A PhysicalProcess that has not resolved its process before its namespace began terminating never acts,
-				// and namespace cleanup deletes it only after this Project is gone, so the adapter is left to dcpproc.
+				// and namespace cleanup deletes it only after this Project is gone. The API server stops the adapter when
+				// it shuts down, with dcpproc as the backstop.
 				if !tracker.untracked {
 					tracker.untracked = true
 					tracker.warning = fmt.Sprintf("Debug adapter process %d could not be tracked for termination: %s", tracker.pid, ready.Message)
@@ -155,12 +152,12 @@ func (r *ProjectProcessReconciler) trackProjectAdapters(
 
 // createProjectAdapterProcess declares the owned PhysicalProcess that adopts a registered host debug adapter process.
 func (r *ProjectProcessReconciler) createProjectAdapterProcess(
-	ctx context.Context, resource *apiv2.ProjectProcess, data *projectProcessData, execution apiv2.ProjectDebugExecutionStatus, stop bool,
+	ctx context.Context, resource *apiv2.ProjectProcess, data *projectProcessData, execution apiv2.ProjectDebugExecutionStatus,
 ) (*apiv2.PhysicalProcess, error) {
 	pid := *execution.PID
 	physical := &apiv2.PhysicalProcess{
 		ObjectMeta: metav1.ObjectMeta{Name: projectAdapterPhysicalPrefix(resource) + execution.ID, Namespace: resource.Namespace},
-		Spec:       apiv2.PhysicalProcessSpec{PID: &pid, IdentityTimestamp: execution.IdentityTimestamp, Stop: stop},
+		Spec:       apiv2.PhysicalProcessSpec{PID: &pid, IdentityTimestamp: execution.IdentityTimestamp},
 	}
 	var uid types.UID
 	declared, createErr := createPhysicalResource(ctx, r.Client, r.NoCacheClient, resource, physical, &uid, &data.unobservedChildren,

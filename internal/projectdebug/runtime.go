@@ -55,6 +55,10 @@ type projectDebugRuntime struct {
 	// background tracks goroutines that can outlive the debug request that started them, such as the completion
 	// observation of a retained adapter, so shutdown can wait for them before disposing the executor.
 	background sync.WaitGroup
+	// projectEnding reports whether stop or deletion of a Project was requested, or the Project is gone; nil reports
+	// neither. An idle shared host adapter of an ending Project is stopped rather than retained, because no new stream
+	// can use it.
+	projectEnding func(name types.NamespacedName, uid types.UID) bool
 }
 
 // containerAdapterRuntime starts a prepared container attached to its primary adapter or execs additional adapters.
@@ -1076,7 +1080,7 @@ func (runtime *projectDebugRuntime) acquire(
 		}
 		provider.refs++
 		runtime.mu.Unlock()
-		release := func() error { return runtime.release(project.GetUID(), provider) }
+		release := func() error { return runtime.release(project.NamespacedName(), project.GetUID(), provider) }
 		select {
 		case <-provider.ready:
 		case <-ctx.Done():
@@ -1103,17 +1107,20 @@ func (runtime *projectDebugRuntime) acquire(
 	}
 }
 
-func (runtime *projectDebugRuntime) release(uid types.UID, provider *projectDebugProvider) error {
+func (runtime *projectDebugRuntime) release(name types.NamespacedName, uid types.UID, provider *projectDebugProvider) error {
+	// The Project is observed before taking the lock, so no storage read happens while holding it.
+	ending := runtime.projectEnding != nil && runtime.projectEnding(name, uid)
 	runtime.mu.Lock()
 	provider.refs--
 	if provider.refs != 0 {
 		runtime.mu.Unlock()
 		return nil
 	}
-	if provider.retained() {
+	if provider.retained() && !(ending && provider.execution.containerID == "") {
 		// A shared host adapter outlives its streams so clients can reconnect to it; it stays available until it exits on
-		// its own or its Project terminates it on stop or deletion. DCP does not stop a container adapter when its last
-		// stream ends, so the adapter stays tracked until it exits on its own.
+		// its own or its Project terminates it on stop or deletion, and once stop or deletion is requested its last stream
+		// stops it instead. DCP does not stop a container adapter when its last stream ends, so the adapter stays tracked
+		// until it exits on its own.
 		initial := provider.initial
 		provider.initial = nil
 		runtime.mu.Unlock()

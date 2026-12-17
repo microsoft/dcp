@@ -498,46 +498,56 @@ func TestProjectDebugServingConcurrentProviderAcquisition(t *testing.T) {
 	closeDebugServing(t, fresh)
 }
 
-// Verifies that Project stop terminates active adapter sessions and processes independently of
-// application status, without waiting for the client to close its WebSocket; on Windows, adapters stop through the
-// dcp stop-process-tree subcommand.
+// Verifies that Project stop terminates active adapter sessions and processes independently of application status,
+// without waiting for the client to close its WebSocket, including a tcp-connect-shared adapter, which its last stream
+// stops rather than retains once stop is requested; on Windows, adapters stop through the dcp stop-process-tree subcommand.
 func TestProjectDebugServingParentStop(t *testing.T) {
-	ctx, cancel := testutil.GetTestContext(t, time.Minute)
-	defer cancel()
-	apiClient, config, executor := startDebugServingTest(t, ctx)
-	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeStdio, "stdio")
-	connection, connectErr := connectDebugServing(ctx, config, project)
-	require.NoError(t, connectErr)
-	defer connection.Close()
-	exchangeDebugBytes(t, ctx, connection)
-	require.NoError(t, apiClient.Patch(ctx, project, ctrlclient.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
-	_, _, readErr := connection.ReadMessage()
-	require.Error(t, readErr)
-	// The adapter ends itself on the injected disconnect, racing DCP's own stop on release. If DCP's stop wins, the
-	// execution records AdapterStopped and is pruned with its session; otherwise the adapter's own exit is kept.
-	var remaining []apiv2.ProjectDebugExecutionStatus
-	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
-		current := &apiv2.ProjectProcess{}
-		if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {
-			return false, getErr
-		}
-		remaining = current.GetProjectStatus().Debug.Executions
-		return !slices.ContainsFunc(current.GetProjectStatus().Debug.Sessions, debugSessionActive) &&
-			!slices.ContainsFunc(remaining, func(execution apiv2.ProjectDebugExecutionStatus) bool {
-				return execution.Phase == apiv2.ProjectDebugPhasePending || execution.Phase == apiv2.ProjectDebugPhaseRunning
-			}), nil
-	}))
-	for _, execution := range remaining {
-		require.Equal(t, apiv2.ProjectDebugPhaseExited, execution.Phase)
-	}
-	executions := executor.FindAll([]string{"test-adapter"}, "", nil)
-	require.Len(t, executions, 1)
-	require.True(t, process.IsProcessGoneErr(executor.CheckProcessRunning(process.NewHandle(executions[0].PID, executions[0].StartedAt))))
-	if osutil.IsWindows() {
-		dcpPath, dcpPathErr := dcppaths.GetDcpExePath()
-		require.NoError(t, dcpPathErr)
-		stops := executor.FindAll([]string{dcpPath, "stop-process-tree", "--pid", strconv.FormatInt(int64(executions[0].PID), 10)}, "", nil)
-		require.Len(t, stops, 1, "Windows adapters stop through the out-of-process tree stop")
+	for _, testCase := range []struct {
+		mode    apiv2.DebugAdapterMode
+		command string
+	}{
+		{apiv2.DebugAdapterModeStdio, "stdio"},
+		{apiv2.DebugAdapterModeTCPConnectShared, "listen"},
+	} {
+		t.Run(string(testCase.mode), func(t *testing.T) {
+			ctx, cancel := testutil.GetTestContext(t, time.Minute)
+			defer cancel()
+			apiClient, config, executor := startDebugServingTest(t, ctx)
+			project := createDebugServingProject(t, ctx, apiClient, testCase.mode, testCase.command)
+			connection, connectErr := connectDebugServing(ctx, config, project)
+			require.NoError(t, connectErr)
+			defer connection.Close()
+			exchangeDebugBytes(t, ctx, connection)
+			require.NoError(t, apiClient.Patch(ctx, project, ctrlclient.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
+			_, _, readErr := connection.ReadMessage()
+			require.Error(t, readErr)
+			// The adapter ends itself on the injected disconnect, racing DCP's own stop on release. If DCP's stop wins, the
+			// execution records AdapterStopped and is pruned with its session; otherwise the adapter's own exit is kept.
+			var remaining []apiv2.ProjectDebugExecutionStatus
+			require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
+				current := &apiv2.ProjectProcess{}
+				if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {
+					return false, getErr
+				}
+				remaining = current.GetProjectStatus().Debug.Executions
+				return !slices.ContainsFunc(current.GetProjectStatus().Debug.Sessions, debugSessionActive) &&
+					!slices.ContainsFunc(remaining, func(execution apiv2.ProjectDebugExecutionStatus) bool {
+						return execution.Phase == apiv2.ProjectDebugPhasePending || execution.Phase == apiv2.ProjectDebugPhaseRunning
+					}), nil
+			}))
+			for _, execution := range remaining {
+				require.Equal(t, apiv2.ProjectDebugPhaseExited, execution.Phase)
+			}
+			executions := executor.FindAll([]string{"test-adapter"}, "", nil)
+			require.Len(t, executions, 1)
+			require.True(t, process.IsProcessGoneErr(executor.CheckProcessRunning(process.NewHandle(executions[0].PID, executions[0].StartedAt))))
+			if osutil.IsWindows() {
+				dcpPath, dcpPathErr := dcppaths.GetDcpExePath()
+				require.NoError(t, dcpPathErr)
+				stops := executor.FindAll([]string{dcpPath, "stop-process-tree", "--pid", strconv.FormatInt(int64(executions[0].PID), 10)}, "", nil)
+				require.Len(t, stops, 1, "Windows adapters stop through the out-of-process tree stop")
+			}
+		})
 	}
 }
 

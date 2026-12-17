@@ -208,7 +208,7 @@ func TestProjectDebugAcquireRefusesWaiterWhenReleaseFencesProvider(t *testing.T)
 		debugRuntime.providers[project.GetUID()] = provider
 
 		released := make(chan error, 1)
-		go func() { released <- debugRuntime.release(project.GetUID(), provider) }()
+		go func() { released <- debugRuntime.release(project.NamespacedName(), project.GetUID(), provider) }()
 		synctest.Wait()
 		require.True(test, provider.stopping)
 		require.False(test, provider.fenced)
@@ -265,7 +265,7 @@ func TestProjectDebugAcquireDoesNotJoinExitedSharedAdapter(t *testing.T) {
 		default:
 		}
 		require.Equal(test, 1, provider.refs, "a new session must not join an exited adapter")
-		require.NoError(test, debugRuntime.release(project.GetUID(), provider))
+		require.NoError(test, debugRuntime.release(project.NamespacedName(), project.GetUID(), provider))
 		acquireErr := <-acquired
 		require.ErrorContains(test, acquireErr, "status storage is not initialized",
 			"the session must launch a new adapter instead of joining the exited one")
