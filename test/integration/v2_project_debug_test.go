@@ -961,22 +961,23 @@ func TestV2ProjectProcessMainSessionEndsRun(t *testing.T) {
 // new streams while any of its streams runs, its end leaves the run available, an ended group refuses and does not record
 // new streams, a named group's streams continue after the run ends until stop shuts them down, and successfully finished
 // sessions, including one whose reported target is still running, are pruned while client session records keep each
-// group's outcome.
+// group's outcome, and that stop terminates the shared adapter.
 func TestV2ProjectProcessClientSessionGroups(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
-	namespace := createV2ExecNamespace(t, ctx, client, "v2-project-session-groups")
+	apiClient, apiConfig := startProjectAdapterTestEnvironment(t, ctx)
+	namespace := createV2ExecNamespace(t, ctx, apiClient, "v2-project-session-groups")
 	tool, toolErr := internaltest.GetTestToolPath("delay")
 	require.NoError(t, toolErr)
 	project := serviceProjectProcess("project", namespace.Name, t.TempDir(), nil, nil)
 	project.Spec.DebugAdapter = &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{tool, "--dap-listen", "{{port}}"},
 		Mode: apiv2.DebugAdapterModeTCPConnectShared}
-	require.NoError(t, client.Create(ctx, project))
-	waitProjectPhase(t, ctx, client, project, apiv2.ProjectPhaseReady)
+	require.NoError(t, apiClient.Create(ctx, project))
+	waitProjectPhase(t, ctx, apiClient, project, apiv2.ProjectPhaseReady)
 
 	launch := func(clientSessionID ...string) *websocket.Conn {
-		connection, connectErr := connectProjectDebug(t, ctx, clientConfig, project, clientSessionID...)
+		connection, connectErr := connectProjectDebug(t, ctx, apiConfig, project, clientSessionID...)
 		require.NoError(t, connectErr)
 		t.Cleanup(func() { _ = connection.Close() })
 		sendProjectProtocolRequest(t, connection, `{"seq":1,"type":"request","command":"initialize","arguments":{}}`)
@@ -1008,9 +1009,10 @@ func TestV2ProjectProcessClientSessionGroups(t *testing.T) {
 	}
 
 	tab := launch("tab-1")
-	waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
+	first := waitObjectAssumesStateEx(t, ctx, apiClient, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
 		return groupLaunched(current, "tab-1", 1), nil
 	})
+	_, adapter := sharedProjectAdapter(t, first)
 	owner := process.NewOSExecutor(logr.Discard())
 	t.Cleanup(owner.Dispose)
 	target := startProjectTarget(t, ctx, owner, tool)
@@ -1018,14 +1020,14 @@ func TestV2ProjectProcessClientSessionGroups(t *testing.T) {
 		child := launch("tab-1")
 		if iteration == 0 {
 			reportProjectTarget(t, child, target.Pid)
-			waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
+			waitObjectAssumesStateEx(t, ctx, apiClient, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
 				sessions := current.Status.Debug.Sessions
 				return len(sessions) == 2 && len(sessions[1].Processes) == 1 &&
 					sessions[1].Processes[0].Observation.Phase == apiv2.ProjectDebugProcessRunning, nil
 			})
 		}
 		disconnect(child)
-		history := waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
+		history := waitObjectAssumesStateEx(t, ctx, apiClient, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
 			return len(current.Status.Debug.Sessions) == 1 && len(current.Status.Debug.Executions) == 1, nil
 		})
 		require.Equal(t, "tab-1", history.Status.Debug.Sessions[0].ClientSessionID)
@@ -1035,11 +1037,11 @@ func TestV2ProjectProcessClientSessionGroups(t *testing.T) {
 	}
 
 	survivor := launch("tab-1")
-	waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
+	waitObjectAssumesStateEx(t, ctx, apiClient, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
 		return groupLaunched(current, "tab-1", 2), nil
 	})
 	disconnect(tab)
-	waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
+	waitObjectAssumesStateEx(t, ctx, apiClient, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
 		return len(current.Status.Debug.Sessions) == 1 && groupLaunched(current, "tab-1", 1), nil
 	})
 	late := launch("tab-1")
@@ -1049,28 +1051,28 @@ func TestV2ProjectProcessClientSessionGroups(t *testing.T) {
 	readProjectDebugMessage(t, survivor)
 	disconnect(survivor)
 	disconnect(late)
-	tabEnded := waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
+	tabEnded := waitObjectAssumesStateEx(t, ctx, apiClient, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
 		record := current.Status.Debug.ClientSession("tab-1")
 		return record != nil && record.Phase == apiv2.ProjectDebugPhaseExited && current.Status.Phase == apiv2.ProjectPhaseReady &&
 			len(current.Status.Conditions) != 0 && current.Status.Conditions[0].ObservedGeneration == current.Generation, nil
 	})
 	require.Empty(t, tabEnded.Status.Debug.Sessions, "ended entries are pruned while the client session record remains")
-	_, reconnectErr := connectProjectDebug(t, ctx, clientConfig, project, "tab-1")
+	_, reconnectErr := connectProjectDebug(t, ctx, apiConfig, project, "tab-1")
 	require.Error(t, reconnectErr, "an ended client session group must not accept new streams")
-	require.NoError(t, client.Get(ctx, project.NamespacedName(), project))
+	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
 	require.Empty(t, project.Status.Debug.Sessions, "a rejected stream must not be recorded")
 
 	remaining := launch("tab-2")
 	main, attached := launch(), launch()
-	waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
+	waitObjectAssumesStateEx(t, ctx, apiClient, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
 		return groupLaunched(current, "", 2) && groupLaunched(current, "tab-2", 1), nil
 	})
 	disconnect(main)
-	waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
+	waitObjectAssumesStateEx(t, ctx, apiClient, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
 		return len(current.Status.Debug.Sessions) == 2 && groupLaunched(current, "", 1) && current.Status.Phase == apiv2.ProjectPhaseActive, nil
 	})
 	disconnect(attached)
-	exited := waitProjectPhase(t, ctx, client, project, apiv2.ProjectPhaseExited)
+	exited := waitProjectPhase(t, ctx, apiClient, project, apiv2.ProjectPhaseExited)
 	require.Equal(t, apiv2.ProjectReasonCompleted, apiv2.ConditionReason(exited.Status.Conditions[0].Reason))
 	// The record's finish time is that of the group's last stream, so the run ended with it rather than the first stream.
 	require.Equal(t, exited.Status.Debug.ClientSession("").FinishedAt, exited.Status.FinishedAt)
@@ -1080,18 +1082,21 @@ func TestV2ProjectProcessClientSessionGroups(t *testing.T) {
 	require.JSONEq(t, `"initialized"`, string(event["event"]), "named group streams must continue after the run ends")
 	readProjectDebugMessage(t, remaining)
 
-	require.NoError(t, client.Patch(ctx, project, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
+	require.NoError(t, apiClient.Patch(ctx, project, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
 	event = readProjectDebugMessage(t, remaining)
 	require.JSONEq(t, `"terminated"`, string(event["event"]), "stop must shut down remaining sessions")
-	settled := waitObjectAssumesStateEx(t, ctx, client, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
+	settled := waitObjectAssumesStateEx(t, ctx, apiClient, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
 		record := current.Status.Debug.ClientSession("tab-2")
 		return record != nil && record.Phase != apiv2.ProjectDebugPhaseRunning && len(current.Status.Conditions) != 0 &&
 			current.Status.Conditions[0].ObservedGeneration == current.Generation, nil
 	})
 	require.Equal(t, apiv2.ProjectPhaseExited, settled.Status.Phase)
 	require.Equal(t, exited.Status.FinishedAt, settled.Status.FinishedAt, "stop must not rewrite the exited outcome")
-	require.NoError(t, client.Delete(ctx, project))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, client, project)
+	require.NoError(t, wait.PollUntilContextCancel(ctx, 50*time.Millisecond, true, func(context.Context) (bool, error) {
+		return process.IsProcessGoneErr(owner.CheckProcessRunning(adapter)), nil
+	}), "stop must terminate the shared adapter")
+	require.NoError(t, apiClient.Delete(ctx, project))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, apiClient, project)
 }
 
 // startProjectAdapterTestEnvironment starts an advanced test environment for a test of Project debug adapter termination.
