@@ -587,11 +587,13 @@ type ProjectCommonStatus struct {
 	// Phase summarizes Project preparation, execution, debug activity and shutdown.
 	// +kubebuilder:validation:Enum=Pending;Ready;Active;Exited;Stopping;Stopped;Unknown;Failed
 	Phase ProjectPhase `json:"phase,omitempty"`
-	// FinishedAt is when the run ended: when the container's primary adapter process exited, or when the main debug
-	// session of a ProjectProcess ended.
+	// FinishedAt is when the run ended: when the container's primary adapter process exited, including when it was
+	// stopped after the only debug session of a container tcp-connect adapter ended, or when the main debug session of a
+	// ProjectProcess ended.
 	FinishedAt metav1.MicroTime `json:"finishedAt,omitempty"`
 	// ExitCode is the exit code of the container's primary adapter process, when available. It is not set for
-	// ProjectProcess runs, whose adapter-launched applications DCP does not own.
+	// ProjectProcess runs, whose adapter-launched applications DCP does not own, or for a container tcp-connect run
+	// ended by its only debug session, whose container exits only when DCP stops it.
 	ExitCode *int32 `json:"exitCode,omitempty"`
 	// RuntimeLogs describes capture owned by the physical container, whose primary process is the adapter (see
 	// debugAdapter.captureOutput). A ProjectProcess owns no physical execution and reports no runtime capture.

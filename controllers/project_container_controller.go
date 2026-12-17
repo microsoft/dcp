@@ -550,12 +550,8 @@ func handleProjectContainerTerminal(
 		if getErr != nil {
 			log.Error(getErr, "Failed to observe terminal Project container")
 		} else {
-			// Completion observed after failure is reported; the lookup copy keeps the failure diagnosis intact. A run
-			// ended by its debug session reports no exit code, because the container exits when it is stopped.
-			data.finishedAt = lookupData.finishedAt
-			if !data.debugSessionEnded {
-				data.exitCode = lookupData.exitCode
-			}
+			// Completion observed after failure is reported; the lookup copy keeps the failure diagnosis intact.
+			data.finishedAt, data.exitCode = lookupData.finishedAt, lookupData.exitCode
 			// A terminal Project never leaves its container running; stop failures are retried and only logged so
 			// the outcome message is preserved.
 			if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
@@ -628,7 +624,10 @@ func (r *ProjectContainerReconciler) applyProjectContainerPhysicalStatus(
 	change |= setTimestamp(&resource.Status.CreatedAt, physical.Status.CreatedAt)
 	change |= setTimestamp(&resource.Status.StartedAt, physical.Status.StartedAt)
 	data.finishedAt = physical.Status.FinishedAt
-	data.exitCode = cloneInt32Pointer(physical.Status.ExitCode)
+	// A run ended by its debug session reports no exit code, because the container exits when it is stopped.
+	if !data.debugSessionEnded {
+		data.exitCode = cloneInt32Pointer(physical.Status.ExitCode)
+	}
 	if !reflect.DeepEqual(resource.Status.PortMappings, physical.Status.PortMappings) {
 		resource.Status.PortMappings = slices.Clone(physical.Status.PortMappings)
 		change |= statusChanged

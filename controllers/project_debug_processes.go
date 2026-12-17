@@ -121,6 +121,19 @@ func (r *ProjectProcessReconciler) trackProjectAdapters(
 			tracker.warning = fmt.Sprintf("Termination of debug adapter process %d could not be confirmed: %s", tracker.pid, message)
 			data.adapters[executionID] = tracker
 			trackingErr = errors.Join(trackingErr, releaseProjectAdapterProcess(ctx, r.Client, physical))
+		case apiv2.PhysicalProcessPhasePending:
+			if ready != nil && ready.Reason == string(apiv2.PhysicalResourceReasonNamespaceTerminating) {
+				// A PhysicalProcess that has not resolved its process before its namespace began terminating never acts,
+				// and namespace cleanup deletes it only after this Project is gone, so the adapter is left to dcpproc.
+				if !tracker.untracked {
+					tracker.untracked = true
+					tracker.warning = fmt.Sprintf("Debug adapter process %d could not be tracked for termination: %s", tracker.pid, ready.Message)
+				}
+				data.adapters[executionID] = tracker
+				trackingErr = errors.Join(trackingErr, releaseProjectAdapterProcess(ctx, r.Client, physical))
+				break
+			}
+			fallthrough
 		default:
 			data.adapters[executionID] = tracker
 			if stop {

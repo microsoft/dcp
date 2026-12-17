@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -467,7 +468,25 @@ func TestV2ProjectContainerTCPConnectSingleSessionWithRealOrchestrator(t *testin
 		require.Len(t, final.Status.Debug.Executions, 1)
 		require.True(t, final.Status.Debug.Executions[0].Primary)
 
+		// The test hold keeps the physical container after its own cleanup, so the Project's deletion-time status stays observable.
+		const holdFinalizer = "test.dcp.microsoft.com/hold"
+		setHold := func(update func([]string) []string) error {
+			return retryOnConflictEx(ctx, server.Client, physical.NamespacedName(), func(updateCtx context.Context, current *apiv2.PhysicalContainer) error {
+				current.Finalizers = update(current.Finalizers)
+				return server.Client.Update(updateCtx, current)
+			})
+		}
+		require.NoError(t, setHold(func(finalizers []string) []string { return append(finalizers, holdFinalizer) }))
 		require.NoError(t, server.Client.Delete(ctx, project))
+		waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+			return !current.DeletionTimestamp.IsZero() && !slices.Contains(current.Finalizers, apiv2.GroupVersion.Group+"/physicalcontainer-reconciler"), nil
+		})
+		deleting := &apiv2.ProjectContainer{}
+		require.NoError(t, server.Client.Get(ctx, project.NamespacedName(), deleting))
+		require.Nil(t, deleting.Status.ExitCode, "deletion cleanup must not report the stopped container's exit code")
+		require.NoError(t, setHold(func(finalizers []string) []string {
+			return slices.DeleteFunc(finalizers, func(finalizer string) bool { return finalizer == holdFinalizer })
+		}))
 		ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, project)
 		require.NoError(t, server.Client.Delete(ctx, namespace))
 		ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, namespace)
@@ -1075,7 +1094,6 @@ func TestV2ProjectProcessClientSessionGroups(t *testing.T) {
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, project)
 }
 
-// sharedProjectAdapter returns the identity of the single tcp-connect-shared adapter execution recorded on a Project.
 // startProjectAdapterTestEnvironment starts an advanced test environment for a test of Project debug adapter termination.
 // The shared environment's PhysicalProcess controller uses the simulated process executor, which cannot adopt the real
 // adapter processes the API server launches, so these tests need the real process executor for every controller.
@@ -1092,6 +1110,7 @@ func startProjectAdapterTestEnvironment(t *testing.T, ctx context.Context) (ctrl
 	return server.Client, server.ClientConfig
 }
 
+// sharedProjectAdapter returns the identity of the single tcp-connect-shared adapter execution recorded on a Project.
 func sharedProjectAdapter(t *testing.T, project *apiv2.ProjectProcess) (string, process.ProcessHandle) {
 	t.Helper()
 	require.NotNil(t, project.Status.Debug)
