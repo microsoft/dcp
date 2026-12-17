@@ -133,8 +133,9 @@ func newProjectDebugStorage(
 }
 
 // adapterRetainable reports whether the Project tracks a host debug adapter execution for termination through its
-// PhysicalProcess and neither stop or deletion of the Project nor termination of its namespace was requested.
-func (storage *projectDebugStorage) adapterRetainable(name types.NamespacedName, uid types.UID, executionID string) bool {
+// controlled PhysicalProcess adopting the adapter process, and neither stop or deletion of the Project nor termination of
+// its namespace was requested.
+func (storage *projectDebugStorage) adapterRetainable(name types.NamespacedName, uid types.UID, executionID string, pid process.Pid_t) bool {
 	// The in-memory stores fail only when the object is gone or the server is stopping, neither of which permits retention.
 	readCtx := context.WithoutCancel(storage.ctx)
 	namespacedCtx := requestinfo.WithNamespace(readCtx, name.Namespace)
@@ -154,8 +155,13 @@ func (storage *projectDebugStorage) adapterRetainable(name types.NamespacedName,
 		currentNamespace.Status.Phase == apiv2.NamespacePhaseTerminating {
 		return false
 	}
-	tracker, trackerErr := storage.physicalProcesses.Get(namespacedCtx, apiv2.DebugAdapterPhysicalProcessName(uid, executionID), &metav1.GetOptions{})
-	return trackerErr == nil && tracker.(*apiv2.PhysicalProcess).DeletionTimestamp.IsZero()
+	current, trackerErr := storage.physicalProcesses.Get(namespacedCtx, apiv2.DebugAdapterPhysicalProcessName(uid, executionID), &metav1.GetOptions{})
+	if trackerErr != nil {
+		return false
+	}
+	tracker := current.(*apiv2.PhysicalProcess)
+	return tracker.DeletionTimestamp.IsZero() && metav1.IsControlledBy(tracker, project) &&
+		tracker.Spec.PID != nil && *tracker.Spec.PID == int64(pid)
 }
 
 func (storage *projectDebugStorage) New() runtime.Object {
@@ -449,23 +455,30 @@ func (storage *projectDebugStorage) serve(
 	// An admitted stream reserves the shared adapter it is about to join, such as a child of a session whose stream ends
 	// before the child acquires it.
 	unreserve := storage.runtime.reserve(project.NamespacedName(), project.GetUID())
-	defer func() {
+	sessionID, idErr := randdata.MakeRandomString(16)
+	if idErr != nil {
 		if unreserveErr := unreserve(); unreserveErr != nil {
 			storage.runtime.log.Error(unreserveErr, "Failed to release debug adapter reservation")
 		}
-	}()
-	sessionID, idErr := randdata.MakeRandomString(16)
-	if idErr != nil {
 		responder.Error(idErr)
 		return
 	}
 	session := &apiv2.ProjectDebugSessionStatus{ID: string(sessionID), ClientSessionID: clientSessionID, Phase: apiv2.ProjectDebugPhasePending}
 	if _, publishErr := storage.runtime.writer.update(ctx, project.NamespacedName(), project.GetUID(), nil, session); publishErr != nil {
+		if unreserveErr := unreserve(); unreserveErr != nil {
+			storage.runtime.log.Error(unreserveErr, "Failed to release debug adapter reservation")
+		}
 		responder.Error(publishErr)
 		return
 	}
 	var sessionErr error
 	defer func() {
+		// The reservation is released before the session is reported finished, so an adapter that its release stops is
+		// gone before the Project observes no active session.
+		if unreserveErr := unreserve(); unreserveErr != nil {
+			sessionErr = errors.Join(sessionErr, unreserveErr)
+			storage.runtime.log.Error(unreserveErr, "Failed to release debug adapter reservation")
+		}
 		session.Phase, session.FinishedAt = apiv2.ProjectDebugPhaseExited, metav1.NowMicro()
 		apimeta.SetStatusCondition(&session.Conditions, debugCondition("SessionClosed", "The debug session closed.", false, project.GetGeneration()))
 		if sessionErr != nil {
@@ -502,6 +515,7 @@ func (storage *projectDebugStorage) serve(
 	execution, transport, release, acquireErr := storage.runtime.acquire(setupCtx, project)
 	setupCancel()
 	if unreserveErr := unreserve(); unreserveErr != nil {
+		sessionErr = errors.Join(sessionErr, unreserveErr)
 		storage.runtime.log.Error(unreserveErr, "Failed to release debug adapter reservation")
 	}
 	if acquireErr != nil {

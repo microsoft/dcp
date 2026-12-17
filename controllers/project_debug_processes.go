@@ -32,8 +32,9 @@ type projectAdapterTracker struct {
 	uid types.UID
 	// pid identifies the adapter process in messages.
 	pid int64
-	// untracked reports that the PhysicalProcess never acted because its namespace began terminating, so the Project does
-	// not stop the adapter.
+	// untracked reports that the Project does not stop the adapter: its PhysicalProcess never acted because its namespace
+	// began terminating, or the adapter was registered too late to be tracked and the API server could not confirm its
+	// termination.
 	untracked bool
 	// warning reports unconfirmed termination or descendant cleanup, retained after the PhysicalProcess is removed.
 	warning string
@@ -47,7 +48,8 @@ func projectAdapterPhysicalPrefix(resource *apiv2.ProjectProcess) string {
 // Project runs, so that its controller confirms the adapter's termination, requests that they stop when stop is set, and
 // removes those whose adapter has exited. Once stop or deletion is requested, no adapter is registered and none is newly
 // tracked; the API server keeps an idle shared adapter only while this Project tracks it, and otherwise stops it when its
-// last stream ends. It reports
+// last stream ends, so an untracked adapter is waited for until its execution finishes or reports unconfirmed
+// termination, which is reported as a warning. It reports
 // whether no adapter remains tracked and, if some do, a message describing the wait. A non-nil error means the
 // observation is incomplete and must be retried.
 func (r *ProjectProcessReconciler) trackProjectAdapters(
@@ -74,11 +76,30 @@ func (r *ProjectProcessReconciler) trackProjectAdapters(
 	}
 
 	var trackingErr error
-	if resource.Status.Debug != nil && resource.DeletionTimestamp.IsZero() && !resource.Spec.Stop {
+	// untrackedRunning counts adapters registered too late to be tracked that the API server is still stopping.
+	untrackedRunning := 0
+	if resource.Status.Debug != nil {
+		creating := resource.DeletionTimestamp.IsZero() && !resource.Spec.Stop
 		for _, execution := range resource.Status.Debug.Executions {
 			// A finish time confirms termination; container executions and failed launches have no host process identity.
 			if _, tracked := data.adapters[execution.ID]; tracked || observed[execution.ID] != nil ||
 				!execution.FinishedAt.IsZero() || execution.PID == nil || execution.IdentityTimestamp.IsZero() {
+				continue
+			}
+			if !creating {
+				// Once stop or deletion is requested no adapter is newly tracked, and the API server stops an untracked
+				// adapter when its last stream ends; an unfinished Failed execution reports that it could not confirm the
+				// termination, which nothing retries.
+				if execution.Phase != apiv2.ProjectDebugPhaseFailed {
+					untrackedRunning++
+					continue
+				}
+				message := "The debug adapter's termination could not be confirmed."
+				if ready := apimeta.FindStatusCondition(execution.Conditions, string(apiv2.ConditionReady)); ready != nil && ready.Message != "" {
+					message = ready.Message
+				}
+				data.adapters[execution.ID] = projectAdapterTracker{pid: *execution.PID, untracked: true,
+					warning: fmt.Sprintf("Termination of debug adapter process %d could not be confirmed: %s", *execution.PID, message)}
 				continue
 			}
 			physical, createErr := r.createProjectAdapterProcess(ctx, resource, data, execution)
@@ -155,7 +176,7 @@ func (r *ProjectProcessReconciler) trackProjectAdapters(
 	maps.DeleteFunc(data.adapters, func(executionID string, tracker projectAdapterTracker) bool {
 		return tracker.warning == "" && observed[executionID] == nil && !unfinished[executionID]
 	})
-	if len(observed) == 0 {
+	if len(observed) == 0 && untrackedRunning == 0 {
 		return trackingErr == nil, "", trackingErr
 	}
 	if len(waits) == 0 {

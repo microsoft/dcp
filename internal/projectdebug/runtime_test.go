@@ -309,7 +309,7 @@ func TestProjectDebugReservationKeepsSharedAdapterForAdmittedStream(t *testing.T
 	t.Cleanup(executor.Dispose)
 	debugRuntime := newProjectDebugRuntime(ctx, executor, writer, logr.Discard())
 	// The Project does not track the adapter yet, so no idle adapter may be retained.
-	debugRuntime.adapterRetainable = func(types.NamespacedName, types.UID, string) bool { return false }
+	debugRuntime.adapterRetainable = func(types.NamespacedName, types.UID, string, process.Pid_t) bool { return false }
 
 	parent, parentTransport, releaseParent, parentErr := debugRuntime.acquire(ctx, project)
 	require.NoError(t, parentErr)

@@ -41,6 +41,7 @@ import (
 	clientwebsocket "k8s.io/client-go/transport/websocket"
 	"k8s.io/client-go/util/retry"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/containers"
@@ -562,9 +563,10 @@ func TestProjectDebugServingParentStop(t *testing.T) {
 }
 
 // Verifies that the last stream of a tcp-connect-shared adapter stops it rather than retaining it when its Project does
-// not track it for termination, or when the Project's namespace is terminating, because nothing else would stop it.
+// not track it for termination, including when a PhysicalProcess with the tracker's name is not controlled by the
+// Project, or when the Project's namespace is terminating, because nothing else would stop it.
 func TestProjectDebugServingStopsUnownedSharedAdapter(t *testing.T) {
-	for _, scenario := range []string{"untracked", "namespace-terminating"} {
+	for _, scenario := range []string{"untracked", "uncontrolled", "namespace-terminating"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := testutil.GetTestContext(t, time.Minute)
 			defer cancel()
@@ -574,9 +576,13 @@ func TestProjectDebugServingStopsUnownedSharedAdapter(t *testing.T) {
 			require.NoError(t, connectErr)
 			defer connection.Close()
 			exchangeDebugBytes(t, ctx, connection)
-			if scenario == "untracked" {
+			switch scenario {
+			case "untracked":
 				closeDebugServing(t, connection)
-			} else {
+			case "uncontrolled":
+				createSharedDebugAdapterTracker(t, ctx, apiClient, project, false)
+				closeDebugServing(t, connection)
+			default:
 				trackSharedDebugAdapter(t, ctx, apiClient, project)
 				namespace := &apiv2.Namespace{}
 				require.NoError(t, apiClient.Get(ctx, types.NamespacedName{Name: project.Namespace}, namespace))
@@ -1233,6 +1239,13 @@ func createDebugServingProject(t *testing.T, ctx context.Context, apiClient ctrl
 // running shared adapter for termination, which permits the API server to retain the adapter between streams.
 func trackSharedDebugAdapter(t *testing.T, ctx context.Context, apiClient ctrlclient.Client, project *apiv2.ProjectProcess) {
 	t.Helper()
+	createSharedDebugAdapterTracker(t, ctx, apiClient, project, true)
+}
+
+// createSharedDebugAdapterTracker creates a PhysicalProcess named and configured as the tracker of the Project's running
+// shared adapter, controlled by the Project only when controlled is set.
+func createSharedDebugAdapterTracker(t *testing.T, ctx context.Context, apiClient ctrlclient.Client, project *apiv2.ProjectProcess, controlled bool) {
+	t.Helper()
 	var execution apiv2.ProjectDebugExecutionStatus
 	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
 		current := &apiv2.ProjectProcess{}
@@ -1248,6 +1261,9 @@ func trackSharedDebugAdapter(t *testing.T, ctx context.Context, apiClient ctrlcl
 	tracker := &apiv2.PhysicalProcess{
 		ObjectMeta: metav1.ObjectMeta{Name: apiv2.DebugAdapterPhysicalProcessName(project.UID, execution.ID), Namespace: project.Namespace},
 		Spec:       apiv2.PhysicalProcessSpec{PID: execution.PID, IdentityTimestamp: execution.IdentityTimestamp},
+	}
+	if controlled {
+		require.NoError(t, controllerutil.SetControllerReference(project, tracker, apiClient.Scheme()))
 	}
 	require.NoError(t, apiClient.Create(ctx, tracker))
 }

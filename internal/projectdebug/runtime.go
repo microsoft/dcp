@@ -58,7 +58,7 @@ type projectDebugRuntime struct {
 	// adapterRetainable reports whether an idle shared host adapter may outlive its last stream; nil permits it. An
 	// adapter that its Project does not track for termination, or whose Project is ending, is stopped instead, because
 	// nothing else would stop it or no new stream can use it.
-	adapterRetainable func(name types.NamespacedName, uid types.UID, executionID string) bool
+	adapterRetainable func(name types.NamespacedName, uid types.UID, executionID string, pid process.Pid_t) bool
 }
 
 // containerAdapterRuntime starts a prepared container attached to its primary adapter or execs additional adapters.
@@ -1155,7 +1155,7 @@ func (runtime *projectDebugRuntime) release(name types.NamespacedName, uid types
 			provider.execution.statusMu.Lock()
 			executionID := provider.execution.status.ID
 			provider.execution.statusMu.Unlock()
-			retainable = runtime.adapterRetainable(name, uid, executionID)
+			retainable = runtime.adapterRetainable(name, uid, executionID, provider.execution.handle.Pid)
 		}
 	default:
 	}
