@@ -29,6 +29,7 @@ import (
 	"github.com/microsoft/dcp/internal/dap"
 	internaltest "github.com/microsoft/dcp/internal/testutil"
 	"github.com/microsoft/dcp/pkg/commonapi"
+	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
@@ -72,10 +73,15 @@ func TestProjectDebugReleasePreservesDescendantCleanupWarning(t *testing.T) {
 	require.Equal(t, "DescendantCleanupUnconfirmed", project.GetProjectStatus().Debug.Executions[0].Conditions[0].Reason)
 
 	executor.failTreeStop.Store(true)
+	// Windows stops adapters through dcp stop-process-tree, which reports a generic failure only by its exit code.
+	treeStopFailure := "injected tree stop failure"
+	if osutil.IsWindows() {
+		treeStopFailure = "command returned non-zero exit code: 1"
+	}
 	failed, failedTransport, releaseFailed, failedErr := debugRuntime.acquire(ctx, project)
 	require.NoError(t, failedErr)
 	require.NoError(t, failedTransport.Close())
-	require.ErrorContains(t, releaseFailed(), "injected tree stop failure")
+	require.ErrorContains(t, releaseFailed(), treeStopFailure)
 	require.True(t, process.IsProcessGoneErr(executor.CheckProcessRunning(failed.handle)))
 	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
 	failedIndex := slices.IndexFunc(project.GetProjectStatus().Debug.Executions, func(entry apiv2.ProjectDebugExecutionStatus) bool {
@@ -84,7 +90,7 @@ func TestProjectDebugReleasePreservesDescendantCleanupWarning(t *testing.T) {
 	require.GreaterOrEqual(t, failedIndex, 0, "a failed tree stop after root exit keeps the execution as a cleanup warning")
 	failedReady := project.GetProjectStatus().Debug.Executions[failedIndex].Conditions[0]
 	require.Equal(t, "DescendantCleanupUnconfirmed", failedReady.Reason)
-	require.Contains(t, failedReady.Message, "injected tree stop failure")
+	require.Contains(t, failedReady.Message, treeStopFailure)
 }
 
 // Verifies that acquisition waits behind stopping host/container providers without launching,
