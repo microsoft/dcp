@@ -70,6 +70,7 @@ const (
 	physicalContainerStateResolveRetry
 	physicalContainerStateRestarting
 	physicalContainerStateRunning
+	physicalContainerStateRuntimeStopped
 	physicalContainerStateStart
 	physicalContainerStateStartFailed
 	physicalContainerStateStarted
@@ -139,6 +140,8 @@ func (state physicalContainerState) String() string {
 		return "Restarting"
 	case physicalContainerStateRunning:
 		return "Running"
+	case physicalContainerStateRuntimeStopped:
+		return "RuntimeStopped"
 	case physicalContainerStateStart:
 		return "Start"
 	case physicalContainerStateStartFailed:
@@ -410,6 +413,10 @@ var physicalContainerProjections = physicalResourceProjectionTable[physicalConta
 		physicalContainerStateExited: {
 			phase: apiv2.PhysicalContainerPhaseExited, conditionStatus: metav1.ConditionFalse, conditionReason: apiv2.PhysicalContainerReasonRuntimeContainerExited,
 			message: "Runtime container has exited.",
+		},
+		physicalContainerStateRuntimeStopped: {
+			phase: apiv2.PhysicalContainerPhaseExited, conditionStatus: metav1.ConditionFalse, conditionReason: apiv2.PhysicalContainerReasonRuntimeContainerStopped,
+			message: "Runtime container exited after it was requested to stop.",
 		},
 		physicalContainerStateDead: {
 			phase: apiv2.PhysicalContainerPhaseExited, conditionStatus: metav1.ConditionFalse, conditionReason: apiv2.PhysicalContainerReasonRuntimeContainerDead,

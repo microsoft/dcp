@@ -381,9 +381,9 @@ func TestProjectDebugServingSetupTimeout(t *testing.T) {
 			executor.unconfirmed.Store(unconfirmed)
 			defer executor.unconfirmed.Store(false)
 			for attempt := 1; attempt <= 2; attempt++ {
-				connectCtx, cancelConnect := context.WithTimeout(ctx, time.Second)
-				connection, connectErr := connectDebugServing(connectCtx, config, project)
-				cancelConnect()
+				// The server reports the setup timeout itself, so the request is bounded only by the test context; a
+				// shorter client deadline could expire before the server launches the adapter on a slow machine.
+				connection, connectErr := connectDebugServing(ctx, config, project)
 				if connection != nil {
 					require.NoError(t, connection.Close())
 				}

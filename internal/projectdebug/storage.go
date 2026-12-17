@@ -446,6 +446,14 @@ func (storage *projectDebugStorage) serve(
 	defer cancel(nil)
 	stopServer := context.AfterFunc(storage.ctx, func() { cancel(fmt.Errorf("debug server is stopping")) })
 	defer stopServer()
+	// An admitted stream reserves the shared adapter it is about to join, such as a child of a session whose stream ends
+	// before the child acquires it.
+	unreserve := storage.runtime.reserve(project.NamespacedName(), project.GetUID())
+	defer func() {
+		if unreserveErr := unreserve(); unreserveErr != nil {
+			storage.runtime.log.Error(unreserveErr, "Failed to release debug adapter reservation")
+		}
+	}()
 	sessionID, idErr := randdata.MakeRandomString(16)
 	if idErr != nil {
 		responder.Error(idErr)
@@ -493,6 +501,9 @@ func (storage *projectDebugStorage) serve(
 	setupCtx, setupCancel := context.WithTimeout(ctx, project.GetDebugAdapterConnectionTimeout())
 	execution, transport, release, acquireErr := storage.runtime.acquire(setupCtx, project)
 	setupCancel()
+	if unreserveErr := unreserve(); unreserveErr != nil {
+		storage.runtime.log.Error(unreserveErr, "Failed to release debug adapter reservation")
+	}
 	if acquireErr != nil {
 		sessionErr = acquireErr
 		var statusErr *apierrors.StatusError

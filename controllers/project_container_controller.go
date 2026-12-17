@@ -560,9 +560,6 @@ func handleProjectContainerTerminal(
 				// remains the run's outcome.
 				change |= additionalReconciliationNeeded
 			} else {
-				if !data.sessionEndedAt.IsZero() && !exited {
-					data.stoppedAfterSession = true
-				}
 				// A terminal Project never leaves its container running; stop failures are retried and only logged so
 				// the outcome message is preserved.
 				if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
@@ -636,9 +633,14 @@ func (r *ProjectContainerReconciler) applyProjectContainerPhysicalStatus(
 	change |= setTimestamp(&resource.Status.CreatedAt, physical.Status.CreatedAt)
 	change |= setTimestamp(&resource.Status.StartedAt, physical.Status.StartedAt)
 	data.finishedAt = physical.Status.FinishedAt
+	data.exitCode = cloneInt32Pointer(physical.Status.ExitCode)
+	if ready := apimeta.FindStatusCondition(physical.Status.Conditions, string(apiv2.ConditionReady)); !data.sessionEndedAt.IsZero() &&
+		ready != nil && ready.Reason == string(apiv2.PhysicalContainerReasonRuntimeContainerStopped) {
+		data.stoppedAfterSession = true
+	}
 	// A container that DCP stopped after its run ended with its debug session exits because it was stopped.
-	if !data.stoppedAfterSession {
-		data.exitCode = cloneInt32Pointer(physical.Status.ExitCode)
+	if data.stoppedAfterSession {
+		data.exitCode = nil
 	}
 	if !reflect.DeepEqual(resource.Status.PortMappings, physical.Status.PortMappings) {
 		resource.Status.PortMappings = slices.Clone(physical.Status.PortMappings)
@@ -748,9 +750,6 @@ func (r *ProjectContainerReconciler) cleanupProjectPhysicalResources(
 		for i := range physicals.Items {
 			physical := &physicals.Items[i]
 			if physical.UID == data.physicalUID {
-				if !data.sessionEndedAt.IsZero() && physical.Status.Phase != apiv2.PhysicalContainerPhaseExited {
-					data.stoppedAfterSession = true
-				}
 				change |= r.applyProjectContainerPhysicalStatus(resource, data, physical)
 				if !data.terminal() {
 					if physical.DeletionTimestamp.IsZero() {

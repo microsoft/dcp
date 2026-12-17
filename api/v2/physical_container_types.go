@@ -133,6 +133,10 @@ const (
 	// PhysicalContainerReasonRuntimeContainerExited indicates that the runtime container has exited.
 	PhysicalContainerReasonRuntimeContainerExited ConditionReason = "RuntimeContainerExited"
 
+	// PhysicalContainerReasonRuntimeContainerStopped indicates that the runtime container exited after DCP began stopping
+	// it at the request of spec.stop.
+	PhysicalContainerReasonRuntimeContainerStopped ConditionReason = "RuntimeContainerStopped"
+
 	// PhysicalContainerReasonRuntimeContainerDead indicates that the runtime reports the container as dead.
 	PhysicalContainerReasonRuntimeContainerDead ConditionReason = "RuntimeContainerDead"
 

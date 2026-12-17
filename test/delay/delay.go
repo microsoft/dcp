@@ -145,22 +145,27 @@ func runMain(log logr.Logger) error {
 			(flags.dapStdio && flags.dapListen != 0) {
 			return fmt.Errorf("DAP mode cannot be combined with readiness output, inherited output pipes or another DAP mode")
 		}
+		// The listener is bound before children start, so a listen failure cannot leave them running.
+		var listener net.Listener
+		if flags.dapListen != 0 {
+			if flags.dapListen < 1 || flags.dapListen > 65535 {
+				return fmt.Errorf("the %s port must be between 1 and 65535", dapListenFlag)
+			}
+			var listenErr error
+			listener, listenErr = net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(flags.dapListen)))
+			if listenErr != nil {
+				return listenErr
+			}
+			defer func() { _ = listener.Close() }()
+		}
 		// Children start before the adapter serves DAP, so they are part of its process tree once it is ready.
 		if childErr := runChildrenAsNeeded(); childErr != nil {
 			return childErr
 		}
-		if flags.dapStdio {
-			return serveDAP(os.Stdin, os.Stdout)
+		if listener != nil {
+			return serveDAPListener(listener)
 		}
-		if flags.dapListen < 1 || flags.dapListen > 65535 {
-			return fmt.Errorf("the %s port must be between 1 and 65535", dapListenFlag)
-		}
-		listener, listenErr := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(flags.dapListen)))
-		if listenErr != nil {
-			return listenErr
-		}
-		defer func() { _ = listener.Close() }()
-		return serveDAPListener(listener)
+		return serveDAP(os.Stdin, os.Stdout)
 	}
 	if flags.echoStdio {
 		if flags.childSpec != "" || flags.reportReady || flags.readyFile != "" || flags.stderrBytes != 0 {

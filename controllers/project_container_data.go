@@ -26,8 +26,8 @@ type projectContainerData struct {
 	adapterAddress string
 	// sessionEndedAt records when the run ended with the only debug session of a tcp-connect container.
 	sessionEndedAt time.Time
-	// stoppedAfterSession records that DCP stopped the container after its run ended with its only debug session, so the
-	// container's exit code is not the run's outcome.
+	// stoppedAfterSession records that the PhysicalContainer reported stopping the container at DCP's request after the
+	// run ended with its only debug session, an outcome that the container's later removal does not change.
 	stoppedAfterSession bool
 }
 

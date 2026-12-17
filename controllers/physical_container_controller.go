@@ -84,6 +84,7 @@ var (
 		physicalContainerStateRemoving:               handlePhysicalContainerRemoving,
 		physicalContainerStateExited:                 handlePhysicalContainerTerminal,
 		physicalContainerStateDead:                   handlePhysicalContainerTerminal,
+		physicalContainerStateRuntimeStopped:         handlePhysicalContainerTerminal,
 		physicalContainerStateUnknown:                handlePhysicalContainerUnknown,
 		physicalContainerStateMissing:                handlePhysicalContainerMissing,
 		physicalContainerStateInspectFailed:          handlePhysicalContainerUnknown,
@@ -573,8 +574,12 @@ func handlePhysicalContainerStopping(
 	}
 
 	change := r.applyInspectedPhysicalContainerStatus(container, data, stoppedContainer, log)
-	if data.state == physicalContainerStateNotStarted {
+	switch data.state {
+	case physicalContainerStateNotStarted:
 		data.state = physicalContainerStateStopped
+	case physicalContainerStateExited:
+		// A container that exits once stopping began is attributed to the stop, even if it was already exiting on its own.
+		data.state = physicalContainerStateRuntimeStopped
 	}
 	return connectionChange | change | additionalReconciliationNeeded
 }

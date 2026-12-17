@@ -23,6 +23,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apiserver/pkg/registry/rest"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
@@ -293,6 +294,49 @@ func TestProjectDebugAcquireDoesNotJoinExitedSharedAdapter(t *testing.T) {
 		require.ErrorContains(test, acquireErr, "status storage is not initialized",
 			"the session must launch a new adapter instead of joining the exited one")
 	})
+}
+
+// Verifies that reserve keeps an untracked shared host adapter running for an admitted stream when the last acquired
+// stream ends first, that the stream then joins the same adapter, and that the adapter is stopped by the final release
+// of its last stream or of an unused reservation.
+func TestProjectDebugReservationKeepsSharedAdapterForAdmittedStream(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, 0)
+	defer cancel()
+	apiClient, writer := startProjectDebugStatusServer(t, ctx)
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnectShared, "listen")
+	executor := newAdapterServingExecutor(ctx)
+	t.Cleanup(executor.Dispose)
+	debugRuntime := newProjectDebugRuntime(ctx, executor, writer, logr.Discard())
+	// The Project does not track the adapter yet, so no idle adapter may be retained.
+	debugRuntime.adapterRetainable = func(types.NamespacedName, types.UID, string) bool { return false }
+
+	parent, parentTransport, releaseParent, parentErr := debugRuntime.acquire(ctx, project)
+	require.NoError(t, parentErr)
+	unreserveChild := debugRuntime.reserve(project.NamespacedName(), project.GetUID())
+	require.NoError(t, parentTransport.Close())
+	require.NoError(t, releaseParent())
+	require.NoError(t, executor.CheckProcessRunning(parent.handle), "the reservation keeps the adapter running")
+	child, childTransport, releaseChild, childErr := debugRuntime.acquire(ctx, project)
+	require.NoError(t, childErr)
+	require.Equal(t, parent.status.ID, child.status.ID, "the admitted stream joins the adapter it reserved")
+	require.NoError(t, unreserveChild())
+	require.NoError(t, executor.CheckProcessRunning(child.handle))
+	require.NoError(t, childTransport.Close())
+	require.NoError(t, releaseChild())
+	require.True(t, process.IsProcessGoneErr(executor.CheckProcessRunning(child.handle)))
+
+	next, nextTransport, releaseNext, nextErr := debugRuntime.acquire(ctx, project)
+	require.NoError(t, nextErr)
+	require.NotEqual(t, parent.status.ID, next.status.ID)
+	unreserveUnused := debugRuntime.reserve(project.NamespacedName(), project.GetUID())
+	require.NoError(t, nextTransport.Close())
+	require.NoError(t, releaseNext())
+	require.NoError(t, executor.CheckProcessRunning(next.handle))
+	require.NoError(t, unreserveUnused())
+	require.True(t, process.IsProcessGoneErr(executor.CheckProcessRunning(next.handle)),
+		"an unused reservation makes the final release decision")
+	require.NoError(t, unreserveUnused(), "a reservation is released once")
 }
 
 // Verifies that acquire settles an idle shared host provider whose execution has already exited before its release,

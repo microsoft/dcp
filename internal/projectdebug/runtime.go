@@ -82,9 +82,12 @@ type projectDebugProvider struct {
 	shared bool
 	ready  chan struct{}
 	// stopped closes once the provider is stopped or fenced, so waiting acquisitions re-evaluate it.
-	stopped   chan struct{}
-	stopOnce  sync.Once
-	refs      int
+	stopped  chan struct{}
+	stopOnce sync.Once
+	refs     int
+	// reserved counts admitted streams that have not acquired the provider yet; they keep a running provider from
+	// being stopped by final release.
+	reserved  int
 	stopping  bool
 	fenced    bool
 	execution *projectDebugExecution
@@ -1109,12 +1112,45 @@ func (runtime *projectDebugRuntime) acquire(
 	}
 }
 
+// reserve keeps the Project's current shared provider running for an admitted stream until the returned function is
+// called, after the stream's acquisition, so a child stream does not lose its parent's adapter when the parent stream
+// ends first. Releasing the last reservation of an unused provider makes the final release decision. Only the first
+// call of the returned function releases the reservation and reports its error.
+func (runtime *projectDebugRuntime) reserve(name types.NamespacedName, uid types.UID) func() error {
+	runtime.mu.Lock()
+	provider := runtime.providers[uid]
+	if provider == nil || !provider.shared || provider.stopping || provider.fenced {
+		runtime.mu.Unlock()
+		return func() error { return nil }
+	}
+	provider.reserved++
+	runtime.mu.Unlock()
+	var once sync.Once
+	return func() error {
+		var releaseErr error
+		once.Do(func() {
+			runtime.mu.Lock()
+			provider.reserved--
+			if provider.reserved != 0 || provider.refs != 0 || provider.stopping {
+				runtime.mu.Unlock()
+				return
+			}
+			provider.refs++
+			runtime.mu.Unlock()
+			releaseErr = runtime.release(name, uid, provider)
+		})
+		return releaseErr
+	}
+}
+
 func (runtime *projectDebugRuntime) release(name types.NamespacedName, uid types.UID, provider *projectDebugProvider) error {
 	// The Project is observed before taking the lock, so no storage read happens while holding it. A ready provider's
-	// execution does not change.
-	retainable := true
+	// execution does not change. A provider that is not ready yet is not retainable, even if its launch completes before
+	// the lock is taken, because its Project was not checked.
+	retainable := false
 	select {
 	case <-provider.ready:
+		retainable = true
 		if provider.err == nil && provider.execution.containerID == "" && runtime.adapterRetainable != nil {
 			provider.execution.statusMu.Lock()
 			executionID := provider.execution.status.ID
@@ -1129,10 +1165,11 @@ func (runtime *projectDebugRuntime) release(name types.NamespacedName, uid types
 		runtime.mu.Unlock()
 		return nil
 	}
-	if provider.retained() && retainable {
+	if provider.retained() && (retainable || provider.reserved != 0) {
 		// A shared host adapter that its Project tracks outlives its streams so clients can reconnect to it; it stays
 		// available until it exits on its own or its Project terminates it on stop or deletion. DCP does not stop a
-		// container adapter when its last stream ends, so the adapter stays tracked until it exits on its own.
+		// container adapter when its last stream ends, so the adapter stays tracked until it exits on its own. A
+		// reserved adapter is kept for the admitted stream about to join it, which decides its retention on release.
 		initial := provider.initial
 		provider.initial = nil
 		runtime.mu.Unlock()

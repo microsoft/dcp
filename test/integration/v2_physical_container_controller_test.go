@@ -2232,7 +2232,8 @@ func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T)
 	}
 }
 
-// Verifies that PhysicalContainer stops its runtime container when requested.
+// Verifies that PhysicalContainer stops its runtime container when requested and reports that the container exited
+// because it was stopped.
 func TestV2PhysicalContainerControllerStopsContainer(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -2265,10 +2266,11 @@ func TestV2PhysicalContainerControllerStopsContainer(t *testing.T) {
 	updatedContainer = waitPhysicalContainerPhase(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerPhaseExited)
 	require.Equal(t, containerID, updatedContainer.Status.ContainerID)
 	require.Equal(t, string(containers.ContainerStatusExited), updatedContainer.Status.RuntimeStatus)
-	requireReadyCondition(t, updatedContainer.Status.Conditions, metav1.ConditionFalse, "RuntimeContainerExited")
+	requireReadyCondition(t, updatedContainer.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonRuntimeContainerStopped)
 }
 
-// Verifies that PhysicalContainer observes runtime start, exit, and removal events.
+// Verifies that PhysicalContainer observes runtime start, exit, and removal events, reporting a container that exits
+// without a stop request as exited rather than stopped.
 func TestV2PhysicalContainerControllerTracksRuntimeContainerEvents(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -2300,6 +2302,7 @@ func TestV2PhysicalContainerControllerTracksRuntimeContainerEvents(t *testing.T)
 	updatedContainer = waitPhysicalContainerPhase(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerPhaseExited)
 	require.Equal(t, containerID, updatedContainer.Status.ContainerID)
 	require.Equal(t, string(containers.ContainerStatusExited), updatedContainer.Status.RuntimeStatus)
+	requireReadyCondition(t, updatedContainer.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonRuntimeContainerExited)
 }
 
 func waitCreateContainerCallCount(t *testing.T, ctx context.Context, name string, expected int) {
