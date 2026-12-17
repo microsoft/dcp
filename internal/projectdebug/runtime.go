@@ -55,10 +55,10 @@ type projectDebugRuntime struct {
 	// background tracks goroutines that can outlive the debug request that started them, such as the completion
 	// observation of a retained adapter, so shutdown can wait for them before disposing the executor.
 	background sync.WaitGroup
-	// projectEnding reports whether stop or deletion of a Project was requested, or the Project is gone; nil reports
-	// neither. An idle shared host adapter of an ending Project is stopped rather than retained, because no new stream
-	// can use it.
-	projectEnding func(name types.NamespacedName, uid types.UID) bool
+	// adapterRetainable reports whether an idle shared host adapter may outlive its last stream; nil permits it. An
+	// adapter that its Project does not track for termination, or whose Project is ending, is stopped instead, because
+	// nothing else would stop it or no new stream can use it.
+	adapterRetainable func(name types.NamespacedName, uid types.UID, executionID string) bool
 }
 
 // containerAdapterRuntime starts a prepared container attached to its primary adapter or execs additional adapters.
@@ -208,6 +208,8 @@ func (execution *projectDebugExecution) stopExecution() error {
 	if process.IsProcessGoneErr(stopErr) && !errors.Is(stopErr, process.ErrIncompleteProcessTree) {
 		stopErr = nil
 	}
+	// Like PhysicalProcess, any failed tree stop leaves descendant cleanup unconfirmed, even once the root has exited.
+	treeStopErr := stopErr
 	execution.cancel()
 	select {
 	case <-execution.done:
@@ -229,10 +231,10 @@ func (execution *projectDebugExecution) stopExecution() error {
 		if publishCompletion {
 			execution.status.FinishedAt = metav1.NowMicro()
 		}
-		if errors.Is(stopErr, process.ErrIncompleteProcessTree) {
+		if treeStopErr != nil {
 			execution.status.Phase = apiv2.ProjectDebugPhaseExited
 			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition(string(apiv2.PhysicalProcessReasonDescendantCleanupUnconfirmed),
-				fmt.Sprintf("The adapter root exited, but descendant cleanup could not be confirmed: %v", stopErr),
+				fmt.Sprintf("The adapter root exited, but descendant cleanup could not be confirmed: %v", treeStopErr),
 				false, execution.generation))
 			publishCompletion = true
 		}
@@ -1108,19 +1110,29 @@ func (runtime *projectDebugRuntime) acquire(
 }
 
 func (runtime *projectDebugRuntime) release(name types.NamespacedName, uid types.UID, provider *projectDebugProvider) error {
-	// The Project is observed before taking the lock, so no storage read happens while holding it.
-	ending := runtime.projectEnding != nil && runtime.projectEnding(name, uid)
+	// The Project is observed before taking the lock, so no storage read happens while holding it. A ready provider's
+	// execution does not change.
+	retainable := true
+	select {
+	case <-provider.ready:
+		if provider.err == nil && provider.execution.containerID == "" && runtime.adapterRetainable != nil {
+			provider.execution.statusMu.Lock()
+			executionID := provider.execution.status.ID
+			provider.execution.statusMu.Unlock()
+			retainable = runtime.adapterRetainable(name, uid, executionID)
+		}
+	default:
+	}
 	runtime.mu.Lock()
 	provider.refs--
 	if provider.refs != 0 {
 		runtime.mu.Unlock()
 		return nil
 	}
-	if provider.retained() && !(ending && provider.execution.containerID == "") {
-		// A shared host adapter outlives its streams so clients can reconnect to it; it stays available until it exits on
-		// its own or its Project terminates it on stop or deletion, and once stop or deletion is requested its last stream
-		// stops it instead. DCP does not stop a container adapter when its last stream ends, so the adapter stays tracked
-		// until it exits on its own.
+	if provider.retained() && retainable {
+		// A shared host adapter that its Project tracks outlives its streams so clients can reconnect to it; it stays
+		// available until it exits on its own or its Project terminates it on stop or deletion. DCP does not stop a
+		// container adapter when its last stream ends, so the adapter stays tracked until it exits on its own.
 		initial := provider.initial
 		provider.initial = nil
 		runtime.mu.Unlock()

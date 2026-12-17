@@ -64,6 +64,8 @@ type adapterServingExecutor struct {
 	exitGates      map[process.Pid_t]func()
 	unconfirmed    atomic.Bool
 	incompleteTree atomic.Bool
+	// failTreeStop makes a tree stop report a failure other than an incomplete tree after the root has exited.
+	failTreeStop atomic.Bool
 	// gateExitCallbacks holds each adapter's exit callback until StopProcess is called for it, modeling an exit callback
 	// that runs only after DCP has requested the adapter's termination. Like OSExecutor, the held callback reports the
 	// cancellation of the adapter's context together with its exit code.
@@ -144,6 +146,9 @@ func TestProjectDebugServingDisconnectsSlowClient(t *testing.T) {
 			connection, connectErr := connectDebugServing(ctx, config, project)
 			require.NoError(t, connectErr)
 			defer connection.Close()
+			if mode == apiv2.DebugAdapterModeTCPConnectShared {
+				trackSharedDebugAdapter(t, ctx, apiClient, project)
+			}
 			stopCancellation := context.AfterFunc(ctx, func() { _ = connection.Close() })
 			defer stopCancellation()
 			deadline, hasDeadline := ctx.Deadline()
@@ -456,6 +461,7 @@ func TestProjectDebugServingConcurrentProviderAcquisition(t *testing.T) {
 		}
 	}
 	require.Len(t, executor.FindAll([]string{"test-adapter"}, "", nil), 1)
+	trackSharedDebugAdapter(t, ctx, apiClient, project)
 	for _, connection := range connections {
 		exchangeDebugBytes(t, ctx, connection)
 		closeDebugServing(t, connection)
@@ -499,8 +505,9 @@ func TestProjectDebugServingConcurrentProviderAcquisition(t *testing.T) {
 }
 
 // Verifies that Project stop terminates active adapter sessions and processes independently of application status,
-// without waiting for the client to close its WebSocket, including a tcp-connect-shared adapter, which its last stream
-// stops rather than retains once stop is requested; on Windows, adapters stop through the dcp stop-process-tree subcommand.
+// without waiting for the client to close its WebSocket, including a tracked tcp-connect-shared adapter, which its last
+// stream stops rather than retains once stop is requested; on Windows, adapters stop through the dcp stop-process-tree
+// subcommand.
 func TestProjectDebugServingParentStop(t *testing.T) {
 	for _, testCase := range []struct {
 		mode    apiv2.DebugAdapterMode
@@ -518,6 +525,9 @@ func TestProjectDebugServingParentStop(t *testing.T) {
 			require.NoError(t, connectErr)
 			defer connection.Close()
 			exchangeDebugBytes(t, ctx, connection)
+			if testCase.mode == apiv2.DebugAdapterModeTCPConnectShared {
+				trackSharedDebugAdapter(t, ctx, apiClient, project)
+			}
 			require.NoError(t, apiClient.Patch(ctx, project, ctrlclient.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
 			_, _, readErr := connection.ReadMessage()
 			require.Error(t, readErr)
@@ -547,6 +557,40 @@ func TestProjectDebugServingParentStop(t *testing.T) {
 				stops := executor.FindAll([]string{dcpPath, "stop-process-tree", "--pid", strconv.FormatInt(int64(executions[0].PID), 10)}, "", nil)
 				require.Len(t, stops, 1, "Windows adapters stop through the out-of-process tree stop")
 			}
+		})
+	}
+}
+
+// Verifies that the last stream of a tcp-connect-shared adapter stops it rather than retaining it when its Project does
+// not track it for termination, or when the Project's namespace is terminating, because nothing else would stop it.
+func TestProjectDebugServingStopsUnownedSharedAdapter(t *testing.T) {
+	for _, scenario := range []string{"untracked", "namespace-terminating"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := testutil.GetTestContext(t, time.Minute)
+			defer cancel()
+			apiClient, config, executor := startDebugServingTest(t, ctx)
+			project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnectShared, "listen")
+			connection, connectErr := connectDebugServing(ctx, config, project)
+			require.NoError(t, connectErr)
+			defer connection.Close()
+			exchangeDebugBytes(t, ctx, connection)
+			if scenario == "untracked" {
+				closeDebugServing(t, connection)
+			} else {
+				trackSharedDebugAdapter(t, ctx, apiClient, project)
+				namespace := &apiv2.Namespace{}
+				require.NoError(t, apiClient.Get(ctx, types.NamespacedName{Name: project.Namespace}, namespace))
+				namespace.Status.Phase = apiv2.NamespacePhaseTerminating
+				require.NoError(t, apiClient.Status().Update(ctx, namespace))
+				_, _, readErr := connection.ReadMessage()
+				require.Error(t, readErr)
+			}
+			executions := executor.FindAll([]string{"test-adapter"}, "", nil)
+			require.Len(t, executions, 1)
+			handle := process.NewHandle(executions[0].PID, executions[0].StartedAt)
+			require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(context.Context) (bool, error) {
+				return process.IsProcessGoneErr(executor.CheckProcessRunning(handle)), nil
+			}))
 		})
 	}
 }
@@ -964,6 +1008,9 @@ func (executor *adapterServingExecutor) StopProcess(ctx context.Context, handle 
 	if executor.incompleteTree.Load() {
 		stopErr = errors.Join(stopErr, process.ErrIncompleteProcessTree)
 	}
+	if executor.failTreeStop.Load() {
+		stopErr = errors.Join(stopErr, errors.New("injected tree stop failure"))
+	}
 	if executor.unconfirmed.Load() {
 		return errors.Join(stopErr, errors.New("injected adapter cleanup uncertainty"))
 	}
@@ -1052,6 +1099,7 @@ func startDebugServingTest(t *testing.T, ctx context.Context, containerRuntime .
 		gvr := writer.prototype.GetGroupVersionResource()
 		parentProvider := config.ExtraConfig.APIs[gvr]
 		namespaceProvider := config.ExtraConfig.APIs[(&apiv2.Namespace{}).GetGroupVersionResource()]
+		physicalProcessProvider := config.ExtraConfig.APIs[(&apiv2.PhysicalProcess{}).GetGroupVersionResource()]
 		gvr.Resource += "/" + apiv2.DebugSubresourceName
 		config.ExtraConfig.APIs[gvr] = func(scheme *runtime.Scheme, getter generic.RESTOptionsGetter) (rest.Storage, error) {
 			parent, parentErr := parentProvider(scheme, getter)
@@ -1062,7 +1110,12 @@ func startDebugServingTest(t *testing.T, ctx context.Context, containerRuntime .
 			if namespaceErr != nil {
 				return nil, namespaceErr
 			}
-			storage := newProjectDebugStorage(ctx, parent.(rest.StandardStorage), namespaces.(rest.Getter), writer, executor, logr.Discard())
+			physicalProcesses, physicalProcessErr := physicalProcessProvider(scheme, getter)
+			if physicalProcessErr != nil {
+				return nil, physicalProcessErr
+			}
+			storage := newProjectDebugStorage(ctx, parent.(rest.StandardStorage), namespaces.(rest.Getter), physicalProcesses.(rest.Getter),
+				writer, executor, logr.Discard())
 			// This fixture authenticates with an explicitly configured test bearer token.
 			storage.secureTokenConfigured, storage.debugSessionToken = true, ""
 			if len(containerRuntime) != 0 {
@@ -1174,6 +1227,29 @@ func createDebugServingProject(t *testing.T, ctx context.Context, apiClient ctrl
 	project.Status.ProjectCommonStatus = readyDebugServingStatus(project.Generation)
 	require.NoError(t, apiClient.Status().Update(ctx, project))
 	return project
+}
+
+// trackSharedDebugAdapter creates the PhysicalProcess through which ProjectProcess reconciliation tracks the Project's
+// running shared adapter for termination, which permits the API server to retain the adapter between streams.
+func trackSharedDebugAdapter(t *testing.T, ctx context.Context, apiClient ctrlclient.Client, project *apiv2.ProjectProcess) {
+	t.Helper()
+	var execution apiv2.ProjectDebugExecutionStatus
+	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
+		current := &apiv2.ProjectProcess{}
+		if getErr := apiClient.Get(pollCtx, project.NamespacedName(), current); getErr != nil {
+			return false, getErr
+		}
+		if current.Status.Debug == nil || len(current.Status.Debug.Executions) != 1 {
+			return false, nil
+		}
+		execution = current.Status.Debug.Executions[0]
+		return execution.Phase == apiv2.ProjectDebugPhaseRunning && execution.PID != nil, nil
+	}))
+	tracker := &apiv2.PhysicalProcess{
+		ObjectMeta: metav1.ObjectMeta{Name: apiv2.DebugAdapterPhysicalProcessName(project.UID, execution.ID), Namespace: project.Namespace},
+		Spec:       apiv2.PhysicalProcessSpec{PID: execution.PID, IdentityTimestamp: execution.IdentityTimestamp},
+	}
+	require.NoError(t, apiClient.Create(ctx, tracker))
 }
 
 func createDebugServingContainerProject(t *testing.T, ctx context.Context, apiClient ctrlclient.Client, mode apiv2.DebugAdapterMode, command string) *apiv2.ProjectContainer {
@@ -1386,6 +1462,7 @@ func TestProjectDebugServingSharedConnectionEOFBoundsDrain(t *testing.T) {
 	defer second.Close()
 	exchangeDebugBytes(t, ctx, first)
 	exchangeDebugBytes(t, ctx, second)
+	trackSharedDebugAdapter(t, ctx, apiClient, project)
 	secured, securedOK := first.UnderlyingConn().(*tls.Conn)
 	require.True(t, securedOK)
 	socket, socketOK := secured.NetConn().(*net.TCPConn)
@@ -1478,6 +1555,9 @@ func TestProjectDebugServingTransportsAndSharing(t *testing.T) {
 			require.NoError(t, secondErr)
 			defer second.Close()
 			require.Len(t, executor.FindAll([]string{"test-adapter"}, "", nil), testCase.executions)
+			if testCase.mode == apiv2.DebugAdapterModeTCPConnectShared {
+				trackSharedDebugAdapter(t, ctx, apiClient, project)
+			}
 			exchangeDebugBytes(t, ctx, first)
 			exchangeDebugBytes(t, ctx, second)
 			closeDebugServing(t, first)

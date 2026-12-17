@@ -44,6 +44,7 @@ func startProjectDebugStatusServer(
 		WithResourceMemoryStorage(&apiv2.ProjectProcess{}, "data").
 		WithResourceMemoryStorage(&apiv2.ProjectContainer{}, "data").
 		WithResourceMemoryStorage(&apiv2.Namespace{}, "data").
+		WithResourceMemoryStorage(&apiv2.PhysicalProcess{}, "data").
 		WithOpenAPIDefinitions("debug-status-test", "1", openapi.GetOpenAPIDefinitions).
 		WithBearerToken("debug-status-test-token")
 	for _, additional := range apiv2.AdditionalTypes {
@@ -63,6 +64,11 @@ func startProjectDebugStatusServer(
 		sets.NewString("watch"), sets.NewString(apiv2.DebugSubresourceName))
 	require.NoError(t, apiv2.RegisterProjectDebugOptionsConversions(config.ExtraConfig.Scheme))
 	config.ExtraConfig.ParameterCodec = runtime.NewParameterCodec(config.ExtraConfig.Scheme)
+	// PhysicalProcess is registered for the adapter trackers that permit idle shared adapters to be retained.
+	physicalProcessGVR := (&apiv2.PhysicalProcess{}).GetGroupVersionResource()
+	config.GenericConfig.OpenAPIConfig.IgnorePrefixes = append(config.GenericConfig.OpenAPIConfig.IgnorePrefixes,
+		"/apis/"+apiv2.GroupVersion.String()+"/"+physicalProcessGVR.Resource+"/"+apiv2.LogSubresourceName)
+	apiv2.ResourceLogStreamers.Store(physicalProcessGVR, v2resourcelogs.NewLogStreamer(testutil.NewLogForTesting(t.Name())))
 	writers := []*projectDebugStatusWriter{{prototype: &apiv2.ProjectProcess{}}, {prototype: &apiv2.ProjectContainer{}}}
 	for _, writer := range writers {
 		gvr := writer.prototype.GetGroupVersionResource()

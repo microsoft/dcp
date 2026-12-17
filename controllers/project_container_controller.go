@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -482,7 +483,8 @@ func failOnPrimaryAdapterFailure(resource *apiv2.ProjectContainer, data *project
 
 // endOnSingleDebugSessionEnd ends the run of a tcp-connect container once its only debug session has ended. The
 // container's primary adapter publishes its only adapter port, so no further session can run and the terminal handler
-// stops the container. A stop requested before the run ended reports Stopped however the session ended.
+// stops the container unless its adapter exits on its own. A stop requested before the run ended reports Stopped however
+// the session ended.
 func endOnSingleDebugSessionEnd(resource *apiv2.ProjectContainer, data *projectContainerData) bool {
 	if resource.Spec.Stop || resource.Spec.DebugAdapter == nil || resource.Spec.DebugAdapter.EffectiveMode() != apiv2.DebugAdapterModeTCPConnect ||
 		resource.Status.Debug == nil || projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) ||
@@ -490,7 +492,7 @@ func endOnSingleDebugSessionEnd(resource *apiv2.ProjectContainer, data *projectC
 		return false
 	}
 	data.state, data.reason, data.message = projectStateExited, apiv2.ProjectReasonCompleted, "The debug session has ended."
-	data.debugSessionEnded = true
+	data.sessionEndedAt = time.Now()
 	return true
 }
 
@@ -552,10 +554,20 @@ func handleProjectContainerTerminal(
 		} else {
 			// Completion observed after failure is reported; the lookup copy keeps the failure diagnosis intact.
 			data.finishedAt, data.exitCode = lookupData.finishedAt, lookupData.exitCode
-			// A terminal Project never leaves its container running; stop failures are retried and only logged so
-			// the outcome message is preserved.
-			if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
+			exited := physical.Status.Phase == apiv2.PhysicalContainerPhaseExited
+			if !data.sessionEndedAt.IsZero() && !exited && time.Since(data.sessionEndedAt) < apiv2.ProjectDebugShutdownGrace {
+				// An adapter that ends with its session gets the shutdown grace to exit on its own, so its exit code
+				// remains the run's outcome.
 				change |= additionalReconciliationNeeded
+			} else {
+				if !data.sessionEndedAt.IsZero() && !exited {
+					data.stoppedAfterSession = true
+				}
+				// A terminal Project never leaves its container running; stop failures are retried and only logged so
+				// the outcome message is preserved.
+				if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
+					change |= additionalReconciliationNeeded
+				}
 			}
 		}
 	}
@@ -624,8 +636,8 @@ func (r *ProjectContainerReconciler) applyProjectContainerPhysicalStatus(
 	change |= setTimestamp(&resource.Status.CreatedAt, physical.Status.CreatedAt)
 	change |= setTimestamp(&resource.Status.StartedAt, physical.Status.StartedAt)
 	data.finishedAt = physical.Status.FinishedAt
-	// A run ended by its debug session reports no exit code, because the container exits when it is stopped.
-	if !data.debugSessionEnded {
+	// A container that DCP stopped after its run ended with its debug session exits because it was stopped.
+	if !data.stoppedAfterSession {
 		data.exitCode = cloneInt32Pointer(physical.Status.ExitCode)
 	}
 	if !reflect.DeepEqual(resource.Status.PortMappings, physical.Status.PortMappings) {
@@ -736,6 +748,9 @@ func (r *ProjectContainerReconciler) cleanupProjectPhysicalResources(
 		for i := range physicals.Items {
 			physical := &physicals.Items[i]
 			if physical.UID == data.physicalUID {
+				if !data.sessionEndedAt.IsZero() && physical.Status.Phase != apiv2.PhysicalContainerPhaseExited {
+					data.stoppedAfterSession = true
+				}
 				change |= r.applyProjectContainerPhysicalStatus(resource, data, physical)
 				if !data.terminal() {
 					if physical.DeletionTimestamp.IsZero() {

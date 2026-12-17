@@ -593,7 +593,7 @@ type ProjectCommonStatus struct {
 	FinishedAt metav1.MicroTime `json:"finishedAt,omitempty"`
 	// ExitCode is the exit code of the container's primary adapter process, when available. It is not set for
 	// ProjectProcess runs, whose adapter-launched applications DCP does not own, or for a container tcp-connect run
-	// ended by its only debug session, whose container exits only when DCP stops it.
+	// whose adapter DCP stopped because it did not exit on its own after its only debug session ended.
 	ExitCode *int32 `json:"exitCode,omitempty"`
 	// RuntimeLogs describes capture owned by the physical container, whose primary process is the adapter (see
 	// debugAdapter.captureOutput). A ProjectProcess owns no physical execution and reports no runtime capture.

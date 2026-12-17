@@ -401,7 +401,8 @@ func TestV2ProjectContainerTCPAdapterWithRealOrchestrator(t *testing.T) {
 
 // Verifies through each enabled real runtime that a container tcp-connect adapter serves only one debug session: a second
 // session is rejected while the first is running and after it ended, and the end of the first session ends the run as
-// Completed without an exit code and stops the container.
+// Completed. An adapter that keeps running is stopped after the shutdown grace and the run reports no exit code, while an
+// adapter that exits on its own when its session ends reports its own exit code, including during deletion.
 func TestV2ProjectContainerTCPConnectSingleSessionWithRealOrchestrator(t *testing.T) {
 	t.Parallel()
 	testCtx, testCancel := testutil.GetTestContext(t, 3*time.Minute)
@@ -416,80 +417,98 @@ func TestV2ProjectContainerTCPConnectSingleSessionWithRealOrchestrator(t *testin
 		require.NoError(t, startupErr)
 		defer environment.ProcessExecutor.Dispose()
 		defer shutdownAdvancedTestEnvironment(t, ctx, cancel, server)
-		namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: containertest.UniqueName(t, "project-tcp-single-namespace")}}
-		require.NoError(t, server.Client.Create(ctx, namespace))
 		var labels []commonapi.Label
 		for name, value := range tracker.MapLabels() {
 			labels = append(labels, commonapi.Label{Key: name, Value: value})
 		}
 
-		// Busybox nc with a repeated -l keeps listening after its session ends, so only DCP can end the run.
-		project := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
-			Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{
-				Image: &apiv2.PhysicalContainerImageConfig{Image: "busybox:latest"}, Labels: labels,
-			}},
-				DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Mode: apiv2.DebugAdapterModeTCPConnect,
-					Args: []string{"nc", "-ll", "-p", "{{port}}", "-e", "cat"}}},
-			}}
-		require.NoError(t, server.Client.Create(ctx, project))
-		require.NoError(t, tracker.TrackContainer("project-"+string(project.UID)))
-		waitProjectPhase(t, ctx, server.Client, project, apiv2.ProjectPhaseReady)
+		for _, scenario := range []struct {
+			name string
+			// listen is the busybox nc listen option: a repeated -l keeps listening after its session ends, so only DCP
+			// can end the run, while a single -l exits when its session ends.
+			listen  string
+			ownExit bool
+		}{
+			{name: "stopped", listen: "-ll"},
+			{name: "own-exit", listen: "-l", ownExit: true},
+		} {
+			t.Run(scenario.name, func(t *testing.T) {
+				namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: containertest.UniqueName(t, "project-tcp-single-namespace")}}
+				require.NoError(t, server.Client.Create(ctx, namespace))
+				project := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
+					Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{
+						Image: &apiv2.PhysicalContainerImageConfig{Image: "busybox:latest"}, Labels: labels,
+					}},
+						DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Mode: apiv2.DebugAdapterModeTCPConnect,
+							Args: []string{"nc", scenario.listen, "-p", "{{port}}", "-e", "cat"}}},
+					}}
+				require.NoError(t, server.Client.Create(ctx, project))
+				require.NoError(t, tracker.TrackContainer("project-"+string(project.UID)))
+				waitProjectPhase(t, ctx, server.Client, project, apiv2.ProjectPhaseReady)
 
-		requireRejected := func() {
-			connection, connectErr := connectProjectDebug(t, ctx, server.ClientConfig, project)
-			if connection != nil {
-				_ = connection.Close()
-			}
-			require.ErrorContains(t, connectErr, "a container tcp-connect debug adapter supports only one debug session")
-		}
-		primary, primaryErr := connectProjectDebug(t, ctx, server.ClientConfig, project)
-		require.NoError(t, primaryErr)
-		defer primary.Close()
-		sendProjectProtocolRequest(t, primary, `{"seq":41,"type":"request","command":"initialize","arguments":{"session":0}}`)
-		echo := readProjectDebugMessage(t, primary)
-		require.JSONEq(t, `{"session":0}`, string(echo["arguments"]))
-		requireRejected()
+				requireRejected := func() {
+					connection, connectErr := connectProjectDebug(t, ctx, server.ClientConfig, project)
+					if connection != nil {
+						_ = connection.Close()
+					}
+					require.ErrorContains(t, connectErr, "a container tcp-connect debug adapter supports only one debug session")
+				}
+				primary, primaryErr := connectProjectDebug(t, ctx, server.ClientConfig, project)
+				require.NoError(t, primaryErr)
+				defer primary.Close()
+				sendProjectProtocolRequest(t, primary, `{"seq":41,"type":"request","command":"initialize","arguments":{"session":0}}`)
+				echo := readProjectDebugMessage(t, primary)
+				require.JSONEq(t, `{"session":0}`, string(echo["arguments"]))
+				requireRejected()
 
-		require.NoError(t, primary.Close())
-		exited := waitProjectPhase(t, ctx, server.Client, project, apiv2.ProjectPhaseExited)
-		requireReadyCondition(t, exited.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonCompleted)
-		requireRejected()
-		physical := &apiv2.PhysicalContainer{}
-		require.NoError(t, server.Client.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: exited.Status.PhysicalContainerRef}, physical))
-		stopped := waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
-			return current.Spec.Stop && current.Status.Phase == apiv2.PhysicalContainerPhaseExited, nil
-		})
-		require.NotNil(t, stopped.Status.ExitCode)
-		final := waitObjectAssumesStateEx(t, ctx, server.Client, project.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
-			return !current.Status.FinishedAt.IsZero(), nil
-		})
-		require.Equal(t, apiv2.ProjectPhaseExited, final.Status.Phase)
-		require.Nil(t, final.Status.ExitCode, "the exit code of the container stopped by DCP is not the run's outcome")
-		require.Len(t, final.Status.Debug.Executions, 1)
-		require.True(t, final.Status.Debug.Executions[0].Primary)
+				require.NoError(t, primary.Close())
+				exited := waitProjectPhase(t, ctx, server.Client, project, apiv2.ProjectPhaseExited)
+				requireReadyCondition(t, exited.Status.Conditions, metav1.ConditionFalse, apiv2.ProjectReasonCompleted)
+				requireRejected()
+				physical := &apiv2.PhysicalContainer{}
+				require.NoError(t, server.Client.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: exited.Status.PhysicalContainerRef}, physical))
+				stopped := waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+					return current.Spec.Stop && current.Status.Phase == apiv2.PhysicalContainerPhaseExited, nil
+				})
+				require.NotNil(t, stopped.Status.ExitCode)
+				final := waitObjectAssumesStateEx(t, ctx, server.Client, project.NamespacedName(), func(current *apiv2.ProjectContainer) (bool, error) {
+					return !current.Status.FinishedAt.IsZero() && (!scenario.ownExit || current.Status.ExitCode != nil), nil
+				})
+				require.Equal(t, apiv2.ProjectPhaseExited, final.Status.Phase)
+				expectedExitCode := (*int32)(nil)
+				if scenario.ownExit {
+					expectedExitCode = stopped.Status.ExitCode
+					require.Equal(t, *expectedExitCode, *final.Status.ExitCode, "an adapter that exits on its own reports its exit code")
+				} else {
+					require.Nil(t, final.Status.ExitCode, "the exit code of the container stopped by DCP is not the run's outcome")
+				}
+				require.Len(t, final.Status.Debug.Executions, 1)
+				require.True(t, final.Status.Debug.Executions[0].Primary)
 
-		// The test hold keeps the physical container after its own cleanup, so the Project's deletion-time status stays observable.
-		const holdFinalizer = "test.dcp.microsoft.com/hold"
-		setHold := func(update func([]string) []string) error {
-			return retryOnConflictEx(ctx, server.Client, physical.NamespacedName(), func(updateCtx context.Context, current *apiv2.PhysicalContainer) error {
-				current.Finalizers = update(current.Finalizers)
-				return server.Client.Update(updateCtx, current)
+				// The test hold keeps the physical container after its own cleanup, so the Project's deletion-time status stays observable.
+				const holdFinalizer = "test.dcp.microsoft.com/hold"
+				setHold := func(update func([]string) []string) error {
+					return retryOnConflictEx(ctx, server.Client, physical.NamespacedName(), func(updateCtx context.Context, current *apiv2.PhysicalContainer) error {
+						current.Finalizers = update(current.Finalizers)
+						return server.Client.Update(updateCtx, current)
+					})
+				}
+				require.NoError(t, setHold(func(finalizers []string) []string { return append(finalizers, holdFinalizer) }))
+				require.NoError(t, server.Client.Delete(ctx, project))
+				waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+					return !current.DeletionTimestamp.IsZero() && !slices.Contains(current.Finalizers, apiv2.GroupVersion.Group+"/physicalcontainer-reconciler"), nil
+				})
+				deleting := &apiv2.ProjectContainer{}
+				require.NoError(t, server.Client.Get(ctx, project.NamespacedName(), deleting))
+				require.Equal(t, expectedExitCode, deleting.Status.ExitCode, "deletion cleanup keeps the run's exit code outcome")
+				require.NoError(t, setHold(func(finalizers []string) []string {
+					return slices.DeleteFunc(finalizers, func(finalizer string) bool { return finalizer == holdFinalizer })
+				}))
+				ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, project)
+				require.NoError(t, server.Client.Delete(ctx, namespace))
+				ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, namespace)
 			})
 		}
-		require.NoError(t, setHold(func(finalizers []string) []string { return append(finalizers, holdFinalizer) }))
-		require.NoError(t, server.Client.Delete(ctx, project))
-		waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
-			return !current.DeletionTimestamp.IsZero() && !slices.Contains(current.Finalizers, apiv2.GroupVersion.Group+"/physicalcontainer-reconciler"), nil
-		})
-		deleting := &apiv2.ProjectContainer{}
-		require.NoError(t, server.Client.Get(ctx, project.NamespacedName(), deleting))
-		require.Nil(t, deleting.Status.ExitCode, "deletion cleanup must not report the stopped container's exit code")
-		require.NoError(t, setHold(func(finalizers []string) []string {
-			return slices.DeleteFunc(finalizers, func(finalizer string) bool { return finalizer == holdFinalizer })
-		}))
-		ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, project)
-		require.NoError(t, server.Client.Delete(ctx, namespace))
-		ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, namespace)
 	})
 }
 
@@ -1013,6 +1032,7 @@ func TestV2ProjectProcessClientSessionGroups(t *testing.T) {
 		return groupLaunched(current, "tab-1", 1), nil
 	})
 	_, adapter := sharedProjectAdapter(t, first)
+	waitSharedAdapterTracked(t, ctx, apiClient, namespace.Name)
 	owner := process.NewOSExecutor(logr.Discard())
 	t.Cleanup(owner.Dispose)
 	target := startProjectTarget(t, ctx, owner, tool)
@@ -1164,7 +1184,9 @@ func TestV2ProjectProcessRetainsSharedAdapterUntilStop(t *testing.T) {
 		return record != nil && record.Phase != apiv2.ProjectDebugPhaseRunning
 	}
 
-	disconnect(launch("tab-1"))
+	first := launch("tab-1")
+	waitSharedAdapterTracked(t, ctx, apiClient, namespace.Name)
+	disconnect(first)
 	idle := waitObjectAssumesStateEx(t, ctx, apiClient, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
 		return groupEnded(current, "tab-1") && !projectDebugSessionsPresent(current), nil
 	})
@@ -1237,6 +1259,7 @@ func TestV2ProjectProcessTerminatesIdleAdapter(t *testing.T) {
 			connection, connectErr := connectProjectDebug(t, ctx, apiConfig, project, "tab")
 			require.NoError(t, connectErr)
 			t.Cleanup(func() { _ = connection.Close() })
+			waitSharedAdapterTracked(t, ctx, apiClient, namespace.Name)
 			sendProjectProtocolRequest(t, connection, `{"seq":1,"type":"request","command":"disconnect","arguments":{}}`)
 			readProjectDebugMessage(t, connection)
 			idle := waitObjectAssumesStateEx(t, ctx, apiClient, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {
@@ -1267,6 +1290,13 @@ func TestV2ProjectProcessTerminatesIdleAdapter(t *testing.T) {
 			})
 		})
 	}
+}
+
+// waitSharedAdapterTracked waits until the Project tracks its shared adapter through a PhysicalProcess, which the API
+// server requires before it retains the idle adapter after its last stream ends.
+func waitSharedAdapterTracked(t *testing.T, ctx context.Context, apiClient ctrl_client.Client, namespace string) {
+	t.Helper()
+	waitObjectsAssumeTrackingState(t, ctx, apiClient, namespace, func(trackers []apiv2.PhysicalProcess) bool { return len(trackers) == 1 })
 }
 
 // waitObjectsAssumeTrackingState waits until the PhysicalProcesses in a namespace satisfy the condition and returns them.

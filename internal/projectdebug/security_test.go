@@ -65,6 +65,7 @@ func registerDebugServingTestStorage(config *tiltapiserver.Config, ctx context.C
 	gvr := writer.prototype.GetGroupVersionResource()
 	parentProvider := config.ExtraConfig.APIs[gvr]
 	namespaceProvider := config.ExtraConfig.APIs[(&apiv2.Namespace{}).GetGroupVersionResource()]
+	physicalProcessProvider := config.ExtraConfig.APIs[(&apiv2.PhysicalProcess{}).GetGroupVersionResource()]
 	gvr.Resource += "/" + apiv2.DebugSubresourceName
 	config.ExtraConfig.APIs[gvr] = func(scheme *runtime.Scheme, getter generic.RESTOptionsGetter) (rest.Storage, error) {
 		parent, parentErr := parentProvider(scheme, getter)
@@ -75,7 +76,11 @@ func registerDebugServingTestStorage(config *tiltapiserver.Config, ctx context.C
 		if namespaceErr != nil {
 			return nil, namespaceErr
 		}
-		return newProjectDebugStorage(ctx, parent.(rest.StandardStorage), namespaces.(rest.Getter),
+		physicalProcesses, physicalProcessErr := physicalProcessProvider(scheme, getter)
+		if physicalProcessErr != nil {
+			return nil, physicalProcessErr
+		}
+		return newProjectDebugStorage(ctx, parent.(rest.StandardStorage), namespaces.(rest.Getter), physicalProcesses.(rest.Getter),
 			writer, process.NewOSExecutor(log), log), nil
 	}
 }

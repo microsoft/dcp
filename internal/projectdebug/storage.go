@@ -49,6 +49,7 @@ const DCP_DEBUG_SESSION_TOKEN = "DCP_DEBUG_SESSION_TOKEN"
 type projectDebugStorage struct {
 	parent                rest.StandardStorage
 	namespaces            rest.Getter
+	physicalProcesses     rest.Getter
 	runtime               *projectDebugRuntime
 	ctx                   context.Context
 	cancel                context.CancelFunc
@@ -85,8 +86,9 @@ func configureProjectKind(config *tiltapiserver.Config, ctx context.Context, pro
 	projectGVR := prototype.GetGroupVersionResource()
 	parentProvider := config.ExtraConfig.APIs[projectGVR]
 	namespaceProvider := config.ExtraConfig.APIs[(&apiv2.Namespace{}).GetGroupVersionResource()]
-	if parentProvider == nil || namespaceProvider == nil {
-		return fmt.Errorf("project debug serving requires project and namespace storage")
+	physicalProcessProvider := config.ExtraConfig.APIs[(&apiv2.PhysicalProcess{}).GetGroupVersionResource()]
+	if parentProvider == nil || namespaceProvider == nil || physicalProcessProvider == nil {
+		return fmt.Errorf("project debug serving requires project, namespace and physical process storage")
 	}
 	debugGVR := projectGVR
 	debugGVR.Resource += "/" + apiv2.DebugSubresourceName
@@ -99,41 +101,61 @@ func configureProjectKind(config *tiltapiserver.Config, ctx context.Context, pro
 		if namespaceErr != nil {
 			return nil, namespaceErr
 		}
+		physicalProcesses, physicalProcessErr := physicalProcessProvider(scheme, getter)
+		if physicalProcessErr != nil {
+			return nil, physicalProcessErr
+		}
 		parentStore, parentOK := parent.(rest.StandardStorage)
 		namespaceStore, namespaceOK := namespaces.(rest.Getter)
-		if !parentOK || !namespaceOK {
-			return nil, fmt.Errorf("project debug serving requires standard parent storage and namespace getter")
+		physicalProcessStore, physicalProcessOK := physicalProcesses.(rest.Getter)
+		if !parentOK || !namespaceOK || !physicalProcessOK {
+			return nil, fmt.Errorf("project debug serving requires standard parent storage and namespace and physical process getters")
 		}
-		return newProjectDebugStorage(ctx, parentStore, namespaceStore, writer, process.NewOSExecutor(log), log), nil
+		return newProjectDebugStorage(ctx, parentStore, namespaceStore, physicalProcessStore, writer, process.NewOSExecutor(log), log), nil
 	}
 	return nil
 }
 
 func newProjectDebugStorage(
-	ctx context.Context, parent rest.StandardStorage, namespaces rest.Getter,
+	ctx context.Context, parent rest.StandardStorage, namespaces, physicalProcesses rest.Getter,
 	writer *projectDebugStatusWriter, executor process.Executor, log logr.Logger,
 ) *projectDebugStorage {
 	lifetime, cancel := context.WithCancel(ctx)
 	storage := &projectDebugStorage{
-		parent: parent, namespaces: namespaces, ctx: lifetime, cancel: cancel,
+		parent: parent, namespaces: namespaces, physicalProcesses: physicalProcesses, ctx: lifetime, cancel: cancel,
 		runtime:               newProjectDebugRuntime(lifetime, executor, writer, log),
 		secureTokenConfigured: os.Getenv(kubeconfig.DCP_SECURE_TOKEN) != "",
 		debugSessionToken:     os.Getenv(DCP_DEBUG_SESSION_TOKEN),
 	}
-	storage.runtime.projectEnding = storage.projectEnding
+	storage.runtime.adapterRetainable = storage.adapterRetainable
 	context.AfterFunc(ctx, storage.Destroy)
 	return storage
 }
 
-// projectEnding reports whether stop or deletion of the Project was requested, or the Project is gone.
-func (storage *projectDebugStorage) projectEnding(name types.NamespacedName, uid types.UID) bool {
-	current, getErr := storage.parent.Get(requestinfo.WithNamespace(context.WithoutCancel(storage.ctx), name.Namespace), name.Name, &metav1.GetOptions{})
+// adapterRetainable reports whether the Project tracks a host debug adapter execution for termination through its
+// PhysicalProcess and neither stop or deletion of the Project nor termination of its namespace was requested.
+func (storage *projectDebugStorage) adapterRetainable(name types.NamespacedName, uid types.UID, executionID string) bool {
+	// The in-memory stores fail only when the object is gone or the server is stopping, neither of which permits retention.
+	readCtx := context.WithoutCancel(storage.ctx)
+	namespacedCtx := requestinfo.WithNamespace(readCtx, name.Namespace)
+	current, getErr := storage.parent.Get(namespacedCtx, name.Name, &metav1.GetOptions{})
 	if getErr != nil {
-		// The in-memory store fails only when the Project is gone or the server is stopping.
-		return true
+		return false
 	}
 	project := current.(apiv2.ProjectObject)
-	return project.GetUID() != uid || !project.GetDeletionTimestamp().IsZero() || project.GetProjectSpec().Stop
+	if project.GetUID() != uid || !project.GetDeletionTimestamp().IsZero() || project.GetProjectSpec().Stop {
+		return false
+	}
+	namespace, namespaceErr := storage.namespaces.Get(readCtx, name.Namespace, &metav1.GetOptions{})
+	if namespaceErr != nil {
+		return false
+	}
+	if currentNamespace := namespace.(*apiv2.Namespace); !currentNamespace.DeletionTimestamp.IsZero() ||
+		currentNamespace.Status.Phase == apiv2.NamespacePhaseTerminating {
+		return false
+	}
+	tracker, trackerErr := storage.physicalProcesses.Get(namespacedCtx, apiv2.DebugAdapterPhysicalProcessName(uid, executionID), &metav1.GetOptions{})
+	return trackerErr == nil && tracker.(*apiv2.PhysicalProcess).DeletionTimestamp.IsZero()
 }
 
 func (storage *projectDebugStorage) New() runtime.Object {

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -32,8 +33,9 @@ import (
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
-// Verifies that releasing a per-stream host adapter preserves an incomplete-descendant cleanup warning after confirmed
-// root exit, while a later adapter that exits cleanly is pruned.
+// Verifies that releasing a per-stream host adapter preserves an unconfirmed descendant cleanup warning after confirmed
+// root exit, both for an incomplete tree and for any other tree stop failure, while a later adapter that exits cleanly is
+// pruned.
 func TestProjectDebugReleasePreservesDescendantCleanupWarning(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, 0)
 	defer cancel()
@@ -68,6 +70,21 @@ func TestProjectDebugReleasePreservesDescendantCleanupWarning(t *testing.T) {
 	require.Len(t, project.GetProjectStatus().Debug.Executions, 1)
 	require.Equal(t, execution.status.ID, project.GetProjectStatus().Debug.Executions[0].ID)
 	require.Equal(t, "DescendantCleanupUnconfirmed", project.GetProjectStatus().Debug.Executions[0].Conditions[0].Reason)
+
+	executor.failTreeStop.Store(true)
+	failed, failedTransport, releaseFailed, failedErr := debugRuntime.acquire(ctx, project)
+	require.NoError(t, failedErr)
+	require.NoError(t, failedTransport.Close())
+	require.ErrorContains(t, releaseFailed(), "injected tree stop failure")
+	require.True(t, process.IsProcessGoneErr(executor.CheckProcessRunning(failed.handle)))
+	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+	failedIndex := slices.IndexFunc(project.GetProjectStatus().Debug.Executions, func(entry apiv2.ProjectDebugExecutionStatus) bool {
+		return entry.ID == failed.status.ID
+	})
+	require.GreaterOrEqual(t, failedIndex, 0, "a failed tree stop after root exit keeps the execution as a cleanup warning")
+	failedReady := project.GetProjectStatus().Debug.Executions[failedIndex].Conditions[0]
+	require.Equal(t, "DescendantCleanupUnconfirmed", failedReady.Reason)
+	require.Contains(t, failedReady.Message, "injected tree stop failure")
 }
 
 // Verifies that acquisition waits behind stopping host/container providers without launching,
@@ -411,7 +428,7 @@ func TestProjectDebugStorageDestroyWaitsForBackgroundWork(t *testing.T) {
 		ctx := test.Context()
 		executor := &disposalObservingExecutor{TestProcessExecutor: internaltest.NewTestProcessExecutor(ctx), disposed: make(chan struct{})}
 		project := &apiv2.ProjectContainer{}
-		storage := newProjectDebugStorage(ctx, nil, nil, &projectDebugStatusWriter{prototype: project}, executor, logr.Discard())
+		storage := newProjectDebugStorage(ctx, nil, nil, nil, &projectDebugStatusWriter{prototype: project}, executor, logr.Discard())
 		finishBackground := make(chan struct{})
 		storage.runtime.background.Go(func() {
 			<-storage.runtime.ctx.Done()

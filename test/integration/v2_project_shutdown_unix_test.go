@@ -119,6 +119,7 @@ func TestV2ProjectProcessWaitsForAdapterDescendantCleanup(t *testing.T) {
 			connection, connectErr := connectProjectDebug(t, ctx, apiConfig, project, "tab")
 			require.NoError(t, connectErr)
 			t.Cleanup(func() { _ = connection.Close() })
+			waitSharedAdapterTracked(t, ctx, apiClient, namespace.Name)
 			sendProjectProtocolRequest(t, connection, `{"seq":1,"type":"request","command":"disconnect","arguments":{}}`)
 			readProjectDebugMessage(t, connection)
 			idle := waitObjectAssumesStateEx(t, ctx, apiClient, project.NamespacedName(), func(current *apiv2.ProjectProcess) (bool, error) {

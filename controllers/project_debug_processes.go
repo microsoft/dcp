@@ -40,13 +40,14 @@ type projectAdapterTracker struct {
 }
 
 func projectAdapterPhysicalPrefix(resource *apiv2.ProjectProcess) string {
-	return "project-" + string(resource.UID) + "-adapter-"
+	return apiv2.DebugAdapterPhysicalProcessName(resource.UID, "")
 }
 
 // trackProjectAdapters keeps an owned, PID-adopting PhysicalProcess for every host debug adapter registered while the
 // Project runs, so that its controller confirms the adapter's termination, requests that they stop when stop is set, and
 // removes those whose adapter has exited. Once stop or deletion is requested, no adapter is registered and none is newly
-// tracked; the API server stops an idle shared adapter that is not yet tracked when its last stream ends. It reports
+// tracked; the API server keeps an idle shared adapter only while this Project tracks it, and otherwise stops it when its
+// last stream ends. It reports
 // whether no adapter remains tracked and, if some do, a message describing the wait. A non-nil error means the
 // observation is incomplete and must be retried.
 func (r *ProjectProcessReconciler) trackProjectAdapters(
@@ -141,6 +142,19 @@ func (r *ProjectProcessReconciler) trackProjectAdapters(
 			}
 		}
 	}
+	// A tracker is kept while its PhysicalProcess exists, while its execution has not finished, so the adapter is not
+	// tracked again, or while it carries a warning that no other status reports.
+	unfinished := make(map[string]bool)
+	if resource.Status.Debug != nil {
+		for _, execution := range resource.Status.Debug.Executions {
+			if execution.FinishedAt.IsZero() {
+				unfinished[execution.ID] = true
+			}
+		}
+	}
+	maps.DeleteFunc(data.adapters, func(executionID string, tracker projectAdapterTracker) bool {
+		return tracker.warning == "" && observed[executionID] == nil && !unfinished[executionID]
+	})
 	if len(observed) == 0 {
 		return trackingErr == nil, "", trackingErr
 	}
@@ -156,7 +170,7 @@ func (r *ProjectProcessReconciler) createProjectAdapterProcess(
 ) (*apiv2.PhysicalProcess, error) {
 	pid := *execution.PID
 	physical := &apiv2.PhysicalProcess{
-		ObjectMeta: metav1.ObjectMeta{Name: projectAdapterPhysicalPrefix(resource) + execution.ID, Namespace: resource.Namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: apiv2.DebugAdapterPhysicalProcessName(resource.UID, execution.ID), Namespace: resource.Namespace},
 		Spec:       apiv2.PhysicalProcessSpec{PID: &pid, IdentityTimestamp: execution.IdentityTimestamp},
 	}
 	var uid types.UID

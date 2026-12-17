@@ -78,6 +78,7 @@ func TestProjectDebugMonitorUsesWatchSnapshots(t *testing.T) {
 				gvr := writer.prototype.GetGroupVersionResource()
 				parentProvider := config.ExtraConfig.APIs[gvr]
 				namespaceProvider := config.ExtraConfig.APIs[(&apiv2.Namespace{}).GetGroupVersionResource()]
+				physicalProcessProvider := config.ExtraConfig.APIs[(&apiv2.PhysicalProcess{}).GetGroupVersionResource()]
 				gvr.Resource += "/" + apiv2.DebugSubresourceName
 				config.ExtraConfig.APIs[gvr] = func(scheme *runtime.Scheme, getter generic.RESTOptionsGetter) (rest.Storage, error) {
 					parent, parentErr := parentProvider(scheme, getter)
@@ -88,9 +89,14 @@ func TestProjectDebugMonitorUsesWatchSnapshots(t *testing.T) {
 					if namespaceErr != nil {
 						return nil, namespaceErr
 					}
+					physicalProcesses, physicalProcessErr := physicalProcessProvider(scheme, getter)
+					if physicalProcessErr != nil {
+						return nil, physicalProcessErr
+					}
 					projects = &debugWatchStorage{StandardStorage: parent.(rest.StandardStorage)}
 					namespaces = &debugWatchStorage{StandardStorage: namespaceStore.(rest.StandardStorage)}
-					storage = newProjectDebugStorage(ctx, projects, namespaces, writer, process.NewOSExecutor(logr.Discard()), logr.Discard())
+					storage = newProjectDebugStorage(ctx, projects, namespaces, physicalProcesses.(rest.Getter), writer,
+						process.NewOSExecutor(logr.Discard()), logr.Discard())
 					return storage, nil
 				}
 			})

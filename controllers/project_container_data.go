@@ -8,6 +8,7 @@ package controllers
 import (
 	"fmt"
 	"reflect"
+	"time"
 
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -23,8 +24,11 @@ type projectContainerData struct {
 	imageUID       types.UID
 	imageName      string
 	adapterAddress string
-	// debugSessionEnded records that the run ended with the only debug session of a tcp-connect container.
-	debugSessionEnded bool
+	// sessionEndedAt records when the run ended with the only debug session of a tcp-connect container.
+	sessionEndedAt time.Time
+	// stoppedAfterSession records that DCP stopped the container after its run ended with its only debug session, so the
+	// container's exit code is not the run's outcome.
+	stoppedAfterSession bool
 }
 
 func (data *projectContainerData) Clone() *projectContainerData {

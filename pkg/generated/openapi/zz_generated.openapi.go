@@ -10011,7 +10011,7 @@ func schema_microsoft_dcp_api_v2_ProjectCommonStatus(ref common.ReferenceCallbac
 					},
 					"exitCode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own, or for a container tcp-connect run ended by its only debug session, whose container exits only when DCP stops it.",
+							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own, or for a container tcp-connect run whose adapter DCP stopped because it did not exit on its own after its only debug session ended.",
 							Type:        []string{"integer"},
 							Format:      "int32",
 						},
@@ -10335,7 +10335,7 @@ func schema_microsoft_dcp_api_v2_ProjectContainerStatus(ref common.ReferenceCall
 					},
 					"exitCode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own, or for a container tcp-connect run ended by its only debug session, whose container exits only when DCP stops it.",
+							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own, or for a container tcp-connect run whose adapter DCP stopped because it did not exit on its own after its only debug session ended.",
 							Type:        []string{"integer"},
 							Format:      "int32",
 						},
@@ -11509,7 +11509,7 @@ func schema_microsoft_dcp_api_v2_ProjectProcessStatus(ref common.ReferenceCallba
 					},
 					"exitCode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own, or for a container tcp-connect run ended by its only debug session, whose container exits only when DCP stops it.",
+							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own, or for a container tcp-connect run whose adapter DCP stopped because it did not exit on its own after its only debug session ended.",
 							Type:        []string{"integer"},
 							Format:      "int32",
 						},
