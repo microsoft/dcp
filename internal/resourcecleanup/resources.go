@@ -72,13 +72,19 @@ var ShutdownResources = []*CleanupResource{
 // NamespaceResources are namespace-scoped V2 resource kinds that are deleted when a V2 Namespace is deleted.
 var NamespaceResources = []*CleanupResource{
 	{
+		GVR: (&apiv2.LogicalContainerTunnelProxy{}).GetGroupVersionResource(),
+	},
+	{
 		GVR: (&apiv2.LogicalService{}).GetGroupVersionResource(),
 	},
 	{
 		GVR: (&apiv2.ServiceEndpoint{}).GetGroupVersionResource(),
 		CleanUpAfter: []schema.GroupVersionResource{
+			(&apiv2.LogicalContainerTunnelProxy{}).GetGroupVersionResource(),
 			(&apiv2.LogicalProcess{}).GetGroupVersionResource(),
 			(&apiv2.LogicalContainer{}).GetGroupVersionResource(),
+			(&apiv2.ProjectProcess{}).GetGroupVersionResource(),
+			(&apiv2.ProjectContainer{}).GetGroupVersionResource(),
 		},
 	},
 	{
@@ -88,6 +94,16 @@ var NamespaceResources = []*CleanupResource{
 		GVR: (&apiv2.PhysicalContainerExec{}).GetGroupVersionResource(),
 		CleanUpAfter: []schema.GroupVersionResource{
 			(&apiv2.LogicalContainerExec{}).GetGroupVersionResource(),
+		},
+	},
+	{
+		GVR: (&apiv2.ProjectProcess{}).GetGroupVersionResource(),
+	},
+	{
+		GVR: (&apiv2.ProjectContainer{}).GetGroupVersionResource(),
+		CleanUpAfter: []schema.GroupVersionResource{
+			(&apiv2.LogicalContainerExec{}).GetGroupVersionResource(),
+			(&apiv2.PhysicalContainerExec{}).GetGroupVersionResource(),
 		},
 	},
 	{
@@ -103,6 +119,7 @@ var NamespaceResources = []*CleanupResource{
 	{
 		GVR: (&apiv2.LogicalContainerNetwork{}).GetGroupVersionResource(),
 		CleanUpAfter: []schema.GroupVersionResource{
+			(&apiv2.LogicalContainerTunnelProxy{}).GetGroupVersionResource(),
 			(&apiv2.PhysicalContainer{}).GetGroupVersionResource(),
 		},
 	},
@@ -110,6 +127,7 @@ var NamespaceResources = []*CleanupResource{
 		GVR: (&apiv2.PhysicalProcess{}).GetGroupVersionResource(),
 		CleanUpAfter: []schema.GroupVersionResource{
 			(&apiv2.LogicalProcess{}).GetGroupVersionResource(),
+			(&apiv2.ProjectProcess{}).GetGroupVersionResource(),
 		},
 	},
 	{
@@ -118,8 +136,10 @@ var NamespaceResources = []*CleanupResource{
 	{
 		GVR: (&apiv2.PhysicalContainer{}).GetGroupVersionResource(),
 		CleanUpAfter: []schema.GroupVersionResource{
+			(&apiv2.LogicalContainerTunnelProxy{}).GetGroupVersionResource(),
 			(&apiv2.PhysicalContainerExec{}).GetGroupVersionResource(),
 			(&apiv2.LogicalContainer{}).GetGroupVersionResource(),
+			(&apiv2.ProjectContainer{}).GetGroupVersionResource(),
 			(&apiv2.PhysicalContainerNetworkConnection{}).GetGroupVersionResource(),
 		},
 	},

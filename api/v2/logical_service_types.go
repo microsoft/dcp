@@ -241,6 +241,15 @@ func (service *LogicalService) Validate(ctx context.Context) field.ErrorList {
 	return errorList
 }
 
+func (service *LogicalService) PrepareForCreate(_ context.Context) {
+	service.Generation = 1
+}
+
+func (service *LogicalService) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*LogicalService)
+	prepareGenerationForUpdate(&service.ObjectMeta, &oldResource.ObjectMeta, &service.Spec, &oldResource.Spec)
+}
+
 // ValidateUpdate freezes service configuration while permitting status and metadata updates.
 func (service *LogicalService) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
 	oldService := old.(*LogicalService)
@@ -287,3 +296,5 @@ var _ commonapi.ListWithObjectItems[LogicalService, *LogicalService] = (*Logical
 var _ apiserver_resourcerest.ShortNamesProvider = (*LogicalService)(nil)
 var _ apiserver_resourcestrategy.Validater = (*LogicalService)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*LogicalService)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*LogicalService)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*LogicalService)(nil)

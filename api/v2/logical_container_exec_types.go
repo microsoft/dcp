@@ -79,7 +79,7 @@ type LogicalContainerExecStatus struct {
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
-	// PhysicalExecRef identifies the same-namespace backing PhysicalContainerExec.
+	// PhysicalExecRef identifies the same-namespace PhysicalContainerExec.
 	PhysicalExecRef string `json:"physicalExecRef,omitempty"`
 	// ContainerID is the runtime container identity selected by the physical execution.
 	ContainerID string `json:"containerID,omitempty"`
@@ -128,6 +128,14 @@ func (resource *LogicalContainerExec) GetLogSource() *LogSource {
 	return resource.Status.RuntimeLogs
 }
 
+func (resource *LogicalContainerExec) GetLogStreams() LogStreams {
+	runtimeLogs := resource.Status.RuntimeLogs
+	if runtimeLogs == nil && (resource.Status.Phase == LogicalContainerExecPhaseExited || resource.Status.Phase == LogicalContainerExecPhaseFailed) {
+		runtimeLogs = &LogSource{Complete: true}
+	}
+	return LogStreams{OutputSupported: true, Runtime: runtimeLogs}
+}
+
 func (resource *LogicalContainerExec) Validate(context.Context) field.ErrorList {
 	errorList := ValidateNamespacedResourceMetadata(resource)
 	if commonapi.ResourceCreationProhibited.Load() && resource.DeletionTimestamp.IsZero() {
@@ -137,6 +145,15 @@ func (resource *LogicalContainerExec) Validate(context.Context) field.ErrorList 
 	errorList = append(errorList, ValidateSameNamespaceResourceReference(resource.Spec.ContainerRef, resource.Namespace, field.NewPath("spec", "containerRef"))...)
 	return append(errorList, resource.Spec.Execution.validate(field.NewPath("spec", "execution"))...)
 }
+func (resource *LogicalContainerExec) PrepareForCreate(_ context.Context) {
+	resource.Generation = 1
+}
+
+func (resource *LogicalContainerExec) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*LogicalContainerExec)
+	prepareGenerationForUpdate(&resource.ObjectMeta, &oldResource.ObjectMeta, &resource.Spec, &oldResource.Spec)
+}
+
 func (resource *LogicalContainerExec) ValidateUpdate(_ context.Context, old runtime.Object) field.ErrorList {
 	if !reflect.DeepEqual(resource.Spec, old.(*LogicalContainerExec).Spec) {
 		return field.ErrorList{field.Forbidden(field.NewPath("spec"), "spec is immutable")}
@@ -178,6 +195,7 @@ func (list *LogicalContainerExecList) GetItems() []*LogicalContainerExec {
 func init() { SchemeBuilder.Register(&LogicalContainerExec{}, &LogicalContainerExecList{}) }
 
 var _ apiserver_resource.Object = (*LogicalContainerExec)(nil)
+var _ LogStreamingResource = (*LogicalContainerExec)(nil)
 var _ apiserver_resource.ObjectWithStatusSubResource = (*LogicalContainerExec)(nil)
 var _ apiserver_resource.StatusSubResource = (*LogicalContainerExecStatus)(nil)
 var _ apiserver_resource.ObjectList = (*LogicalContainerExecList)(nil)
@@ -185,3 +203,5 @@ var _ commonapi.ListWithObjectItems[LogicalContainerExec, *LogicalContainerExec]
 var _ apiserver_resourcerest.ShortNamesProvider = (*LogicalContainerExec)(nil)
 var _ apiserver_resourcestrategy.Validater = (*LogicalContainerExec)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*LogicalContainerExec)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*LogicalContainerExec)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*LogicalContainerExec)(nil)

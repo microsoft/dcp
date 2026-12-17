@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	// Unique ports for tests that require them
+	// Unique ports for tests that require them, below ephemeral port ranges so dynamically allocated ports cannot collide with them.
 	pBecomesReady int32 = 30500 + iota
 	pBecomesReadyEndpoint
 	pBecomesReadyMultipleReplicasProcess
@@ -46,6 +46,8 @@ const (
 	pRetriesProxyStartEndpoint
 	pReadyAfterTransientProxyFailure
 	pReadyAfterTransientProxyFailureEndpoint
+	pV2RetriesListenerStartup
+	pV2ExhaustedListenerStartup
 )
 
 func TestServiceBecomesReady(t *testing.T) {

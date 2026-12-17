@@ -19,7 +19,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +35,7 @@ import (
 	apiv1 "github.com/microsoft/dcp/api/v1"
 	"github.com/microsoft/dcp/internal/apiserver"
 	"github.com/microsoft/dcp/internal/containers"
+	container_flags "github.com/microsoft/dcp/internal/containers/flags"
 	"github.com/microsoft/dcp/internal/containers/runtimes"
 	"github.com/microsoft/dcp/internal/dcpclient"
 	"github.com/microsoft/dcp/internal/dcppaths"
@@ -44,7 +44,6 @@ import (
 	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/kubeconfig"
 	"github.com/microsoft/dcp/pkg/logger"
-	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/randdata"
 	"github.com/microsoft/dcp/pkg/resiliency"
@@ -73,7 +72,8 @@ type ApiServerInfo struct {
 	// Configuration for the client used to connect to the API server.
 	ClientConfig *clientgorest.Config
 
-	// Container orchestrator used by the API server.
+	// Container orchestrator used by the API server. Tests may replace it with a decorator;
+	// Dispose still closes the test container orchestrator created for this API server.
 	ContainerOrchestrator containers.ContainerOrchestrator
 
 	// The process ID for the API server process.
@@ -83,6 +83,9 @@ type ApiServerInfo struct {
 
 	// Path to the kubeconfig file used to connect to the API server.
 	kubeconfigPath string
+
+	// Test container orchestrator created for this API server, if any.
+	testContainerOrchestrator *TestContainerOrchestrator
 
 	// Lock allowing safe access from multiple goroutines.
 	lock *sync.Mutex
@@ -97,7 +100,8 @@ const (
 
 // ApiServerOptions controls API server test startup and in-process container orchestration.
 type ApiServerOptions struct {
-	Flags                 ApiServerFlag
+	Flags ApiServerFlag
+	// Container orchestrator for in-process controllers. The caller owns it and is responsible for closing it.
 	ContainerOrchestrator containers.ContainerOrchestrator
 	Port                  int32
 }
@@ -136,14 +140,12 @@ func StartApiServerWithOptions(
 		defer info.lock.Unlock()
 		defer info.ApiServerDisposalComplete.SetAndFreeze()
 
-		if info.ContainerOrchestrator != nil {
-			tco, isTCO := info.ContainerOrchestrator.(*TestContainerOrchestrator)
-			info.ContainerOrchestrator = nil
-			if isTCO {
-				if coCloseErr := tco.Close(); coCloseErr != nil {
-					log.Error(coCloseErr, "Failed to close the test container orchestrator")
-				}
+		info.ContainerOrchestrator = nil
+		if info.testContainerOrchestrator != nil {
+			if coCloseErr := info.testContainerOrchestrator.Close(); coCloseErr != nil {
+				log.Error(coCloseErr, "Failed to close the test container orchestrator")
 			}
+			info.testContainerOrchestrator = nil
 		}
 
 		if info.RestClient != nil {
@@ -189,7 +191,8 @@ func StartApiServerWithOptions(
 
 	info.Dispose = cleanup
 
-	dcpPath, dcpPathErr := getDcpExecutablePath()
+	dcppaths.EnableTestPathProbing()
+	dcpPath, dcpPathErr := dcppaths.GetDcpExePath()
 	if dcpPathErr != nil {
 		cleanup()
 		return nil, fmt.Errorf("failed to find the DCP executable: %w", dcpPathErr)
@@ -237,7 +240,11 @@ func StartApiServerWithOptions(
 			return nil, fmt.Errorf("failed to create test container orchestrator: %w", tcoErr)
 		}
 		info.ContainerOrchestrator = tco
+		info.testContainerOrchestrator = tco
 		dcpArgs = append(dcpArgs, "--test-container-orchestrator-socket", tco.GetSocketFilePath())
+	}
+	if (options.Flags & ApiServerUseTrueContainerOrchestrator) != 0 {
+		dcpArgs = append(dcpArgs, container_flags.GetRuntimeFlag(), info.ContainerOrchestrator.Name())
 	}
 
 	// Do not use exec.CommandContext() because on Unix-like OSes it will kill the process DEAD
@@ -318,34 +325,6 @@ func StartApiServerWithOptions(
 	info.RestClient = restClient
 
 	return &info, nil
-}
-
-func getDcpExecutablePath() (string, error) {
-	dcpExeName := "dcp"
-	if runtime.GOOS == "windows" {
-		dcpExeName += ".exe"
-	}
-
-	outputBin, found := os.LookupEnv("OUTPUT_BIN")
-	if found {
-		dcpPath := filepath.Join(outputBin, dcpExeName)
-		file, err := os.Stat(dcpPath)
-		if err != nil {
-			return "", fmt.Errorf("failed to find the DCP executable: %w", err)
-		}
-		if file.IsDir() {
-			return "", fmt.Errorf("the expected path to DCP executable is a directory: %s", dcpPath)
-		}
-		return dcpPath, nil
-	}
-
-	tail := []string{dcppaths.BuildOutputDir, dcpExeName}
-	rootFolder, err := osutil.FindRootFor(osutil.FileTarget, tail...)
-	if err != nil {
-		return "", err
-	}
-
-	return filepath.Join(append([]string{rootFolder}, tail...)...), nil
 }
 
 func addToEnvIfPresent(env []string, vars ...string) []string {

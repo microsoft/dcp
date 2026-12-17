@@ -175,13 +175,14 @@ The same steps can also be used to:
 
 ### Advanced tests
 
-Not all tests are run by default. A small subset of tests aren't suitable for running in a CI/CD pipeline due to their nature (they require a specific environment or are too slow). In addition, some networking tests will trigger firewall prompts when run on Windows. These tests are skipped by the `test` and `test-ci` `make` targets by default, but you can enable them (for `make`-based and `go test`-based runs) via environment variables:
+Not all tests are run by default. A small subset of tests aren't suitable for running in a CI/CD pipeline or ordinary local runs due to their nature (they require a specific environment, external tool, or are too slow). In addition, some networking tests will trigger firewall prompts when run on Windows, and Delve tests may prompt for Developer Tools access on macOS. These tests are skipped by the `test` and `test-ci` `make` targets by default, and you can enable them (for `make`-based and `go test`-based runs) via environment variables:
 
 | Variable | Tests enabled |
 | --- | --------- |
 | `DCP_TEST_ENABLE_ADVANCED_NETWORKING` | Set to true to enable advanced networking tests such as those that require access to all network interfaces and try to open ports that are accessible to requests originating from outside of the machine, or tests that evaluate network performance against a baseline (these are unreliable on CI machines). |
 | `DCP_TEST_ENABLE_ADVANCED_CERTIFICATES`| Set to true to enable advanced certificate file tests such as those that require openssl installed to verify behavior. |
 | `DCP_TEST_ENABLE_TRUE_CONTAINER_ORCHESTRATOR` | Set to true to enable tests that require a real container orchestrator (Docker, Podman, or WSLC). |
+| `DCP_TEST_ENABLE_DELVE` | Set to true to enable end-to-end V2 Project debug-adapter tests using Delve. |
 
 > You may need to install [Azure Artifacts Credentials Provider](https://github.com/microsoft/artifacts-credprovider#azure-artifacts-credential-provider) to be able to build some of the test artifacts for tests in this set.
 

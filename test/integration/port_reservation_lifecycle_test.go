@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/nettest"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -635,7 +636,7 @@ func TestServicePortReservationReleaseDoesNotBlockDeletion(t *testing.T) {
 					ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, typed)
 				}
 				for _, recorded := range recorder.snapshot() {
-					require.ErrorIs(t, recorded.lifetimeCtx.Err(), context.Canceled)
+					require.Equal(t, proxy.ProxyStateFinished, recorded.State())
 				}
 				waitPortReservationCount(t, ctx, db, 1)
 				_, dropErr := db.ExecContext(ctx, "DROP TRIGGER fail_release")
@@ -1031,6 +1032,52 @@ func TestLogicalProcessTerminalReleasesPortReservations(t *testing.T) {
 			selected, allocationErr := replacement.GetFreePort(ctx, commonapi.PortProtocolTCP, "127.0.0.1", environment.Log)
 			require.NoError(t, allocationErr)
 			require.Equal(t, int32(26100), selected)
+		})
+	}
+}
+
+// Verifies that ProjectProcess claims its dynamic and fixed host ports while its run can still start,
+// and releases them after stop or deletion while the selected port numbers remain published.
+func TestProjectProcessPortReservationLifecycle(t *testing.T) {
+	for _, outcome := range []string{"stop", "delete"} {
+		t.Run(outcome, func(t *testing.T) {
+			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+			defer cancel()
+			server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
+				NamespaceController|ProjectController, t.Name(), t.TempDir(),
+				TestEnvironmentOptions{ConfigurePortAllocator: true})
+			require.NoError(t, startupErr)
+			t.Setenv(networking.DCP_PORT_ALLOCATOR, "statestore")
+			t.Setenv(networking.DCP_PORT_ALLOCATION_RANGE, "26100-26100")
+			db := reservationDatabase(t, environment)
+			namespace := createActiveV2NamespaceEx(t, ctx, server.Client, "project-ports")
+			service := &apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: "producer", Namespace: namespace.Name},
+				Spec: apiv2.LogicalServiceSpec{AddressAllocationMode: apiv2.ServiceAddressAllocationModeProxyless}}
+			require.NoError(t, server.Client.Create(ctx, service))
+			resource := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
+				Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()},
+					Process: apiv2.ProjectProcessTemplate{
+						LogicalProcessConfig: apiv2.LogicalProcessConfig{ExecutablePath: "project-port-application"},
+						Ports: []apiv2.LogicalProcessPort{
+							{LogicalServiceBinding: apiv2.LogicalServiceBinding{Name: "dynamic", ServiceRef: service.Name}, Address: "127.0.0.1"},
+							{LogicalServiceBinding: apiv2.LogicalServiceBinding{Name: "fixed", ServiceRef: service.Name}, Address: "127.0.0.1", Port: 26107},
+						}},
+					DebugAdapter: &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}
+			require.NoError(t, server.Client.Create(ctx, resource))
+			ready := waitProjectPhase(t, ctx, server.Client, resource, apiv2.ProjectPhaseReady)
+			require.Len(t, ready.Status.Ports, 2)
+			require.Equal(t, int32(26100), ready.Status.Ports[0].Port)
+			waitPortReservationCount(t, ctx, db, 2)
+
+			if outcome == "stop" {
+				require.NoError(t, server.Client.Patch(ctx, resource, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
+				stopped := waitProjectPhase(t, ctx, server.Client, resource, apiv2.ProjectPhaseStopped)
+				waitPortReservationCount(t, ctx, db, 0)
+				require.Equal(t, ready.Status.Ports, stopped.Status.Ports)
+			}
+			require.NoError(t, server.Client.Delete(ctx, resource))
+			ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, resource)
+			waitPortReservationCount(t, ctx, db, 0)
 		})
 	}
 }

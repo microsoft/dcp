@@ -45,10 +45,8 @@ const (
 )
 
 var (
-	errMultipleLogicalContainerBackings = errors.New("multiple owned physical resources")
-	errLogicalNetworkFailed             = errors.New("logical network failed")
-	logicalContainerFinalizer           = fmt.Sprintf("%s/logicalcontainer-reconciler", apiv2.GroupVersion.Group)
-	logicalContainerDataHandlers        = map[logicalContainerState]logicalContainerDataHandlerFunc{
+	logicalContainerFinalizer    = fmt.Sprintf("%s/logicalcontainer-reconciler", apiv2.GroupVersion.Group)
+	logicalContainerDataHandlers = map[logicalContainerState]logicalContainerDataHandlerFunc{
 		logicalContainerStatePending:            handleLogicalContainerPending,
 		logicalContainerStateWaitingForExisting: handleLogicalContainerPending,
 		logicalContainerStatePreparationFailed:  handleLogicalContainerTerminal,
@@ -339,10 +337,11 @@ func handleLogicalContainerPending(
 	data.state = logicalContainerStatePending
 	data.reason, data.message = "", ""
 
-	physical, lookupErr := reconciler.findPhysicalContainer(ctx, container, data, reconciler.Client, container.UID)
+	physical, lookupErr := findOwnedPhysicalContainer(ctx, reconciler.Client, reconciler.NoCacheClient,
+		container, logicalContainerOwnerUIDField, data.unobservedChildren, &data.physicalContainerUID, nil, data.failMissing)
 	if lookupErr != nil {
 
-		log.Error(lookupErr, "Failed to list physical containers backing the current logical container")
+		log.Error(lookupErr, "Failed to list physical containers owned by the current logical container")
 		return additionalReconciliationNeeded
 	}
 	if physical != nil {
@@ -498,7 +497,8 @@ func handleLogicalContainerPending(
 
 	change := noChange
 	if spec.Container != nil && container.Spec.Container != nil && container.Spec.Container.Image != nil {
-		image, imageErr := reconciler.findPhysicalContainerImage(ctx, container, data, reconciler.Client, container.UID)
+		image, imageErr := findOwnedPhysicalContainerImage(ctx, reconciler.Client, reconciler.NoCacheClient,
+			container, true, logicalContainerOwnerUIDField, data.unobservedChildren, &data.physicalImageUID, nil, data.failMissing)
 		if imageErr == nil && image == nil && physical == nil && data.physicalImageUID == "" {
 			image, imageErr = reconciler.createPhysicalContainerImage(ctx, container, data, "logical-"+string(container.UID))
 		}
@@ -517,14 +517,14 @@ func handleLogicalContainerPending(
 			data.message = "Waiting to observe the owned PhysicalContainerImage."
 			return additionalReconciliationNeeded
 		}
-		change |= applyLogicalContainerStartupImageStatus(container, image)
+		change |= applyStartupImageLogs(&container.Status.StartupLogs, image)
 		if physical == nil {
 			spec.Container.ImageRef = image.Name
 		}
 	}
 	if physical == nil {
 		if spec.Container != nil {
-			networksResolved, physicalNetworks, networkMessage, resolveErr := reconciler.resolveLogicalContainerNetworks(ctx, container)
+			networksResolved, physicalNetworks, networkMessage, resolveErr := resolveLogicalContainerNetworks(ctx, reconciler.Client, container.Namespace, container.Spec.Container.Networks)
 			if resolveErr != nil {
 
 				log.Error(resolveErr, "Failed to resolve logical container networks")
@@ -606,59 +606,6 @@ func physicalContainerConfigFromLogicalSpec(spec *apiv2.LogicalContainerSpec, po
 	return config.DeepCopy()
 }
 
-func (r *LogicalContainerReconciler) resolveLogicalContainerNetworks(
-	ctx context.Context, container *apiv2.LogicalContainer,
-) (bool, []apiv2.ContainerNetworkConnectionConfig, string, error) {
-	var resolved []apiv2.ContainerNetworkConnectionConfig
-	var pendingMessage string
-	var resolutionErr error
-	for _, requested := range container.Spec.Container.Networks {
-		network := &apiv2.LogicalContainerNetwork{}
-		networkName := commonapi.AsNamespacedName(requested.NetworkRef, container.Namespace)
-		getErr := r.Get(ctx, networkName, network)
-		if apierrors.IsNotFound(getErr) {
-			if pendingMessage == "" {
-				pendingMessage = fmt.Sprintf("LogicalContainerNetwork %q does not exist.", networkName)
-			}
-			continue
-		}
-		if getErr != nil {
-			resolutionErr = errors.Join(resolutionErr, fmt.Errorf("get LogicalContainerNetwork %q: %w", networkName, getErr))
-			continue
-		}
-		if network.Status.Phase == apiv2.LogicalContainerNetworkPhaseFailed {
-			message := fmt.Sprintf("LogicalContainerNetwork %q failed.", networkName)
-			if failure := apimeta.FindStatusCondition(network.Status.Conditions, string(apiv2.ConditionReady)); failure != nil {
-				message = fmt.Sprintf("LogicalContainerNetwork %q reports %s: %s", networkName, failure.Reason, failure.Message)
-			}
-			resolutionErr = errors.Join(resolutionErr, fmt.Errorf("%w: %s", errLogicalNetworkFailed, message))
-			continue
-		}
-		if !network.DeletionTimestamp.IsZero() {
-			if pendingMessage == "" {
-				pendingMessage = fmt.Sprintf("LogicalContainerNetwork %q is terminating.", networkName)
-			}
-			continue
-		}
-		if network.Status.PhysicalNetworkRef == "" {
-			if pendingMessage == "" {
-				pendingMessage = fmt.Sprintf("LogicalContainerNetwork %q has not published its backing physical network reference.", networkName)
-			}
-			continue
-		}
-		resolved = append(resolved, apiv2.ContainerNetworkConnectionConfig{
-			NetworkRef: network.Status.PhysicalNetworkRef, Aliases: std_slices.Clone(requested.Aliases),
-		})
-	}
-	if resolutionErr != nil {
-		return false, nil, "", resolutionErr
-	}
-	if pendingMessage != "" {
-		return false, nil, pendingMessage, nil
-	}
-	return true, resolved, "", nil
-}
-
 // createPhysicalContainerImage declares an owned image and validates AlreadyExists collisions.
 func (r *LogicalContainerReconciler) createPhysicalContainerImage(
 	ctx context.Context, container *apiv2.LogicalContainer, data *logicalContainerData, physicalName string,
@@ -667,34 +614,13 @@ func (r *LogicalContainerReconciler) createPhysicalContainerImage(
 		ObjectMeta: metav1.ObjectMeta{Name: physicalName, Namespace: container.Namespace},
 		Spec:       apiv2.PhysicalContainerImageSpec{Image: container.Spec.Container.Image.DeepCopy()},
 	}
-	InitializeLogicalBackingFinalizers(image, physicalContainerImageFinalizer)
-	ownerErr := ctrl.SetControllerReference(container, image, r.Scheme())
-	if ownerErr != nil {
-		return nil, fmt.Errorf("set physical image owner: %w", ownerErr)
-	}
-	data.unobservedChildren.recordCreateAttempt(image)
-	createErr := r.Create(ctx, image)
-	if image.UID != "" {
-		data.physicalImageUID = image.UID
-	}
-	if createErr != nil {
-		if !apierrors.IsAlreadyExists(createErr) {
-			return image, createErr
-		}
-		existing := &apiv2.PhysicalContainerImage{}
-		if lookupErr := r.NoCacheClient.Get(ctx, image.NamespacedName(), existing); lookupErr != nil {
-			return image, fmt.Errorf("get existing physical image: %w", lookupErr)
-		}
-		if identityErr := validatePhysicalResourceIdentity(container, existing, data.physicalImageUID); identityErr != nil {
-			return nil, fmt.Errorf("%v: %w", identityErr, createErr)
-		}
-		if !reflect.DeepEqual(existing.Spec, image.Spec) {
-			return nil, fmt.Errorf("physical image %q has a different spec: %w", existing.NamespacedName(), createErr)
-		}
-		data.physicalImageUID = existing.UID
-		return existing, nil
-	}
-	return image, nil
+	return createPhysicalResource(ctx, r.Client, r.NoCacheClient, container, image,
+		&data.physicalImageUID, &data.unobservedChildren, func(existing *apiv2.PhysicalContainerImage) error {
+			if !reflect.DeepEqual(existing.Spec, image.Spec) {
+				return fmt.Errorf("physical image %q has a different spec", existing.NamespacedName())
+			}
+			return nil
+		})
 }
 
 // createPhysicalContainer declares the physical resource and validates AlreadyExists collisions.
@@ -705,27 +631,10 @@ func (r *LogicalContainerReconciler) createPhysicalContainer(
 		ObjectMeta: metav1.ObjectMeta{Name: "logical-" + string(container.UID), Namespace: container.Namespace},
 		Spec:       spec,
 	}
-	InitializeLogicalBackingFinalizers(physical, physicalContainerFinalizer)
-	ownerErr := ctrl.SetControllerReference(container, physical, r.Scheme())
-	if ownerErr != nil {
-		return nil, fmt.Errorf("set physical container owner: %w", ownerErr)
-	}
-	data.unobservedChildren.recordCreateAttempt(physical)
-	createErr := r.Create(ctx, physical)
-	if physical.UID != "" {
-		data.physicalContainerUID = physical.UID
-	}
-	if createErr != nil {
-		if !apierrors.IsAlreadyExists(createErr) {
-			return physical, createErr
-		}
-		existing := &apiv2.PhysicalContainer{}
-		if lookupErr := r.NoCacheClient.Get(ctx, physical.NamespacedName(), existing); lookupErr != nil {
-			return physical, fmt.Errorf("get existing physical container: %w", lookupErr)
-		}
-		if identityErr := validatePhysicalResourceIdentity(container, existing, data.physicalContainerUID); identityErr != nil {
-			return nil, fmt.Errorf("%v: %w", identityErr, createErr)
-		}
+	declared, declarationErr := createPhysicalResource(ctx, r.Client, r.NoCacheClient, container, physical,
+		&data.physicalContainerUID, &data.unobservedChildren, nil)
+	if declarationErr == nil && declared != physical {
+		existing := declared
 		if existing.Spec.Container != nil {
 			data.effectiveCommand = std_slices.Clone(existing.Spec.Container.Command)
 			data.effectiveEnv = std_slices.Clone(existing.Spec.Container.Env)
@@ -746,87 +655,8 @@ func (r *LogicalContainerReconciler) createPhysicalContainer(
 				}
 			}
 		}
-		data.physicalContainerUID = existing.UID
-		return existing, nil
 	}
-	return physical, nil
-}
-
-func (r *LogicalContainerReconciler) findPhysicalContainer(
-	ctx context.Context, container *apiv2.LogicalContainer, data *logicalContainerData,
-	reader ctrl_client.Reader, ownerUID types.UID,
-) (*apiv2.PhysicalContainer, error) {
-	var children apiv2.PhysicalContainerList
-	listErr := reader.List(ctx, &children, ctrl_client.InNamespace(container.Namespace),
-		ctrl_client.MatchingFields{logicalContainerOwnerUIDField: string(ownerUID)})
-	if listErr != nil {
-		lookupErr := fmt.Errorf("list owned physical containers: %w", listErr)
-		return nil, lookupErr
-	}
-	var owned *apiv2.PhysicalContainer
-	for i := range children.Items {
-		child := &children.Items[i]
-		if !metav1.IsControlledBy(child, container) {
-			continue
-		}
-		if owned != nil {
-			multipleErr := fmt.Errorf("%w: more than one PhysicalContainer belongs to %q",
-				errMultipleLogicalContainerBackings, container.NamespacedName())
-			data.failMissing(multipleErr.Error())
-			return nil, multipleErr
-		}
-		owned = child
-	}
-	if owned != nil {
-		data.unobservedChildren.observeCached(owned)
-		if (data.physicalContainerUID != "" && owned.UID != data.physicalContainerUID) || !hasFinalizer(owned, LogicalBackingFinalizer) {
-			identityErr := fmt.Errorf("physical container %q UID or logical hold changed", owned.NamespacedName())
-			data.failMissing(identityErr.Error())
-			return nil, identityErr
-		}
-		data.physicalContainerUID = owned.UID
-	}
-	return owned, nil
-}
-
-func (r *LogicalContainerReconciler) findPhysicalContainerImage(
-	ctx context.Context, container *apiv2.LogicalContainer, data *logicalContainerData,
-	reader ctrl_client.Reader, ownerUID types.UID,
-) (*apiv2.PhysicalContainerImage, error) {
-	if container.Spec.Container == nil || container.Spec.Container.Image == nil {
-		return nil, nil
-	}
-	var children apiv2.PhysicalContainerImageList
-	listErr := reader.List(ctx, &children, ctrl_client.InNamespace(container.Namespace),
-		ctrl_client.MatchingFields{logicalContainerOwnerUIDField: string(ownerUID)})
-	if listErr != nil {
-		lookupErr := fmt.Errorf("list owned physical images: %w", listErr)
-		return nil, lookupErr
-	}
-	var owned *apiv2.PhysicalContainerImage
-	for i := range children.Items {
-		child := &children.Items[i]
-		if !metav1.IsControlledBy(child, container) {
-			continue
-		}
-		if owned != nil {
-			multipleErr := fmt.Errorf("%w: more than one PhysicalContainerImage belongs to %q",
-				errMultipleLogicalContainerBackings, container.NamespacedName())
-			data.failMissing(multipleErr.Error())
-			return nil, multipleErr
-		}
-		owned = child
-	}
-	if owned != nil {
-		data.unobservedChildren.observeCached(owned)
-		if (data.physicalImageUID != "" && owned.UID != data.physicalImageUID) || !hasFinalizer(owned, LogicalBackingFinalizer) {
-			identityErr := fmt.Errorf("physical image %q UID or logical hold changed", owned.NamespacedName())
-			data.failMissing(identityErr.Error())
-			return nil, identityErr
-		}
-		data.physicalImageUID = owned.UID
-	}
-	return owned, nil
+	return declared, declarationErr
 }
 
 func handleLogicalContainerRunning(
@@ -840,32 +670,38 @@ func handleLogicalContainerRunning(
 			change |= additionalReconciliationNeeded
 		}
 	}
-	physical, getErr := reconciler.findPhysicalContainer(ctx, container, data, reconciler.Client, container.UID)
+	physical, getErr := findOwnedPhysicalContainer(ctx, reconciler.Client, reconciler.NoCacheClient,
+		container, logicalContainerOwnerUIDField, data.unobservedChildren, &data.physicalContainerUID, nil, data.failMissing)
 	if getErr != nil {
 
-		log.Error(getErr, "Failed to get running container backing")
+		log.Error(getErr, "Failed to get running physical container")
 		return change | additionalReconciliationNeeded
 	}
 	if physical == nil {
-		data.failMissing("The backing PhysicalContainer is no longer available.")
+		data.failMissing("The PhysicalContainer is no longer available.")
 		return additionalReconciliationNeeded
 	}
-	change |= applyLogicalContainerBackingStatus(container, physical)
+	change |= applyLogicalContainerPhysicalStatus(container, physical)
 	data.updateLifecycleFromPhysicalContainer(physical)
 	if data.terminal() {
 		return change | additionalReconciliationNeeded
 	}
 	if container.Spec.Stop && !data.terminal() {
 		change |= reconciler.settleLogicalContainerObservedLease(ctx, container, data, physical, log)
-		return change | reconciler.requestBackingStop(ctx, physical, data, log)
+		if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
+			data.message = fmt.Sprintf("Failed to forward logical container stop request: %v", stopErr)
+		}
+		return change | additionalReconciliationNeeded
 	}
-	startupImage, imageErr := reconciler.findPhysicalContainerImage(ctx, container, data, reconciler.Client, container.UID)
+	startupImage, imageErr := findOwnedPhysicalContainerImage(ctx, reconciler.Client, reconciler.NoCacheClient,
+		container, container.Spec.Container != nil && container.Spec.Container.Image != nil,
+		logicalContainerOwnerUIDField, data.unobservedChildren, &data.physicalImageUID, nil, data.failMissing)
 	if imageErr != nil {
 
 		log.Error(imageErr, "Failed to get running container startup image")
 		return change | additionalReconciliationNeeded
 	} else if startupImage != nil {
-		change |= applyLogicalContainerStartupImageStatus(container, startupImage)
+		change |= applyStartupImageLogs(&container.Status.StartupLogs, startupImage)
 	} else if data.physicalImageUID != "" {
 		data.failMissing("The owned PhysicalContainerImage is no longer available.")
 		return change | additionalReconciliationNeeded
@@ -888,32 +724,38 @@ func handleLogicalContainerCreating(
 	_ logicalContainerState, data *logicalContainerData, log logr.Logger,
 ) objectChange {
 	change := noChange
-	physical, getErr := reconciler.findPhysicalContainer(ctx, container, data, reconciler.Client, container.UID)
+	physical, getErr := findOwnedPhysicalContainer(ctx, reconciler.Client, reconciler.NoCacheClient,
+		container, logicalContainerOwnerUIDField, data.unobservedChildren, &data.physicalContainerUID, nil, data.failMissing)
 	if getErr != nil {
 
-		log.Error(getErr, "Failed to get creating container backing")
+		log.Error(getErr, "Failed to get creating physical container")
 		return additionalReconciliationNeeded
 	}
 	if physical == nil {
 		data.message = "Waiting to observe the owned PhysicalContainer."
 		return additionalReconciliationNeeded
 	}
-	change |= applyLogicalContainerBackingStatus(container, physical)
+	change |= applyLogicalContainerPhysicalStatus(container, physical)
 	if container.Spec.Stop {
 		data.updateLifecycleFromPhysicalContainer(physical)
 		change |= reconciler.settleLogicalContainerObservedLease(ctx, container, data, physical, log)
 		if !data.terminal() {
-			return change | reconciler.requestBackingStop(ctx, physical, data, log)
+			if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
+				data.message = fmt.Sprintf("Failed to forward logical container stop request: %v", stopErr)
+			}
+			return change | additionalReconciliationNeeded
 		}
 		return change | additionalReconciliationNeeded
 	}
-	startupImage, imageErr := reconciler.findPhysicalContainerImage(ctx, container, data, reconciler.Client, container.UID)
+	startupImage, imageErr := findOwnedPhysicalContainerImage(ctx, reconciler.Client, reconciler.NoCacheClient,
+		container, container.Spec.Container != nil && container.Spec.Container.Image != nil,
+		logicalContainerOwnerUIDField, data.unobservedChildren, &data.physicalImageUID, nil, data.failMissing)
 	if imageErr != nil {
 
 		log.Error(imageErr, "Failed to get creating container startup image")
 		return change | additionalReconciliationNeeded
 	} else if startupImage != nil {
-		change |= applyLogicalContainerStartupImageStatus(container, startupImage)
+		change |= applyStartupImageLogs(&container.Status.StartupLogs, startupImage)
 	}
 	previouslyStarted := data.started
 	data.updateLifecycleFromPhysicalContainer(physical)
@@ -955,31 +797,36 @@ func handleLogicalContainerUnknown(
 		data.failMissing("Logical container reached an invalid reconciliation state.")
 		return change | additionalReconciliationNeeded
 	}
-	physical, getErr := reconciler.findPhysicalContainer(ctx, container, data, reconciler.Client, container.UID)
+	physical, getErr := findOwnedPhysicalContainer(ctx, reconciler.Client, reconciler.NoCacheClient,
+		container, logicalContainerOwnerUIDField, data.unobservedChildren, &data.physicalContainerUID, nil, data.failMissing)
 	if getErr != nil {
-		log.Error(getErr, "Failed to get unknown container backing")
+		log.Error(getErr, "Failed to get unknown physical container")
 		if data.lease != nil && data.terminal() {
 			change |= reconciler.settleLogicalContainerLease(ctx, container, data, nil, log)
 		}
 		return change
 	}
 	if physical == nil {
-		data.failMissing("The backing PhysicalContainer is no longer available.")
+		data.failMissing("The PhysicalContainer is no longer available.")
 		if data.lease != nil {
 			change |= reconciler.settleLogicalContainerLease(ctx, container, data, nil, log)
 		}
 		return change
 	}
-	change |= applyLogicalContainerBackingStatus(container, physical)
+	change |= applyLogicalContainerPhysicalStatus(container, physical)
 	if container.Spec.Stop {
 		data.updateLifecycleFromPhysicalContainer(physical)
 		change |= reconciler.settleLogicalContainerObservedLease(ctx, container, data, physical, log)
 		if !data.terminal() {
-			return change | reconciler.requestBackingStop(ctx, physical, data, log)
+			if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
+				data.message = fmt.Sprintf("Failed to forward logical container stop request: %v", stopErr)
+			}
 		}
 		return change | additionalReconciliationNeeded
 	}
-	startupImage, imageErr := reconciler.findPhysicalContainerImage(ctx, container, data, reconciler.Client, container.UID)
+	startupImage, imageErr := findOwnedPhysicalContainerImage(ctx, reconciler.Client, reconciler.NoCacheClient,
+		container, container.Spec.Container != nil && container.Spec.Container.Image != nil,
+		logicalContainerOwnerUIDField, data.unobservedChildren, &data.physicalImageUID, nil, data.failMissing)
 	if imageErr != nil {
 
 		log.Error(imageErr, "Failed to get unknown container startup image")
@@ -996,7 +843,7 @@ func handleLogicalContainerUnknown(
 		return change
 	}
 	if startupImage != nil {
-		change |= applyLogicalContainerStartupImageStatus(container, startupImage)
+		change |= applyStartupImageLogs(&container.Status.StartupLogs, startupImage)
 	}
 	change |= reconciler.settleLogicalContainerObservedLease(ctx, container, data, physical, log)
 	previouslyStarted := data.started
@@ -1029,10 +876,11 @@ func handleLogicalContainerStopping(
 		log.Error(endpointErr, "Failed to withdraw stopping logical container endpoints")
 		change |= additionalReconciliationNeeded
 	}
-	physical, getErr := reconciler.findPhysicalContainer(ctx, container, data, reconciler.Client, container.UID)
+	physical, getErr := findOwnedPhysicalContainer(ctx, reconciler.Client, reconciler.NoCacheClient,
+		container, logicalContainerOwnerUIDField, data.unobservedChildren, &data.physicalContainerUID, nil, data.failMissing)
 	if getErr != nil {
 
-		log.Error(getErr, "Failed to get stopping container backing")
+		log.Error(getErr, "Failed to get stopping physical container")
 		return change | additionalReconciliationNeeded
 	}
 	if physical == nil {
@@ -1040,31 +888,19 @@ func handleLogicalContainerStopping(
 			data.state, data.reason, data.message = logicalContainerStateStopped, apiv2.LogicalContainerReasonStopped, "Stop was requested and no runtime container exists."
 			return change | additionalReconciliationNeeded
 		}
-		data.failMissing("The backing PhysicalContainer is no longer available.")
+		data.failMissing("The PhysicalContainer is no longer available.")
 		return change | additionalReconciliationNeeded
 	}
-	change |= applyLogicalContainerBackingStatus(container, physical)
+	change |= applyLogicalContainerPhysicalStatus(container, physical)
 	change |= reconciler.settleLogicalContainerObservedLease(ctx, container, data, physical, log)
 	data.updateLifecycleFromPhysicalContainer(physical)
 	if data.terminal() {
 		return change | additionalReconciliationNeeded
 	}
-	return change | reconciler.requestBackingStop(ctx, physical, data, log)
-}
-
-func (r *LogicalContainerReconciler) requestBackingStop(
-	ctx context.Context, physical *apiv2.PhysicalContainer, data *logicalContainerData, log logr.Logger,
-) objectChange {
-	if !physical.Spec.Stop {
-		patch := ctrl_client.MergeFromWithOptions(physical.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
-		update := physical.DeepCopy()
-		update.Spec.Stop = true
-		if stopErr := r.Patch(ctx, update, patch); stopErr != nil {
-			log.Error(stopErr, "Failed to forward logical container stop request")
-			data.message = fmt.Sprintf("Failed to forward logical container stop request: %v", stopErr)
-		}
+	if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
+		data.message = fmt.Sprintf("Failed to forward logical container stop request: %v", stopErr)
 	}
-	return additionalReconciliationNeeded
+	return change | additionalReconciliationNeeded
 }
 
 func handleLogicalContainerTerminal(
@@ -1081,20 +917,30 @@ func handleLogicalContainerTerminal(
 		change |= reconciler.settleLogicalContainerLease(ctx, container, data, nil, log)
 	}
 	if data.physicalContainerUID != "" {
-		lookupData := *data
-		physical, getErr := reconciler.findPhysicalContainer(ctx, container, &lookupData, reconciler.Client, container.UID)
+		lookupData := data.Clone()
+		physical, getErr := findOwnedPhysicalContainer(ctx, reconciler.Client, reconciler.NoCacheClient,
+			container, logicalContainerOwnerUIDField, lookupData.unobservedChildren, &lookupData.physicalContainerUID, nil, lookupData.failMissing)
 		if getErr != nil {
-			log.Error(getErr, "Failed to get terminal container backing")
+			log.Error(getErr, "Failed to get terminal physical container")
 		} else {
-			change |= applyLogicalContainerBackingStatus(container, physical)
+			change |= applyLogicalContainerPhysicalStatus(container, physical)
+			// A terminal logical container never leaves a container it created running; referenced and retained
+			// containers outlive their owner, as on deletion.
+			if physical != nil && !physical.Spec.Stop && physical.Spec.Container != nil && !physical.Spec.Container.RetainRuntimeContainer {
+				if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
+					change |= additionalReconciliationNeeded
+				}
+			}
 		}
 	}
-	imageLookupData := *data
-	startupImage, imageErr := reconciler.findPhysicalContainerImage(ctx, container, &imageLookupData, reconciler.Client, container.UID)
+	imageLookupData := data.Clone()
+	startupImage, imageErr := findOwnedPhysicalContainerImage(ctx, reconciler.Client, reconciler.NoCacheClient,
+		container, container.Spec.Container != nil && container.Spec.Container.Image != nil,
+		logicalContainerOwnerUIDField, imageLookupData.unobservedChildren, &imageLookupData.physicalImageUID, nil, imageLookupData.failMissing)
 	if imageErr != nil {
 		log.Error(imageErr, "Failed to get terminal container startup image")
 	} else if startupImage != nil {
-		change |= applyLogicalContainerStartupImageStatus(container, startupImage)
+		change |= applyStartupImageLogs(&container.Status.StartupLogs, startupImage)
 	}
 	return change
 }
@@ -1125,7 +971,7 @@ func (reconciler *LogicalContainerReconciler) settleLogicalContainerObservedLeas
 	return noChange
 }
 
-func applyLogicalContainerBackingStatus(
+func applyLogicalContainerPhysicalStatus(
 	container *apiv2.LogicalContainer, physical *apiv2.PhysicalContainer,
 ) objectChange {
 	change := noChange
@@ -1181,20 +1027,6 @@ func applyLogicalContainerBackingStatus(
 	return change
 }
 
-func applyLogicalContainerStartupImageStatus(
-	container *apiv2.LogicalContainer, startupImage *apiv2.PhysicalContainerImage,
-) objectChange {
-	if startupImage == nil {
-		return noChange
-	}
-	startupLogs := startupImage.GetLogSource()
-	if !reflect.DeepEqual(container.Status.StartupLogs, startupLogs) {
-		container.Status.StartupLogs = startupLogs
-		return statusChanged
-	}
-	return noChange
-}
-
 func (r *LogicalContainerReconciler) handleDeletionRequest(
 	ctx context.Context, container *apiv2.LogicalContainer, data *logicalContainerData, log logr.Logger,
 ) (change objectChange, delay AdditionalReconciliationDelay) {
@@ -1225,7 +1057,7 @@ func (r *LogicalContainerReconciler) handleDeletionRequest(
 		}
 	}()
 
-	// Endpoint failures must not prevent requesting backing deletion.
+	// Endpoint failures must not prevent requesting physical resource deletion.
 	portsDeleted, portDeleteErr := cleanupLogicalEndpoints(ctx, r.Client, r.NoCacheClient, container, logicalContainerOwnerUIDField, data.unobservedChildren)
 	if portDeleteErr != nil {
 		log.Error(portDeleteErr, "Failed to delete logical container endpoints")
@@ -1257,7 +1089,7 @@ func (r *LogicalContainerReconciler) handleDeletionRequest(
 		for i := range physicals.Items {
 			physical := &physicals.Items[i]
 			if physical.UID == data.physicalContainerUID {
-				change |= applyLogicalContainerBackingStatus(container, physical)
+				change |= applyLogicalContainerPhysicalStatus(container, physical)
 				if !data.terminal() {
 					if physical.DeletionTimestamp.IsZero() {
 						data.updateLifecycleFromPhysicalContainer(physical)
@@ -1271,7 +1103,7 @@ func (r *LogicalContainerReconciler) handleDeletionRequest(
 					}
 				}
 			}
-			deleteErr := r.deleteLogicalContainerPhysicalResource(ctx, physical)
+			deleteErr := deleteLogicalPhysicalResource(ctx, r.Client, physical)
 			if deleteErr != nil {
 				log.Error(deleteErr, "Failed to request physical container deletion", "PhysicalContainer", physical.NamespacedName())
 
@@ -1304,9 +1136,9 @@ func (r *LogicalContainerReconciler) handleDeletionRequest(
 		}
 		for i := range physicals.Items {
 			physical := &physicals.Items[i]
-			releaseErr := ReleaseLogicalBackingFinalizer(ctx, r.Client, physical)
+			releaseErr := ReleaseLogicalPhysicalHoldFinalizer(ctx, r.Client, physical)
 			if releaseErr != nil && !apierrors.IsNotFound(releaseErr) {
-				log.Error(releaseErr, "Failed to release logical container backing", "PhysicalContainer", physical.NamespacedName())
+				log.Error(releaseErr, "Failed to release logical hold on physical container", "PhysicalContainer", physical.NamespacedName())
 
 			}
 		}
@@ -1334,7 +1166,7 @@ func (r *LogicalContainerReconciler) handleDeletionRequest(
 		waiting := false
 		for i := range images.Items {
 			image := &images.Items[i]
-			deleteErr := r.deleteLogicalContainerPhysicalResource(ctx, image)
+			deleteErr := deleteLogicalPhysicalResource(ctx, r.Client, image)
 			if deleteErr != nil {
 				log.Error(deleteErr, "Failed to request physical image deletion", "PhysicalContainerImage", image.NamespacedName())
 
@@ -1349,9 +1181,9 @@ func (r *LogicalContainerReconciler) handleDeletionRequest(
 		}
 		for i := range images.Items {
 			image := &images.Items[i]
-			releaseErr := ReleaseLogicalBackingFinalizer(ctx, r.Client, image)
+			releaseErr := ReleaseLogicalPhysicalHoldFinalizer(ctx, r.Client, image)
 			if releaseErr != nil && !apierrors.IsNotFound(releaseErr) {
-				log.Error(releaseErr, "Failed to release logical image backing", "PhysicalContainerImage", image.NamespacedName())
+				log.Error(releaseErr, "Failed to release logical hold on physical image", "PhysicalContainerImage", image.NamespacedName())
 
 			}
 		}
@@ -1375,19 +1207,6 @@ func (r *LogicalContainerReconciler) handleDeletionRequest(
 	}
 	data = nil
 	return deleteFinalizer(container, logicalContainerFinalizer, log), delay
-}
-
-func (r *LogicalContainerReconciler) deleteLogicalContainerPhysicalResource(
-	ctx context.Context, resource ctrl_client.Object,
-) error {
-	if resource.GetDeletionTimestamp().IsZero() {
-		uid := resource.GetUID()
-		deleteErr := r.Delete(ctx, resource, ctrl_client.Preconditions{UID: &uid})
-		if deleteErr != nil && !apierrors.IsNotFound(deleteErr) {
-			return fmt.Errorf("delete backing physical resource: %w", deleteErr)
-		}
-	}
-	return nil
 }
 
 func (r *LogicalContainerReconciler) discardLogicalContainerData(ctx context.Context, name types.NamespacedName) error {

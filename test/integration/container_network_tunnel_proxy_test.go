@@ -91,7 +91,7 @@ func TestTunnelProxyCreateDelete(t *testing.T) {
 	require.NoError(t, err, "Could not create a ContainerNetwork object")
 
 	const serverControlPort int32 = 12393
-	simulateServerProxy(t, serverControlPort, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, serverControlPort, teInfo)
 
 	tunnelProxy := apiv1.ContainerNetworkTunnelProxy{
 		ObjectMeta: metav1.ObjectMeta{
@@ -172,7 +172,7 @@ func TestTunnelProxyDelayedNetworkCreation(t *testing.T) {
 	})
 
 	const serverControlPort int32 = 13299
-	simulateServerProxy(t, serverControlPort, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, serverControlPort, teInfo)
 
 	// Now create the ContainerNetwork that the tunnel proxy references
 	network := apiv1.ContainerNetwork{
@@ -233,7 +233,7 @@ func TestTunnelProxyRunningStatus(t *testing.T) {
 	})
 
 	const serverControlPort int32 = 26444
-	simulateServerProxy(t, serverControlPort, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, serverControlPort, teInfo)
 
 	aliases := []string{"client-proxy", "tunnel-client"}
 	tunnelProxy := apiv1.ContainerNetworkTunnelProxy{
@@ -400,7 +400,13 @@ func TestTunnelProxyRunningStatus(t *testing.T) {
 	}
 
 	physicalConnections := apiv2.PhysicalContainerNetworkConnectionList{}
-	listConnectionsErr := serverInfo.Client.List(ctx, &physicalConnections, ctrl_client.InNamespace(controllers.V1PhysicalResourcesNamespaceName))
+	// PhysicalContainers report Running before a later reconciliation creates their connection requests.
+	listConnectionsErr := wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(pollCtx context.Context) (bool, error) {
+		if listErr := serverInfo.Client.List(pollCtx, &physicalConnections, ctrl_client.InNamespace(controllers.V1PhysicalResourcesNamespaceName)); listErr != nil {
+			return false, listErr
+		}
+		return len(physicalConnections.Items) == 2, nil
+	})
 	require.NoError(t, listConnectionsErr)
 	require.Len(t, physicalConnections.Items, 2)
 	foundClientPhysicalConnection := false
@@ -557,7 +563,7 @@ func testTunnelProxyCleanup(t *testing.T, testName string, serverExitedOnStop bo
 			return fmt.Errorf("server proxy already exited: %w", &process.ErrProcessNotFound{Pid: execution.PID})
 		}
 	}
-	simulateServerProxyWithLifecycleCallbacks(t, serverControlPort, teInfo.TestProcessExecutor, nil, stopError)
+	simulateServerProxyWithLifecycleCallbacks(t, serverControlPort, teInfo, nil, stopError)
 
 	tunnelProxy := apiv1.ContainerNetworkTunnelProxy{
 		ObjectMeta: metav1.ObjectMeta{
@@ -632,7 +638,13 @@ func testTunnelProxyCleanup(t *testing.T, testName string, serverExitedOnStop bo
 	physicalNetwork := physicalNetworks.Items[0]
 
 	physicalConnections := apiv2.PhysicalContainerNetworkConnectionList{}
-	listConnectionsErr := serverInfo.Client.List(ctx, &physicalConnections, ctrl_client.InNamespace(controllers.V1PhysicalResourcesNamespaceName))
+	// The PhysicalContainer reports Running before a later reconciliation creates its connection request.
+	listConnectionsErr := wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(pollCtx context.Context) (bool, error) {
+		if listErr := serverInfo.Client.List(pollCtx, &physicalConnections, ctrl_client.InNamespace(controllers.V1PhysicalResourcesNamespaceName)); listErr != nil {
+			return false, listErr
+		}
+		return len(physicalConnections.Items) == 1, nil
+	})
 	require.NoError(t, listConnectionsErr)
 	require.Len(t, physicalConnections.Items, 1)
 	physicalConnection := physicalConnections.Items[0]
@@ -1134,7 +1146,7 @@ func TestTunnelProxyTunnelCreate(t *testing.T) {
 	require.NoError(t, err, "Could not create a ContainerNetwork object")
 
 	const serverControlPort int32 = 32965
-	simulateServerProxy(t, serverControlPort, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, serverControlPort, teInfo)
 
 	const tunnelCount = 1
 	const serverServicePort int32 = 28270
@@ -1202,7 +1214,7 @@ func TestTunnelProxyRecoveryRetriesLostPreparationRequest(t *testing.T) {
 
 	network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: testName + "-network"}}
 	require.NoError(t, serverInfo.Client.Create(ctx, network))
-	simulateServerProxy(t, 32967, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, 32967, teInfo)
 	const originalServerPort int32 = 28272
 	tunnelData := prepareTunnelServices(
 		t,
@@ -1327,7 +1339,7 @@ func TestTunnelProxyLostPreferredPortResponseDoesNotOrphanTunnel(t *testing.T) {
 
 	network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: testName + "-network"}}
 	require.NoError(t, serverInfo.Client.Create(ctx, network))
-	simulateServerProxy(t, 32968, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, 32968, teInfo)
 	const serverServicePort int32 = 28273
 	tunnelData := prepareTunnelServices(
 		t,
@@ -1445,7 +1457,7 @@ func TestTunnelProxyTunnelCreateFallsBackToRandomPort(t *testing.T) {
 	require.NoError(t, err, "Could not create a ContainerNetwork object")
 
 	const serverControlPort int32 = 32966
-	simulateServerProxy(t, serverControlPort, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, serverControlPort, teInfo)
 
 	const tunnelCount = 1
 	const serverServicePort int32 = 28271
@@ -1621,7 +1633,7 @@ func TestTunnelProxyTunnelFailure(t *testing.T) {
 	require.NoError(t, err, "Could not create a ContainerNetwork object")
 
 	const serverControlPort int32 = 33456
-	simulateServerProxy(t, serverControlPort, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, serverControlPort, teInfo)
 
 	const tunnelCount = 1
 	const serverServicePort int32 = 29381
@@ -1698,7 +1710,7 @@ func TestTunnelProxyClosesControlConnectionsAfterPreparation(t *testing.T) {
 
 	network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: testName + "-network"}}
 	require.NoError(t, serverInfo.Client.Create(ctx, network))
-	simulateServerProxy(t, 33457, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, 33457, teInfo)
 	tunnelData := prepareTunnelServices(t, ctx, serverInfo.Client, teInfo.TestTunnelControlClient, 1, testName, 29382)[0]
 	require.True(t, teInfo.TestTunnelControlClient.DisableTunnel(tunnelData.fingerprint))
 	tunnelProxy := &apiv1.ContainerNetworkTunnelProxy{
@@ -1782,7 +1794,7 @@ func TestTunnelProxyServerServiceTransition(t *testing.T) {
 	require.NoError(t, err, "Could not create a ContainerNetwork object")
 
 	const serverControlPort int32 = 34567
-	simulateServerProxy(t, serverControlPort, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, serverControlPort, teInfo)
 
 	const tunnelCount = 1
 	const serverServicePort int32 = 30123
@@ -1900,7 +1912,7 @@ func TestTunnelProxySuspendsTunnelWithoutClientService(t *testing.T) {
 	require.NoError(t, startupErr)
 	network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: testName + "-network"}}
 	require.NoError(t, server.Client.Create(ctx, network))
-	simulateServerProxy(t, 16806, environment.TestProcessExecutor)
+	simulateServerProxy(t, 16806, environment)
 	tunnel := prepareTunnelServices(t, ctx, server.Client, environment.TestTunnelControlClient, 1, testName, 31120)[0]
 	proxy := &apiv1.ContainerNetworkTunnelProxy{
 		ObjectMeta: metav1.ObjectMeta{Name: testName},
@@ -1964,7 +1976,7 @@ func TestTunnelProxyMultipleTunnels(t *testing.T) {
 	require.NoError(t, networkCreateErr, "Could not create a ContainerNetwork object")
 
 	const serverControlPort int32 = 45890
-	simulateServerProxy(t, serverControlPort, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, serverControlPort, teInfo)
 
 	const tunnelCount = 3
 	const serverServicePortRangeStart int32 = 40110
@@ -2060,7 +2072,7 @@ func TestTunnelProxyRetriesSpecRemovalDeletion(t *testing.T) {
 
 	network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: testName + "-network"}}
 	require.NoError(t, serverInfo.Client.Create(ctx, network))
-	simulateServerProxy(t, 45891, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, 45891, teInfo)
 	tunnelData := prepareTunnelServices(t, ctx, serverInfo.Client, teInfo.TestTunnelControlClient, 1, testName, 40120)[0]
 	tunnelProxy := &apiv1.ContainerNetworkTunnelProxy{
 		ObjectMeta: metav1.ObjectMeta{Name: testName},
@@ -2122,7 +2134,7 @@ func TestTunnelProxyClientProxyAliases(t *testing.T) {
 	require.NoError(t, err, "Could not create a ContainerNetwork object")
 
 	const serverControlPort int32 = 14993
-	simulateServerProxy(t, serverControlPort, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, serverControlPort, teInfo)
 
 	expectedAliases := []string{"web", "frontend", "proxy"}
 
@@ -2242,7 +2254,7 @@ func TestTunnelProxyServerStartupFailure(t *testing.T) {
 
 	require.NoError(t, serverInfo.Client.Delete(ctx, failedProxy))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, serverInfo.Client, failedProxy)
-	simulateServerProxy(t, 15679, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, 15679, teInfo)
 	recreatedProxy := &apiv1.ContainerNetworkTunnelProxy{
 		ObjectMeta: metav1.ObjectMeta{Name: tunnelProxy.Name},
 		Spec:       tunnelProxy.Spec,
@@ -2510,7 +2522,7 @@ func TestTunnelProxyConfigurationFailureCleansUpWithoutRelaunching(t *testing.T)
 	require.WithinDuration(t, handle.IdentityTime, failedProxy.Status.ServerProxyStartupTimestamp.Time, time.Microsecond)
 	require.Contains(t, failedProxy.Status.Message, "Failed to read server proxy configuration:")
 	require.NoError(t, teInfo.TestProcessExecutor.CheckProcessRunning(handle))
-	simulateServerProxy(t, 15680, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, 15680, teInfo)
 	completedProxy := waitObjectAssumesStateEx(t, ctx, serverInfo.Client, proxy.NamespacedName(), func(current *apiv1.ContainerNetworkTunnelProxy) (bool, error) {
 		return current.Status.State == apiv1.ContainerNetworkTunnelProxyStateFailed && current.Status.ServerProxyProcessID == nil, nil
 	})
@@ -2732,7 +2744,7 @@ func TestTunnelProxyServerUnexpectedExit(t *testing.T) {
 	require.NoError(t, err, "Could not create a ContainerNetwork object")
 
 	const serverControlPort int32 = 15678
-	simulateServerProxy(t, serverControlPort, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, serverControlPort, teInfo)
 
 	tunnelProxy := apiv1.ContainerNetworkTunnelProxy{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2909,7 +2921,7 @@ func testTunnelProxyClientFailure(
 	require.NoError(t, err, "Could not create a ContainerNetwork object")
 
 	const serverControlPort int32 = 16789
-	simulateServerProxy(t, serverControlPort, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, serverControlPort, teInfo)
 
 	tunnelProxy := apiv1.ContainerNetworkTunnelProxy{
 		ObjectMeta: metav1.ObjectMeta{
@@ -3132,7 +3144,7 @@ func TestTunnelProxyRecoveryUsesSeparateStateInitializers(t *testing.T) {
 	const name = "recovery-state-initializers"
 	network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: name + "-network"}}
 	require.NoError(t, server.Client.Create(ctx, network))
-	simulateServerProxy(t, 16784, environment.TestProcessExecutor)
+	simulateServerProxy(t, 16784, environment)
 	tunnel := prepareTunnelServices(t, ctx, server.Client, environment.TestTunnelControlClient, 1, name, 28272)[0]
 	resource := &apiv1.ContainerNetworkTunnelProxy{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
@@ -3229,7 +3241,7 @@ func TestTunnelProxyRecoveryCarriesTunnelStatusesToReplacementPair(t *testing.T)
 	require.NoError(t, startupErr)
 	network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: testName + "-network"}}
 	require.NoError(t, server.Client.Create(ctx, network))
-	simulateServerProxy(t, 16805, environment.TestProcessExecutor)
+	simulateServerProxy(t, 16805, environment)
 	tunnels := prepareTunnelServices(t, ctx, server.Client, environment.TestTunnelControlClient, 2, testName, 31110)
 	readyTunnel, failingTunnel := tunnels[0], tunnels[1]
 	require.True(t, environment.TestTunnelControlClient.DisableTunnel(failingTunnel.fingerprint))
@@ -3630,7 +3642,7 @@ func TestTunnelProxyRecoveryPrunesRemovedPortReservations(t *testing.T) {
 		},
 	)
 	require.NoError(t, startupErr)
-	simulateServerProxy(t, 16787, environment.TestProcessExecutor)
+	simulateServerProxy(t, 16787, environment)
 	network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: testName + "-network"}}
 	require.NoError(t, server.Client.Create(ctx, network))
 	tunnels := prepareTunnelServices(t, ctx, server.Client, environment.TestTunnelControlClient, 2, testName, 31020)
@@ -3746,7 +3758,7 @@ func TestTunnelProxyCreateConflictPreservesPhysicalIdentity(t *testing.T) {
 	)
 	require.NoError(t, startupErr)
 	require.NotNil(t, staleClient)
-	simulateServerProxy(t, 16785, environment.TestProcessExecutor)
+	simulateServerProxy(t, 16785, environment)
 	network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: "create-conflict-network"}}
 	require.NoError(t, server.Client.Create(ctx, network))
 	proxy := &apiv1.ContainerNetworkTunnelProxy{
@@ -3828,7 +3840,7 @@ func TestTunnelProxyCreateConflictPreservesForeignPhysicalContainer(t *testing.T
 	)
 	require.NoError(t, startupErr)
 	require.NotNil(t, conflictClient)
-	simulateServerProxy(t, 16786, environment.TestProcessExecutor)
+	simulateServerProxy(t, 16786, environment)
 	network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: "foreign-create-conflict-network"}}
 	require.NoError(t, server.Client.Create(ctx, network))
 	proxy := &apiv1.ContainerNetworkTunnelProxy{
@@ -4170,7 +4182,7 @@ func createRunningTunnelProxy(
 	server, environment, startErr := StartTestEnvironmentWithOptions(t, ctx,
 		ServiceController|NetworkController|ContainerNetworkTunnelProxyController, t.Name(), t.TempDir(), options)
 	require.NoError(t, startErr)
-	simulateServerProxy(t, 16783, environment.TestProcessExecutor)
+	simulateServerProxy(t, 16783, environment)
 	network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: name + "-network"}}
 	require.NoError(t, server.Client.Create(ctx, network))
 	resource := &apiv1.ContainerNetworkTunnelProxy{
@@ -4212,7 +4224,7 @@ func TestTunnelProxyMissingInMemoryStateFailsOrDeletesSafely(t *testing.T) {
 		},
 	)
 	require.NoError(t, startErr)
-	simulateServerProxy(t, 16790, environment.TestProcessExecutor)
+	simulateServerProxy(t, 16790, environment)
 
 	network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: "missing-pd-network"}}
 	require.NoError(t, server.Client.Create(ctx, network))
@@ -4498,7 +4510,7 @@ func TestTunnelProxyShutdownDrainStopsStartingServerAndCleansImageArchive(t *tes
 			},
 		)
 		require.NoError(t, startErr)
-		simulateServerProxy(t, 16792, environment.TestProcessExecutor)
+		simulateServerProxy(t, 16792, environment)
 
 		network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: "drain-image-archive-network"}}
 		require.NoError(t, server.Client.Create(ctx, network))
@@ -4691,7 +4703,7 @@ func TestTunnelProxySharedServerServiceAndReaddedDeletingTunnel(t *testing.T) {
 		},
 	)
 	require.NoError(t, startErr)
-	simulateServerProxy(t, 16793, environment.TestProcessExecutor)
+	simulateServerProxy(t, 16793, environment)
 
 	network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: testName + "-network"}}
 	require.NoError(t, server.Client.Create(ctx, network))
@@ -4816,7 +4828,7 @@ func TestTunnelProxyEndpointCacheEvictionAndRecoveryWithdrawalRetry(t *testing.T
 		},
 	)
 	require.NoError(t, startErr)
-	simulateServerProxy(t, 16794, environment.TestProcessExecutor)
+	simulateServerProxy(t, 16794, environment)
 
 	network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: testName + "-network"}}
 	require.NoError(t, server.Client.Create(ctx, network))
@@ -5047,7 +5059,7 @@ func TestTunnelProxyCanceledReconcileDuringSecurityConfigDoesNotFail(t *testing.
 		},
 	)
 	require.NoError(t, startErr)
-	simulateServerProxy(t, 16795, environment.TestProcessExecutor)
+	simulateServerProxy(t, 16795, environment)
 
 	network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: "canceled-sec-config-network"}}
 	require.NoError(t, server.Client.Create(ctx, network))
@@ -5531,22 +5543,23 @@ func shutdownAdvancedTestEnvironment(
 func simulateServerProxy(
 	t *testing.T,
 	serverControlPort int32,
-	tpe *internal_testutil.TestProcessExecutor,
+	environment *TestEnvironmentInfo,
 ) {
-	simulateServerProxyWithLifecycleCallbacks(t, serverControlPort, tpe, nil, nil)
+	simulateServerProxyWithLifecycleCallbacks(t, serverControlPort, environment, nil, nil)
 }
 
 func simulateServerProxyWithLifecycleCallbacks(
 	t *testing.T,
 	serverControlPort int32,
-	tpe *internal_testutil.TestProcessExecutor,
+	environment *TestEnvironmentInfo,
 	onStartup func(),
 	stopError func(*internal_testutil.ProcessExecution) error,
 ) {
 	dcpPath, dcpPathErr := dcppaths.GetDcpExePath()
 	require.NoError(t, dcpPathErr, "Could not get DCP executable path")
 
-	tpe.InstallAutoExecution(internal_testutil.AutoExecution{
+	controlEndpoint := networking.AddressAndPort(networking.IPv4LocalhostDefaultAddress, serverControlPort)
+	environment.TestProcessExecutor.InstallAutoExecution(internal_testutil.AutoExecution{
 		Condition: internal_testutil.ProcessSearchCriteria{
 			Command: []string{dcpPath, "tunnel-server"},
 		},
@@ -5576,6 +5589,8 @@ func simulateServerProxyWithLifecycleCallbacks(
 				return 1
 			}
 
+			// The simulated server's tunnels end with it, as they do with a dcptun process.
+			defer environment.TestTunnelControlClient.ResetEndpoint(controlEndpoint)
 			select {
 			case <-pe.Signal:
 			case <-t.Context().Done():
@@ -6229,7 +6244,7 @@ func TestTunnelProxyDeletingTunnelAfterLostPrepareResponseCleansUpProxy(t *testi
 		},
 	)
 	require.NoError(t, startErr)
-	simulateServerProxy(t, 16802, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, 16802, teInfo)
 
 	network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: testName + "-network"}}
 	require.NoError(t, serverInfo.Client.Create(ctx, network))
@@ -6394,6 +6409,8 @@ func TestTunnelProxyConfigReadTimeoutRecoversAndInvalidPortFails(t *testing.T) {
 type stderrCaptureLogSink struct {
 	inner       logr.LogSink
 	stderrFound *concurrency.ValuePromise[string]
+	// errorLogged, if set, receives the message of every Error-level log entry.
+	errorLogged func(string)
 }
 
 func (s *stderrCaptureLogSink) Init(info logr.RuntimeInfo) {
@@ -6416,6 +6433,9 @@ func (s *stderrCaptureLogSink) Info(level int, msg string, keysAndValues ...any)
 }
 
 func (s *stderrCaptureLogSink) Error(err error, msg string, keysAndValues ...any) {
+	if s.errorLogged != nil {
+		s.errorLogged(msg)
+	}
 	for idx := 0; idx+1 < len(keysAndValues); idx += 2 {
 		if key, ok := keysAndValues[idx].(string); ok && key == "ServerStderr" {
 			if val, valOK := keysAndValues[idx+1].(string); valOK && val != "" {
@@ -6433,7 +6453,7 @@ func (s *stderrCaptureLogSink) WithValues(keysAndValues ...any) logr.LogSink {
 	if s.inner != nil {
 		nextInner = s.inner.WithValues(keysAndValues...)
 	}
-	return &stderrCaptureLogSink{inner: nextInner, stderrFound: s.stderrFound}
+	return &stderrCaptureLogSink{inner: nextInner, stderrFound: s.stderrFound, errorLogged: s.errorLogged}
 }
 
 func (s *stderrCaptureLogSink) WithName(name string) logr.LogSink {
@@ -6441,7 +6461,7 @@ func (s *stderrCaptureLogSink) WithName(name string) logr.LogSink {
 	if s.inner != nil {
 		nextInner = s.inner.WithName(name)
 	}
-	return &stderrCaptureLogSink{inner: nextInner, stderrFound: s.stderrFound}
+	return &stderrCaptureLogSink{inner: nextInner, stderrFound: s.stderrFound, errorLogged: s.errorLogged}
 }
 
 // Verifies that server-proxy output files are removed when a running proxy is deleted,
@@ -6471,7 +6491,7 @@ func TestTunnelProxyCleansUpServerOutputFilesAndLogsFailedStartStderr(t *testing
 	require.NoError(t, startErr)
 
 	// 1. Verify a running proxy's stdout/stderr files are deleted when the proxy is deleted.
-	simulateServerProxy(t, 16804, teInfo.TestProcessExecutor)
+	simulateServerProxy(t, 16804, teInfo)
 	network := &apiv1.ContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: "output-cleanup-network"}}
 	require.NoError(t, serverInfo.Client.Create(ctx, network))
 	runningProxy := &apiv1.ContainerNetworkTunnelProxy{

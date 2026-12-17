@@ -192,7 +192,7 @@ func extractBuildContextArchive(
 				return fmt.Errorf("stage build context directory %q: %w", header.Name, directoryErr)
 			}
 		case tar.TypeReg, tar.TypeRegA:
-			if stageErr := writeBuildContextFile(ctx, destination, archiveReader, nil); stageErr != nil {
+			if stageErr := writeBuildContextFile(ctx, destination, archiveReader); stageErr != nil {
 				return fmt.Errorf("stage build context file %q: %w", header.Name, stageErr)
 			}
 		default:

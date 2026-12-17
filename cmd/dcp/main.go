@@ -28,6 +28,9 @@ const (
 )
 
 func main() {
+	// Logger setup can write to stderr before the executing command, and thus its SIGPIPE handling, is known.
+	cmdutil.HandleSigpipeSignalsDuringStartup()
+
 	logName := "dcp"
 	if len(os.Args) > 1 && osutil.HasOnlyValidFilenameChars(os.Args[1]) && os.Args[1][0] != '-' {
 		// Use the command name as part of the log file name, instead of just "dcp", which is the same for all invocations.
@@ -63,9 +66,11 @@ func main() {
 		cmdutil.ErrorExit(log, err, errSetup)
 	}
 
-	err = root.ExecuteContext(ctx)
-	if err != nil {
-		cmdutil.ErrorExit(log, err, errCommand)
+	executedCmd, executeErr := root.ExecuteContextC(ctx)
+	// Covers command lines that fail before the command starts executing.
+	cmdutil.ApplyCommandSigpipeSignalHandling(executedCmd)
+	if executeErr != nil {
+		cmdutil.ErrorExit(log, executeErr, errCommand)
 	} else {
 		log.Flush()
 	}

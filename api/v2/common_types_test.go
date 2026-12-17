@@ -7,9 +7,11 @@ package v2
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	apiserver_resource "github.com/tilt-dev/tilt-apiserver/pkg/server/builder/resource"
 	apiserver_resourcestrategy "github.com/tilt-dev/tilt-apiserver/pkg/server/builder/resource/resourcestrategy"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -26,6 +28,62 @@ func TestPersistentResourcesValidateCreationAndUpdates(t *testing.T) {
 			t.Parallel()
 			require.Implements(t, (*apiserver_resourcestrategy.Validater)(nil), resource)
 			require.Implements(t, (*apiserver_resourcestrategy.ValidateUpdater)(nil), resource)
+		})
+	}
+}
+
+// Verifies that every persisted V2 resource starts at generation 1 on create, ignoring client-supplied
+// values, and that resources with a spec keep the stored generation when an update leaves the spec unchanged.
+func TestPersistentResourcesMaintainGeneration(t *testing.T) {
+	t.Parallel()
+	for _, resource := range PersistentTypes {
+		t.Run(resource.GetGroupVersionResource().Resource, func(t *testing.T) {
+			t.Parallel()
+			require.Implements(t, (*apiserver_resourcestrategy.PrepareForCreater)(nil), resource)
+			created := resource.New().(apiserver_resource.Object)
+			created.GetObjectMeta().Generation = 7
+			created.(apiserver_resourcestrategy.PrepareForCreater).PrepareForCreate(context.Background())
+			require.Equal(t, int64(1), created.GetObjectMeta().Generation)
+
+			if !reflect.ValueOf(resource).Elem().FieldByName("Spec").IsValid() {
+				return
+			}
+			require.Implements(t, (*apiserver_resourcestrategy.PrepareForUpdater)(nil), resource)
+			old := resource.New().(apiserver_resource.Object)
+			old.GetObjectMeta().Generation = 3
+			updated := resource.New().(apiserver_resource.Object)
+			updated.GetObjectMeta().Generation = 7
+			updated.(apiserver_resourcestrategy.PrepareForUpdater).PrepareForUpdate(context.Background(), old)
+			require.Equal(t, int64(3), updated.GetObjectMeta().Generation)
+		})
+	}
+}
+
+// Verifies that prepareGenerationForUpdate keeps the stored generation for semantically equal specs,
+// increments it for spec changes, and ignores the generation supplied with the update.
+func TestPrepareGenerationForUpdate(t *testing.T) {
+	t.Parallel()
+	type testSpec struct {
+		Stop bool
+		Args []string
+	}
+	testCases := []struct {
+		name               string
+		spec               testSpec
+		oldSpec            testSpec
+		expectedGeneration int64
+	}{
+		{name: "unchanged spec", spec: testSpec{Args: []string{"a"}}, oldSpec: testSpec{Args: []string{"a"}}, expectedGeneration: 4},
+		{name: "nil and empty slices are equal", spec: testSpec{Args: []string{}}, oldSpec: testSpec{}, expectedGeneration: 4},
+		{name: "changed spec", spec: testSpec{Stop: true}, oldSpec: testSpec{}, expectedGeneration: 5},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			objectMeta := metav1.ObjectMeta{Generation: 42}
+			oldObjectMeta := metav1.ObjectMeta{Generation: 4}
+			prepareGenerationForUpdate(&objectMeta, &oldObjectMeta, &testCase.spec, &testCase.oldSpec)
+			require.Equal(t, testCase.expectedGeneration, objectMeta.Generation)
 		})
 	}
 }

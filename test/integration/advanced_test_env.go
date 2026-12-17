@@ -35,8 +35,6 @@ type AdvancedTestEnvironmentInfo struct {
 
 // AdvancedTestEnvironmentOptions customizes the API server and container orchestrator used by an advanced test environment.
 type AdvancedTestEnvironmentOptions struct {
-	// ReconciliationTiming overrides the default fast V2 controller timing for timing-sensitive tests.
-	ReconciliationTiming  *controllers.ReconciliationTiming
 	ApiServerFlags        ctrl_testutil.ApiServerFlag
 	ContainerOrchestrator containers.ContainerOrchestrator
 }
@@ -90,9 +88,6 @@ func StartAdvancedTestEnvironmentWithOptions(
 	error,
 ) {
 	timing := testReconciliationTiming
-	if options.ReconciliationTiming != nil {
-		timing = *options.ReconciliationTiming
-	}
 	inclCtrl |= NamespaceController
 	if inclCtrl&ContainerNetworkTunnelProxyController != 0 {
 		inclCtrl |= PhysicalContainerImageController | PhysicalContainerController | PhysicalContainerNetworkController
@@ -134,9 +129,11 @@ func StartAdvancedTestEnvironmentWithOptions(
 		// This avoids a bunch of shutdown errors from the manager.
 		<-managerDone.Wait()
 
-		serverInfo.Dispose()
-		stateStoreCleanup()
+		// Test resources are released before the API server disposal completes, so a completed
+		// shutdown guarantees that they are released, but never while the manager is still running.
 		pe.Dispose()
+		stateStoreCleanup()
+		serverInfo.Dispose()
 	})
 
 	opts := controllers.NewControllerManagerOptions(ctx, serverInfo.Client.Scheme(), log)
@@ -293,6 +290,23 @@ func StartAdvancedTestEnvironmentWithOptions(
 		}
 		if logicalProcessSetupErr := logicalProcessR.SetupWithManager(mgr, instanceTag+"-LogicalProcessReconciler"); logicalProcessSetupErr != nil {
 			return nil, nil, fmt.Errorf("failed to initialize LogicalProcess reconciler: %w", logicalProcessSetupErr)
+		}
+	}
+
+	if inclCtrl&ProjectController != 0 {
+		projectProcessR := controllers.NewProjectProcessReconciler(ctx, mgr.GetClient(), mgr.GetAPIReader(), log.WithName("ProjectProcessReconciler"), pe)
+		if timingErr := projectProcessR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure ProjectProcess reconciliation timing: %w", timingErr)
+		}
+		if setupErr := projectProcessR.SetupWithManager(mgr, instanceTag+"-ProjectProcessReconciler"); setupErr != nil {
+			return nil, nil, fmt.Errorf("failed to initialize ProjectProcess reconciler: %w", setupErr)
+		}
+		projectContainerR := controllers.NewProjectContainerReconciler(ctx, mgr.GetClient(), mgr.GetAPIReader(), log.WithName("ProjectContainerReconciler"), serverInfo.ContainerOrchestrator.Name())
+		if timingErr := projectContainerR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure ProjectContainer reconciliation timing: %w", timingErr)
+		}
+		if setupErr := projectContainerR.SetupWithManager(mgr, instanceTag+"-ProjectContainerReconciler"); setupErr != nil {
+			return nil, nil, fmt.Errorf("failed to initialize ProjectContainer reconciler: %w", setupErr)
 		}
 	}
 

@@ -164,7 +164,7 @@ func requireSchemaMigrationVersion(
 	t.Helper()
 
 	query := fmt.Sprintf(`SELECT version, dirty FROM %s LIMIT 1`, quoteSQLiteIdentifier(tableName))
-	row := store.db.QueryRowContext(ctx, query)
+	row := store.db.Load().QueryRowContext(ctx, query)
 	var version int
 	var dirty bool
 	require.NoError(t, row.Scan(&version, &dirty))
@@ -362,7 +362,7 @@ func testResourceLeaseOwner(t *testing.T, identityOffset time.Duration) (process
 func setResourceLeaseUpdatedAt(t *testing.T, ctx context.Context, store *Store, resourceKey string, updatedAt time.Time) {
 	t.Helper()
 
-	_, updateErr := store.db.ExecContext(
+	_, updateErr := store.db.Load().ExecContext(
 		ctx,
 		`UPDATE resource_locks SET updated_at_unix_nano = ? WHERE resource_key = ?`,
 		unixNano(updatedAt),
@@ -382,7 +382,7 @@ func TestOpenCreatesSchema(t *testing.T) {
 
 	require.Equal(t, storePath, store.Path())
 	require.FileExists(t, storePath)
-	requirePortAllocationsTable(t, ctx, store.db, true)
+	requirePortAllocationsTable(t, ctx, store.db.Load(), true)
 
 	requireSchemaMajorVersion(t, ctx, store, currentSchemaMajorVersion)
 	requireSchemaMinorVersion(t, ctx, store, currentSchemaMinorVersion)
@@ -401,7 +401,7 @@ func TestOpenMigratesVersionOneSchema(t *testing.T) {
 
 	requireSchemaMajorVersion(t, ctx, store, currentSchemaMajorVersion)
 	requireSchemaMinorVersion(t, ctx, store, currentSchemaMinorVersion)
-	requirePortAllocationsTable(t, ctx, store.db, true)
+	requirePortAllocationsTable(t, ctx, store.db.Load(), true)
 }
 
 func TestCurrentSchemaRemainsCompatibleWithLegacyVersionOneRunner(t *testing.T) {
@@ -454,7 +454,7 @@ func TestOpenImportsSchemaVersion2(t *testing.T) {
 
 	requireSchemaMajorVersion(t, ctx, store, currentSchemaMajorVersion)
 	requireSchemaMinorVersion(t, ctx, store, currentSchemaMinorVersion)
-	row := store.db.QueryRowContext(
+	row := store.db.Load().QueryRowContext(
 		ctx,
 		`SELECT workload_id FROM persistent_processes WHERE resource_key = ?`,
 		"executable/existing",
@@ -477,7 +477,7 @@ func TestOpenIgnoresUnknownSchemaMinorMigrations(t *testing.T) {
 		`UPDATE %s SET version = ?`,
 		quoteSQLiteIdentifier(schemaMajorVersion1Migration.minorTableName),
 	)
-	_, updateErr := store.db.ExecContext(ctx, updateQuery, 999)
+	_, updateErr := store.db.Load().ExecContext(ctx, updateQuery, 999)
 	require.NoError(t, updateErr)
 
 	reopenedStore := openTestStore(t, ctx, storePath)
@@ -498,7 +498,7 @@ func TestOpenAcceptsDirtyNewerSchemaMinorVersion(t *testing.T) {
 		`UPDATE %s SET version = ?, dirty = 1`,
 		quoteSQLiteIdentifier(schemaMajorVersion1Migration.minorTableName),
 	)
-	_, updateErr := store.db.ExecContext(ctx, updateQuery, 999)
+	_, updateErr := store.db.Load().ExecContext(ctx, updateQuery, 999)
 	require.NoError(t, updateErr)
 
 	reopenedStore := openTestStore(t, ctx, storePath)
@@ -507,7 +507,7 @@ func TestOpenAcceptsDirtyNewerSchemaMinorVersion(t *testing.T) {
 	// whether it was applied. Everything this binary needs is present either way.
 	version, found, dirty, readErr := readSchemaVersion(
 		ctx,
-		reopenedStore.db,
+		reopenedStore.db.Load(),
 		schemaMajorVersion1Migration.minorTableName,
 	)
 	require.NoError(t, readErr)
@@ -528,15 +528,15 @@ func TestOpenRecoversDirtySchemaMinorVersionWhenMigrationApplied(t *testing.T) {
 		`UPDATE %s SET dirty = 1`,
 		quoteSQLiteIdentifier(schemaMajorVersion1Migration.minorTableName),
 	)
-	_, updateErr := store.db.ExecContext(ctx, updateQuery)
+	_, updateErr := store.db.Load().ExecContext(ctx, updateQuery)
 	require.NoError(t, updateErr)
 
 	reopenedStore := openTestStore(t, ctx, storePath)
 
 	requireSchemaMajorVersion(t, ctx, reopenedStore, currentSchemaMajorVersion)
 	requireSchemaMinorVersion(t, ctx, reopenedStore, currentSchemaMinorVersion)
-	requireWorkloadIDColumn(t, ctx, reopenedStore.db, true)
-	requirePortAllocationsTable(t, ctx, reopenedStore.db, true)
+	requireWorkloadIDColumn(t, ctx, reopenedStore.db.Load(), true)
+	requirePortAllocationsTable(t, ctx, reopenedStore.db.Load(), true)
 }
 
 // Verifies that Open replays an uncommitted port-allocation migration after a dirty marker.
@@ -550,26 +550,26 @@ func TestOpenRecoversDirtySchemaMinorVersionWhenMigrationNotApplied(t *testing.T
 	store := openTestStore(t, ctx, storePath)
 	// Undo the latest minor migration's schema changes to simulate a migration that never committed,
 	// leaving only the dirty marker behind.
-	_, revertErr := store.db.ExecContext(ctx, `DROP TABLE port_allocations`)
+	_, revertErr := store.db.Load().ExecContext(ctx, `DROP TABLE port_allocations`)
 	require.NoError(t, revertErr)
 	updateQuery := fmt.Sprintf(
 		`UPDATE %s SET dirty = 1`,
 		quoteSQLiteIdentifier(schemaMajorVersion1Migration.minorTableName),
 	)
-	_, updateErr := store.db.ExecContext(ctx, updateQuery)
+	_, updateErr := store.db.Load().ExecContext(ctx, updateQuery)
 	require.NoError(t, updateErr)
-	requirePersistentVolumesTable(t, ctx, store.db, true)
-	requireVolumeOwnershipColumn(t, ctx, store.db, true)
-	requirePortAllocationsTable(t, ctx, store.db, false)
+	requirePersistentVolumesTable(t, ctx, store.db.Load(), true)
+	requireVolumeOwnershipColumn(t, ctx, store.db.Load(), true)
+	requirePortAllocationsTable(t, ctx, store.db.Load(), false)
 
 	reopenedStore := openTestStore(t, ctx, storePath)
 
 	requireSchemaMajorVersion(t, ctx, reopenedStore, currentSchemaMajorVersion)
 	requireSchemaMinorVersion(t, ctx, reopenedStore, currentSchemaMinorVersion)
-	requireWorkloadIDColumn(t, ctx, reopenedStore.db, true)
-	requirePersistentVolumesTable(t, ctx, reopenedStore.db, true)
-	requireVolumeOwnershipColumn(t, ctx, reopenedStore.db, true)
-	requirePortAllocationsTable(t, ctx, reopenedStore.db, true)
+	requireWorkloadIDColumn(t, ctx, reopenedStore.db.Load(), true)
+	requirePersistentVolumesTable(t, ctx, reopenedStore.db.Load(), true)
+	requireVolumeOwnershipColumn(t, ctx, reopenedStore.db.Load(), true)
+	requirePortAllocationsTable(t, ctx, reopenedStore.db.Load(), true)
 }
 
 // Verifies that Open adds indexed port reservations to a minor-version-3 database.
@@ -579,15 +579,15 @@ func TestOpenAddsIndexedPortReservations(t *testing.T) {
 	defer cancel()
 	storePath := filepath.Join(t.TempDir(), "state.sqlite3")
 	store := openTestStore(t, ctx, storePath)
-	_, revertErr := store.db.ExecContext(ctx, `DROP TABLE port_allocations;
+	_, revertErr := store.db.Load().ExecContext(ctx, `DROP TABLE port_allocations;
 		UPDATE schema_minor_migrations_v1 SET version = 3`)
 	require.NoError(t, revertErr)
 	reopened := openTestStore(t, ctx, storePath)
 	requireSchemaMinorVersion(t, ctx, reopened, currentSchemaMinorVersion)
-	requirePortAllocationsTable(t, ctx, reopened.db, true)
+	requirePortAllocationsTable(t, ctx, reopened.db.Load(), true)
 	var id, parent, unused int
 	var detail string
-	require.NoError(t, reopened.db.QueryRowContext(ctx,
+	require.NoError(t, reopened.db.Load().QueryRowContext(ctx,
 		"EXPLAIN QUERY PLAN SELECT ip FROM port_allocations WHERE protocol = ? AND port = ?", "TCP", 26010).
 		Scan(&id, &parent, &unused, &detail))
 	require.Contains(t, detail, "idx_port_allocations_protocol_port")
@@ -614,7 +614,7 @@ func TestOpenRecoversDirtyInitialSchemaMajorVersion(t *testing.T) {
 
 	requireSchemaMajorVersion(t, ctx, store, currentSchemaMajorVersion)
 	requireSchemaMinorVersion(t, ctx, store, currentSchemaMinorVersion)
-	requireWorkloadIDColumn(t, ctx, store.db, true)
+	requireWorkloadIDColumn(t, ctx, store.db.Load(), true)
 }
 
 func TestOpenRejectsDirtyUnknownSchemaMajorVersion(t *testing.T) {
@@ -724,8 +724,8 @@ func TestOpenRecoversDirtySchemaVersion2WhenMigrationApplied(t *testing.T) {
 
 	requireSchemaMajorVersion(t, ctx, store, currentSchemaMajorVersion)
 	requireSchemaMinorVersion(t, ctx, store, currentSchemaMinorVersion)
-	requireWorkloadIDColumn(t, ctx, store.db, true)
-	row := store.db.QueryRowContext(
+	requireWorkloadIDColumn(t, ctx, store.db.Load(), true)
+	row := store.db.Load().QueryRowContext(
 		ctx,
 		`SELECT workload_id FROM persistent_processes WHERE resource_key = ?`,
 		"executable/existing",
@@ -758,7 +758,7 @@ func TestOpenRecoversDirtySchemaVersion2WhenMigrationNotApplied(t *testing.T) {
 
 	requireSchemaMajorVersion(t, ctx, store, currentSchemaMajorVersion)
 	requireSchemaMinorVersion(t, ctx, store, currentSchemaMinorVersion)
-	requireWorkloadIDColumn(t, ctx, store.db, true)
+	requireWorkloadIDColumn(t, ctx, store.db.Load(), true)
 }
 
 // TestOpenRecoversSchemaDirtiedByOlderDcp covers how a dirty marker is produced in practice: a store
@@ -798,7 +798,7 @@ func TestOpenRecoversSchemaDirtiedByOlderDcp(t *testing.T) {
 
 	requireSchemaMajorVersion(t, ctx, recovered, currentSchemaMajorVersion)
 	requireSchemaMinorVersion(t, ctx, recovered, currentSchemaMinorVersion)
-	requireWorkloadIDColumn(t, ctx, recovered.db, true)
+	requireWorkloadIDColumn(t, ctx, recovered.db.Load(), true)
 }
 
 func TestOpenWithExplicitPathRejectsPermissiveExistingParentDirectory(t *testing.T) {
@@ -882,7 +882,7 @@ func TestOpenConfiguresWALAutoCheckpoint(t *testing.T) {
 	storePath := filepath.Join(t.TempDir(), "state.sqlite3")
 	store := openTestStore(t, ctx, storePath)
 
-	row := store.db.QueryRowContext(ctx, "PRAGMA wal_autocheckpoint")
+	row := store.db.Load().QueryRowContext(ctx, "PRAGMA wal_autocheckpoint")
 	var autoCheckpointPages int
 	require.NoError(t, row.Scan(&autoCheckpointPages))
 	require.Equal(t, defaultWALAutoCheckpointPages, autoCheckpointPages)
@@ -1312,7 +1312,7 @@ func TestDeleteInactiveResourceLeasesUsesOwnerProcessIdentity(t *testing.T) {
 	require.NoError(t, activeAcquireErr)
 	_, staleAcquireErr := store1.AcquireResourceLease(ctx, testLeasableResource("container/stale"), staleOwner, time.Minute)
 	require.NoError(t, staleAcquireErr)
-	_, invalidOwnerInsertErr := store1.db.ExecContext(
+	_, invalidOwnerInsertErr := store1.db.Load().ExecContext(
 		ctx,
 		`INSERT INTO resource_locks(resource_key, owner_pid, owner_identity_time, updated_at_unix_nano)
 		 VALUES(?, ?, ?, ?)`,
@@ -1676,7 +1676,7 @@ func TestPortReservationStoresIPAsBlob(t *testing.T) {
 	require.NoError(t, reserveErr)
 
 	require.Equal(t, netip.MustParseAddr("::1"), reservation.IP)
-	row := store.db.QueryRowContext(ctx, `SELECT typeof(ip), length(ip) FROM port_allocations WHERE protocol = ? AND port = ?`, "TCP", 26007)
+	row := store.db.Load().QueryRowContext(ctx, `SELECT typeof(ip), length(ip) FROM port_allocations WHERE protocol = ? AND port = ?`, "TCP", 26007)
 	var addressType string
 	var addressLength int
 	require.NoError(t, row.Scan(&addressType, &addressLength))
@@ -2107,7 +2107,9 @@ func newUnmigratedTestStore(t *testing.T, ctx context.Context, path string) *Sto
 	t.Cleanup(func() {
 		require.NoError(t, db.Close())
 	})
-	return &Store{db: db, path: path, log: logr.Discard()}
+	store := &Store{path: path, log: logr.Discard()}
+	store.db.Store(db)
+	return store
 }
 
 // migrateStreamTo advances a single migration stream to the requested version.
@@ -2140,7 +2142,7 @@ func evaluateAppliedProbe(t *testing.T, ctx context.Context, store *Store, probe
 	t.Helper()
 
 	var applied bool
-	require.NoError(t, store.db.QueryRowContext(ctx, probe.appliedQuery).Scan(&applied))
+	require.NoError(t, store.db.Load().QueryRowContext(ctx, probe.appliedQuery).Scan(&applied))
 	return applied
 }
 
@@ -2335,4 +2337,36 @@ func TestMigrationsAreTransactional(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, walkErr)
+}
+
+// Verifies that Store.Close may run concurrently with store operations, after which operations report
+// ErrStoreNotInitialized instead of using the closed database.
+func TestCloseConcurrentWithOperations(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := testutil.GetTestContext(t, stateStoreTestTimeout)
+	defer cancel()
+
+	store := openTestStore(t, ctx, filepath.Join(t.TempDir(), "state.sqlite3"))
+	operationsDone := make(chan error, 4)
+	for range cap(operationsDone) {
+		go func() {
+			for {
+				operationErr := store.DeleteInactiveResourceLeases(ctx)
+				if errors.Is(operationErr, ErrStoreNotInitialized) {
+					operationsDone <- nil
+					return
+				}
+				if ctx.Err() != nil {
+					operationsDone <- ctx.Err()
+					return
+				}
+			}
+		}()
+	}
+	require.NoError(t, store.Close())
+	for range cap(operationsDone) {
+		require.NoError(t, <-operationsDone)
+	}
+	require.ErrorIs(t, store.DeleteInactiveResourceLeases(ctx), ErrStoreNotInitialized)
 }

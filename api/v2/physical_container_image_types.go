@@ -89,6 +89,9 @@ const (
 
 	// PhysicalContainerImageReasonBuildResultMissingImageID indicates that a completed build did not produce an image ID.
 	PhysicalContainerImageReasonBuildResultMissingImageID ConditionReason = "BuildResultMissingImageID"
+
+	// PhysicalContainerImageReasonAcquisitionCancelled indicates that the image was deleted before its runtime image ID was resolved.
+	PhysicalContainerImageReasonAcquisitionCancelled ConditionReason = "AcquisitionCancelled"
 )
 
 // PhysicalContainerImageSpec describes either an existing runtime image or how to create one.
@@ -136,7 +139,8 @@ type PhysicalContainerImageStatus struct {
 	// StderrFile is the captured pull/build standard-error path.
 	StderrFile string `json:"stderrFile,omitempty"`
 
-	// LogsComplete indicates that no further pull or build output is expected.
+	// LogsComplete indicates that acquisition has settled: no further pull or build output is expected,
+	// and the image no longer reads its build context. It is not reset once set.
 	LogsComplete bool `json:"logsComplete,omitempty"`
 
 	// Phase summarizes whether the image is available.
@@ -208,6 +212,10 @@ func (pci *PhysicalContainerImage) GetLogSource() *LogSource {
 		Available: pci.Status.StdoutFile != "" && pci.Status.StderrFile != "",
 		Complete:  pci.Status.LogsComplete,
 	}
+}
+
+func (pci *PhysicalContainerImage) GetLogStreams() LogStreams {
+	return capturedLogStreams(pci.GetLogSource())
 }
 
 func (*PhysicalContainerImage) GenericSubResources() []apiserver_resource.GenericSubResource {
@@ -323,6 +331,15 @@ func (image *PhysicalContainerImageConfig) Validate(imagePath *field.Path) field
 	}
 
 	return errorList
+}
+
+func (pci *PhysicalContainerImage) PrepareForCreate(_ context.Context) {
+	pci.Generation = 1
+}
+
+func (pci *PhysicalContainerImage) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*PhysicalContainerImage)
+	prepareGenerationForUpdate(&pci.ObjectMeta, &oldResource.ObjectMeta, &pci.Spec, &oldResource.Spec)
 }
 
 func (pci *PhysicalContainerImage) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
@@ -457,6 +474,7 @@ func init() {
 
 // Ensure types support interfaces expected by our API server.
 var _ apiserver_resource.Object = (*PhysicalContainerImage)(nil)
+var _ LogStreamingResource = (*PhysicalContainerImage)(nil)
 var _ apiserver_resource.ObjectWithStatusSubResource = (*PhysicalContainerImage)(nil)
 var _ apiserver_resource.StatusSubResource = (*PhysicalContainerImageStatus)(nil)
 var _ apiserver_resource.ObjectList = (*PhysicalContainerImageList)(nil)
@@ -464,3 +482,5 @@ var _ commonapi.ListWithObjectItems[PhysicalContainerImage, *PhysicalContainerIm
 var _ apiserver_resourcerest.ShortNamesProvider = (*PhysicalContainerImage)(nil)
 var _ apiserver_resourcestrategy.Validater = (*PhysicalContainerImage)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*PhysicalContainerImage)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*PhysicalContainerImage)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*PhysicalContainerImage)(nil)

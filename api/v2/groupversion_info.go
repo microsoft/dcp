@@ -34,10 +34,13 @@ var (
 		&Namespace{},
 		&LogicalContainer{},
 		&LogicalContainerNetwork{},
+		&LogicalContainerTunnelProxy{},
 		&LogicalProcess{},
 		&LogicalContainerExec{},
 		&LogicalService{},
 		&ServiceEndpoint{},
+		&ProjectProcess{},
+		&ProjectContainer{},
 		&PhysicalContainerImage{},
 		&PhysicalContainer{},
 		&PhysicalContainerNetwork{},
@@ -51,5 +54,6 @@ var (
 	AdditionalTypes = []apiserver_resource.Object{
 		&ResourceLogOptions{},
 		&ResourceLogResponse{},
+		&ProjectDebugOptions{},
 	}
 )

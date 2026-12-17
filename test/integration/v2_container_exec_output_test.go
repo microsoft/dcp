@@ -88,19 +88,27 @@ func TestV2ContainerExecAdaptersBoundOutputDrain(t *testing.T) {
 				require.NoError(t, launchErr)
 				require.Equal(t, 2*time.Second, executor.waitDelay)
 				var tree []process.ProcessHandle
-				require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(treeCtx context.Context) (bool, error) {
-					var treeErr error
-					tree, treeErr = process.GetProcessTree(treeCtx, executor.handle)
-					return len(tree) > 1, treeErr
-				}))
 				defer func() {
 					for _, child := range tree {
 						stopErr := osExecutor.StopProcess(context.WithoutCancel(ctx), child)
 						require.True(t, stopErr == nil || process.IsProcessGoneErr(stopErr), "%v", stopErr)
 					}
 				}()
-				require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(context.Context) (bool, error) {
-					return strings.Contains(string(stdout.Bytes()), fmt.Sprintf("Ready: %d\n", tree[1].Pid)), nil
+				// The delay tool, not the test, starts the descendant that holds the output pipes, so the root's
+				// process tree is the only source of a handle for it. A handle, unlike the PID the descendant prints,
+				// carries process identity, so a reused PID cannot redirect stopping the descendant or checking that
+				// it outlives exec completion. Its Ready report means it runs with signal handling installed while
+				// holding the pipes, so killing the root then exercises the bounded output drain.
+				// On Linux, Go's one-time pidfd capability check in the root briefly adds a child that exits at once,
+				// so a single tree snapshot can name a process that never reports Ready. The root starts exactly
+				// one child, so re-reading the tree until tree[1] has reported Ready converges on the real descendant.
+				require.NoError(t, wait.PollUntilContextCancel(ctx, time.Millisecond, true, func(treeCtx context.Context) (bool, error) {
+					currentTree, treeErr := process.GetProcessTree(treeCtx, executor.handle)
+					if treeErr != nil {
+						return false, treeErr
+					}
+					tree = currentTree
+					return len(tree) > 1 && strings.Contains(string(stdout.Bytes()), fmt.Sprintf("Ready: %d\n", tree[1].Pid)), nil
 				}))
 				root, rootErr := executor.handle.OsProcess()
 				require.NoError(t, rootErr)

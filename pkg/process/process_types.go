@@ -29,9 +29,10 @@ type ProcessCreationFlag uint32
 const (
 	CreationFlagsNone ProcessCreationFlag = 0
 
-	// Ensures that the process is killed when process executor is disposed.
-	// This has currently no effect on Mac/Linux, but on Windows the process started with this flag
-	// will be added to the "killer job" object that terminates all processes assigned to it.
+	// Ensures that the process is killed when the process executor is disposed.
+	// If the process is still running, the executor stops it, together with its descendants.
+	// On Windows, unless DCP_DISABLE_PROCESS_CLEANUP_JOB is set, the process is also assigned to a job object;
+	// disposing the executor terminates all processes in the job, including descendants of a process that already exited.
 	CreationFlagEnsureKillOnDispose = 0x1
 )
 
@@ -147,6 +148,10 @@ type Executor interface {
 
 	// Checks that the process identified by the given ProcessHandle is running.
 	CheckProcessRunning(handle ProcessHandle) error
+
+	// WaitProcess observes completion of the captured identity without taking stop ownership.
+	// Cancellation ends observation, not the process. Success does not imply an available exit code.
+	WaitProcess(ctx context.Context, handle ProcessHandle) error
 
 	// Resolves a process ID into a handle for a currently running process.
 	// The returned handle always carries a nonzero identity time on success.

@@ -220,6 +220,11 @@ func (pp *PhysicalProcess) GetResourceId() string {
 	return fmt.Sprintf("physicalprocess-%s", pp.UID)
 }
 
+// StopFlag returns a pointer to the resource's stop request field.
+func (pp *PhysicalProcess) StopFlag() *bool {
+	return &pp.Spec.Stop
+}
+
 // GetLogSource describes output captured or referenced by this PhysicalProcess.
 func (pp *PhysicalProcess) GetLogSource() *LogSource {
 	return &LogSource{
@@ -227,6 +232,10 @@ func (pp *PhysicalProcess) GetLogSource() *LogSource {
 		Available: pp.Status.StdoutFile != "" || pp.Status.StderrFile != "", Complete: pp.Status.LogsComplete,
 		Raw: pp.Spec.PID != nil || (pp.Spec.Process != nil && pp.Spec.Process.RetainRuntimeProcess),
 	}
+}
+
+func (pp *PhysicalProcess) GetLogStreams() LogStreams {
+	return capturedLogStreams(pp.GetLogSource())
 }
 
 func (*PhysicalProcess) GenericSubResources() []apiserver_resource.GenericSubResource {
@@ -334,6 +343,15 @@ func (pp *PhysicalProcess) Validate(ctx context.Context) field.ErrorList {
 	return errorList
 }
 
+func (pp *PhysicalProcess) PrepareForCreate(_ context.Context) {
+	pp.Generation = 1
+}
+
+func (pp *PhysicalProcess) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*PhysicalProcess)
+	prepareGenerationForUpdate(&pp.ObjectMeta, &oldResource.ObjectMeta, &pp.Spec, &oldResource.Spec)
+}
+
 // ValidateUpdate freezes process identity and creation fields while allowing stop to be requested.
 func (pp *PhysicalProcess) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
 	errorList := field.ErrorList{}
@@ -385,6 +403,7 @@ func init() {
 
 // Ensure types support interfaces expected by our API server.
 var _ apiserver_resource.Object = (*PhysicalProcess)(nil)
+var _ LogStreamingResource = (*PhysicalProcess)(nil)
 var _ apiserver_resource.ObjectWithStatusSubResource = (*PhysicalProcess)(nil)
 var _ apiserver_resource.StatusSubResource = (*PhysicalProcessStatus)(nil)
 var _ apiserver_resource.ObjectList = (*PhysicalProcessList)(nil)
@@ -392,3 +411,5 @@ var _ commonapi.ListWithObjectItems[PhysicalProcess, *PhysicalProcess] = (*Physi
 var _ apiserver_resourcerest.ShortNamesProvider = (*PhysicalProcess)(nil)
 var _ apiserver_resourcestrategy.Validater = (*PhysicalProcess)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*PhysicalProcess)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*PhysicalProcess)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*PhysicalProcess)(nil)

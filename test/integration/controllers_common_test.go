@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientgorest "k8s.io/client-go/rest"
+	ctrl_cache "sigs.k8s.io/controller-runtime/pkg/cache"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/stretchr/testify/require"
@@ -35,6 +37,7 @@ import (
 	"github.com/microsoft/dcp/internal/containers"
 	"github.com/microsoft/dcp/internal/dcpclient"
 	"github.com/microsoft/dcp/internal/networking"
+	"github.com/microsoft/dcp/internal/projectdebug"
 	"github.com/microsoft/dcp/internal/statestore"
 	internal_testutil "github.com/microsoft/dcp/internal/testutil"
 	"github.com/microsoft/dcp/internal/testutil/containertest"
@@ -42,6 +45,7 @@ import (
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/concurrency"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
+	"github.com/microsoft/dcp/pkg/kubeconfig"
 	"github.com/microsoft/dcp/pkg/maps"
 	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
@@ -57,12 +61,33 @@ var (
 	ideRunner                        *ctrl_testutil.TestIdeRunner
 	client                           ctrl_client.Client
 	restClient                       *clientgorest.RESTClient
+	clientConfig                     *clientgorest.Config
 	containerOrchestrator            *ctrl_testutil.TestContainerOrchestrator
 	testStateStore                   *statestore.Store
 	testResourceLeaseOwner           process.ProcessHandle
+	// testOutputCleanupQueue is the shared environment's output cleanup queue.
+	testOutputCleanupQueue *resiliency.WorkQueue
+	// testTunnelControlClient is the shared environment's tunnel control client.
+	testTunnelControlClient *ctrl_testutil.TestTunnelControlClient
+	// testSessionFolder is the shared environment's session folder.
+	testSessionFolder string
+	// testLog is the shared environment's logger.
+	testLog logr.Logger
+	// testCache is the shared manager's cache for registering informer event handlers.
+	testCache ctrl_cache.Cache
 )
 
 const pollImmediately = true // Don't wait before polling for the first time
+
+// monotonicClockStart anchors monotonicNow.
+var monotonicClockStart = time.Now()
+
+// monotonicNow returns the time elapsed since the test binary started, in nanoseconds, from the monotonic clock.
+// Use it to stamp observations: unlike wall-clock stamps, these stay ordered and measure idle time correctly
+// when the system clock is adjusted, which virtual machines can do by more than a second at a time.
+func monotonicNow() int64 {
+	return int64(time.Since(monotonicClockStart))
+}
 
 func logicalServiceReady(service *apiv2.LogicalService) bool {
 	return service.Status.Phase == apiv2.LogicalServicePhaseRunning &&
@@ -119,6 +144,11 @@ func v1VolumeMountsToCreateContainerVolumeMounts(mounts []apiv1.VolumeMount) []c
 }
 
 func TestMain(m *testing.M) {
+	if os.Getenv(kubeconfig.DCP_SECURE_TOKEN) == "" && os.Getenv(projectdebug.DCP_DEBUG_SESSION_TOKEN) == "" {
+		if tokenErr := os.Setenv(projectdebug.DCP_DEBUG_SESSION_TOKEN, "integration-debug-session-token"); tokenErr != nil {
+			panic(tokenErr)
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 
 	serverInfo, teInfo, envStartErr := StartTestEnvironment(nil, ctx, AllControllers, "IntegrationTests", "")
@@ -129,6 +159,7 @@ func TestMain(m *testing.M) {
 	log := teInfo.Log
 	client = serverInfo.Client
 	restClient = serverInfo.RestClient
+	clientConfig = serverInfo.ClientConfig
 	containerOrchestrator = serverInfo.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
 	testProcessExecutor = teInfo.TestProcessExecutor
 	testProcessExecutableRunner = teInfo.TestProcessExecutableRunner
@@ -137,6 +168,11 @@ func TestMain(m *testing.M) {
 	ideRunner = teInfo.TestIdeRunner
 	testStateStore = teInfo.StateStore
 	testResourceLeaseOwner = teInfo.ResourceLeaseOwner
+	testOutputCleanupQueue = teInfo.OutputCleanupQueue
+	testTunnelControlClient = teInfo.TestTunnelControlClient
+	testSessionFolder = teInfo.SessionFolder
+	testLog = teInfo.Log
+	testCache = teInfo.Cache
 
 	networking.EnableStrictMruPortHandling(log)
 
@@ -209,9 +245,16 @@ func waitServiceReadyEx(t *testing.T, ctx context.Context, apiClient ctrl_client
 
 func waitResourceLeaseReleased(t *testing.T, ctx context.Context, resource statestore.LeasableResource) {
 	t.Helper()
+	waitResourceLeaseReleasedEx(t, ctx, testStateStore, testResourceLeaseOwner, resource)
+}
+
+func waitResourceLeaseReleasedEx(
+	t *testing.T, ctx context.Context, store *statestore.Store, owner process.ProcessHandle, resource statestore.LeasableResource,
+) {
+	t.Helper()
 
 	err := wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(ctx context.Context) (bool, error) {
-		verifyErr := testStateStore.VerifyResourceLeaseHeld(ctx, resource, testResourceLeaseOwner)
+		verifyErr := store.VerifyResourceLeaseHeld(ctx, resource, owner)
 		if errors.Is(verifyErr, statestore.ErrResourceLeaseNotHeld) {
 			return true, nil
 		}
@@ -416,4 +459,14 @@ func withLineNumberRegexes(lines [][]byte) [][]byte {
 		lineNo++
 		return updated
 	})
+}
+
+// waitReconciledObservations waits until observations() exceeds previous by two. It must count runtime observations
+// made only during reconciliation of one resource: reconciliations of a resource do not overlap, so the second
+// observation shows that the reconciliation which made the first one, including its status update, has finished.
+func waitReconciledObservations(t *testing.T, ctx context.Context, previous int, observations func() int) {
+	t.Helper()
+	require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(context.Context) (bool, error) {
+		return observations() >= previous+2, nil
+	}))
 }

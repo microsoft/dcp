@@ -24,17 +24,13 @@ import (
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
-// Verifies that running and completed logical/direct exec captures honor executable-log
-// preservation after resource deletion and queued cleanup. Runs serially because the switch is process-wide.
+// Verifies that LogicalContainerExec and PhysicalContainerExec preserve running and completed
+// captures after resource deletion and queued cleanup. Runs serially because the switch is process-wide.
 func TestV2ContainerExecCapturesHonorPreservation(t *testing.T) {
 	t.Setenv(usvc_io.DCP_PRESERVE_EXECUTABLE_LOGS, "1")
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	t.Cleanup(cancel)
-	server, environment, startupErr := StartTestEnvironment(t, ctx, containerExecTestControllers, t.Name(), t.TempDir())
-	require.NoError(t, startupErr)
-	orchestrator, simulated := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
-	require.True(t, simulated)
-	target := createV2ExecTarget(t, ctx, server.Client, "v2-exec-preserved-capture")
+	target := createV2ExecTarget(t, ctx, client, "v2-exec-preserved-capture")
 	var paths []string
 	t.Cleanup(func() {
 		for _, path := range paths {
@@ -55,39 +51,39 @@ func TestV2ContainerExecCapturesHonorPreservation(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				physical := &apiv2.PhysicalContainerExec{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: target.Namespace},
 					Spec: apiv2.PhysicalContainerExecSpec{ContainerRef: target.Status.PhysicalContainerRef,
-						Execution: apiv2.ContainerExecConfig{Command: name}}}
+						Execution: apiv2.ContainerExecConfig{Command: target.Namespace + "-" + name}}}
 				var owner *apiv2.LogicalContainerExec
 				if logical {
 					owner = &apiv2.LogicalContainerExec{ObjectMeta: physical.ObjectMeta,
 						Spec: apiv2.LogicalContainerExecSpec{ContainerRef: target.Name, Execution: physical.Spec.Execution}}
-					require.NoError(t, server.Client.Create(ctx, owner))
-					running := waitObjectAssumesStateEx(t, ctx, server.Client, owner.NamespacedName(), func(current *apiv2.LogicalContainerExec) (bool, error) {
+					require.NoError(t, client.Create(ctx, owner))
+					runningLogical := waitObjectAssumesState(t, ctx, owner.NamespacedName(), func(current *apiv2.LogicalContainerExec) (bool, error) {
 						return current.Status.Phase == apiv2.LogicalContainerExecPhaseRunning, nil
 					})
-					require.NoError(t, server.Client.Get(ctx, types.NamespacedName{Namespace: target.Namespace, Name: running.Status.PhysicalExecRef}, physical))
+					require.NoError(t, client.Get(ctx, types.NamespacedName{Namespace: target.Namespace, Name: runningLogical.Status.PhysicalExecRef}, physical))
 				} else {
-					require.NoError(t, server.Client.Create(ctx, physical))
+					require.NoError(t, client.Create(ctx, physical))
 				}
-				running := waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalContainerExec) (bool, error) {
+				runningPhysical := waitObjectAssumesState(t, ctx, physical.NamespacedName(), func(current *apiv2.PhysicalContainerExec) (bool, error) {
 					return current.Status.Phase == apiv2.ContainerExecPhaseRunning, nil
 				})
-				paths = append(paths, running.Status.StdoutFile, running.Status.StderrFile)
+				paths = append(paths, runningPhysical.Status.StdoutFile, runningPhysical.Status.StderrFile)
 				for _, source := range []apiv1.LogStreamSource{apiv1.LogStreamSourceStdout, apiv1.LogStreamSourceStderr} {
-					require.NoError(t, orchestrator.SimulateContainerExecCommandLogging(target.Status.ContainerID, name, source, []byte("preserved exec output\n")))
+					require.NoError(t, containerOrchestrator.SimulateContainerExecCommandLogging(target.Status.ContainerID, physical.Spec.Execution.Command, source, []byte("preserved exec output\n")))
 				}
 				if completed {
-					require.NoError(t, orchestrator.SimulateContainerExecExit(ctx, target.Status.ContainerID, name, 23))
-					waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalContainerExec) (bool, error) {
-						return current.Status.Phase == apiv2.ContainerExecPhaseExited, nil
+					require.NoError(t, containerOrchestrator.SimulateContainerExecExit(ctx, target.Status.ContainerID, physical.Spec.Execution.Command, 23))
+					waitObjectAssumesState(t, ctx, physical.NamespacedName(), func(current *apiv2.PhysicalContainerExec) (bool, error) {
+						return current.Status.Phase == apiv2.ContainerExecPhaseExited && current.Status.LogsComplete, nil
 					})
 				}
 				if owner != nil {
-					require.NoError(t, server.Client.Delete(ctx, owner))
-					ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, owner)
+					require.NoError(t, client.Delete(ctx, owner))
+					ctrl_testutil.WaitObjectDeleted(t, ctx, client, owner)
 				} else {
-					require.NoError(t, server.Client.Delete(ctx, physical))
+					require.NoError(t, client.Delete(ctx, physical))
 				}
-				ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, physical)
+				ctrl_testutil.WaitObjectDeleted(t, ctx, client, physical)
 			})
 		}
 	}
@@ -96,7 +92,7 @@ func TestV2ContainerExecCapturesHonorPreservation(t *testing.T) {
 	unblock := sync.OnceFunc(func() { close(release) })
 	defer unblock()
 	for range controllers.MaxConcurrentReconciles {
-		require.NoError(t, environment.OutputCleanupQueue.Enqueue(func(cleanupCtx context.Context) {
+		require.NoError(t, testOutputCleanupQueue.Enqueue(func(cleanupCtx context.Context) {
 			started <- struct{}{}
 			select {
 			case <-release:
@@ -105,7 +101,12 @@ func TestV2ContainerExecCapturesHonorPreservation(t *testing.T) {
 		}))
 	}
 	for range controllers.MaxConcurrentReconciles {
-		waitContainerExecSignal(t, ctx, started)
+		select {
+		case _, ok := <-started:
+			require.True(t, ok, "output cleanup barrier closed unexpectedly")
+		case <-ctx.Done():
+			t.Fatal("output cleanup did not reach the drain barrier")
+		}
 	}
 	for _, path := range paths {
 		output, readErr := os.ReadFile(path)

@@ -64,7 +64,7 @@ const (
 	LogicalProcessReasonStopped ConditionReason = "Stopped"
 	// LogicalProcessReasonFailedToStart indicates that startup could not complete.
 	LogicalProcessReasonFailedToStart ConditionReason = "FailedToStart"
-	// LogicalProcessReasonMissing indicates that a previously running backing is unavailable or no longer owned.
+	// LogicalProcessReasonMissing indicates that a previously running physical resource is unavailable or no longer owned.
 	LogicalProcessReasonMissing ConditionReason = "Missing"
 	// LogicalProcessReasonLookupFailed indicates that current state cannot be confirmed.
 	LogicalProcessReasonLookupFailed ConditionReason = "LookupFailed"
@@ -180,7 +180,7 @@ func (spec *LogicalProcessSpec) GetLifecycleKey() (string, bool, error) {
 	return fmt.Sprintf("%x", fnvHash.Sum(nil)), true, hashErr
 }
 
-// LogicalProcessStatus describes the observed process and its backing PhysicalProcess.
+// LogicalProcessStatus describes the observed process and its PhysicalProcess.
 // +k8s:openapi-gen=true
 type LogicalProcessStatus struct {
 	// EffectiveArgs contains evaluated process launch arguments.
@@ -196,12 +196,12 @@ type LogicalProcessStatus struct {
 	// +listMapKey=name
 	Ports []LogicalPortStatus `json:"ports,omitempty"`
 
-	// RuntimeLogs describes output captured or referenced by the backing PhysicalProcess.
+	// RuntimeLogs describes output captured or referenced by the PhysicalProcess.
 	RuntimeLogs *LogSource `json:"runtimeLogs,omitempty"`
 	// Phase summarizes process availability.
 	// +kubebuilder:validation:Enum=Pending;Running;Exited;Unknown;Failed
 	Phase LogicalProcessPhase `json:"phase,omitempty"`
-	// PhysicalProcessRef identifies the same-namespace backing PhysicalProcess.
+	// PhysicalProcessRef identifies the same-namespace PhysicalProcess.
 	PhysicalProcessRef string `json:"physicalProcessRef,omitempty"`
 	// LifecycleKey is the supplied or calculated key for the desired process configuration.
 	LifecycleKey string `json:"lifecycleKey,omitempty"`
@@ -244,9 +244,17 @@ func (resource *LogicalProcess) GetResourceId() string {
 	return fmt.Sprintf("logicalprocess-%s", resource.UID)
 }
 
-// GetLogSource returns the output source published by the backing PhysicalProcess.
+// GetLogSource returns the output source published by the PhysicalProcess.
 func (resource *LogicalProcess) GetLogSource() *LogSource {
 	return resource.Status.RuntimeLogs
+}
+
+func (resource *LogicalProcess) GetLogStreams() LogStreams {
+	runtimeLogs := resource.Status.RuntimeLogs
+	if runtimeLogs == nil && (resource.Status.Phase == LogicalProcessPhaseExited || resource.Status.Phase == LogicalProcessPhaseFailed) {
+		runtimeLogs = &LogSource{Complete: true}
+	}
+	return LogStreams{OutputSupported: true, Runtime: runtimeLogs}
 }
 
 func (*LogicalProcess) GenericSubResources() []apiserver_resource.GenericSubResource {
@@ -358,6 +366,15 @@ func (resource *LogicalProcess) Validate(ctx context.Context) field.ErrorList {
 	return errorList
 }
 
+func (resource *LogicalProcess) PrepareForCreate(_ context.Context) {
+	resource.Generation = 1
+}
+
+func (resource *LogicalProcess) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*LogicalProcess)
+	prepareGenerationForUpdate(&resource.ObjectMeta, &oldResource.ObjectMeta, &resource.Spec, &oldResource.Spec)
+}
+
 // ValidateUpdate freezes lifecycle configuration while allowing a monotonic stop request.
 func (resource *LogicalProcess) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
 	errorList := field.ErrorList{}
@@ -401,6 +418,7 @@ func init() {
 }
 
 var _ apiserver_resource.Object = (*LogicalProcess)(nil)
+var _ LogStreamingResource = (*LogicalProcess)(nil)
 var _ apiserver_resource.ObjectWithStatusSubResource = (*LogicalProcess)(nil)
 var _ apiserver_resource.StatusSubResource = (*LogicalProcessStatus)(nil)
 var _ apiserver_resource.ObjectList = (*LogicalProcessList)(nil)
@@ -408,3 +426,5 @@ var _ commonapi.ListWithObjectItems[LogicalProcess, *LogicalProcess] = (*Logical
 var _ apiserver_resourcerest.ShortNamesProvider = (*LogicalProcess)(nil)
 var _ apiserver_resourcestrategy.Validater = (*LogicalProcess)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*LogicalProcess)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*LogicalProcess)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*LogicalProcess)(nil)
