@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	requestinfo "k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/generic"
@@ -48,6 +49,7 @@ const DCP_DEBUG_SESSION_TOKEN = "DCP_DEBUG_SESSION_TOKEN"
 type projectDebugStorage struct {
 	parent                rest.StandardStorage
 	namespaces            rest.Getter
+	physicalProcesses     rest.Getter
 	runtime               *projectDebugRuntime
 	ctx                   context.Context
 	cancel                context.CancelFunc
@@ -84,8 +86,9 @@ func configureProjectKind(config *tiltapiserver.Config, ctx context.Context, pro
 	projectGVR := prototype.GetGroupVersionResource()
 	parentProvider := config.ExtraConfig.APIs[projectGVR]
 	namespaceProvider := config.ExtraConfig.APIs[(&apiv2.Namespace{}).GetGroupVersionResource()]
-	if parentProvider == nil || namespaceProvider == nil {
-		return fmt.Errorf("project debug serving requires project and namespace storage")
+	physicalProcessProvider := config.ExtraConfig.APIs[(&apiv2.PhysicalProcess{}).GetGroupVersionResource()]
+	if parentProvider == nil || namespaceProvider == nil || physicalProcessProvider == nil {
+		return fmt.Errorf("project debug serving requires project, namespace and physical process storage")
 	}
 	debugGVR := projectGVR
 	debugGVR.Resource += "/" + apiv2.DebugSubresourceName
@@ -98,29 +101,68 @@ func configureProjectKind(config *tiltapiserver.Config, ctx context.Context, pro
 		if namespaceErr != nil {
 			return nil, namespaceErr
 		}
+		physicalProcesses, physicalProcessErr := physicalProcessProvider(scheme, getter)
+		if physicalProcessErr != nil {
+			return nil, physicalProcessErr
+		}
 		parentStore, parentOK := parent.(rest.StandardStorage)
 		namespaceStore, namespaceOK := namespaces.(rest.Getter)
-		if !parentOK || !namespaceOK {
-			return nil, fmt.Errorf("project debug serving requires standard parent storage and namespace getter")
+		physicalProcessStore, physicalProcessOK := physicalProcesses.(rest.Getter)
+		if !parentOK || !namespaceOK || !physicalProcessOK {
+			return nil, fmt.Errorf("project debug serving requires standard parent storage and namespace and physical process getters")
 		}
-		return newProjectDebugStorage(ctx, parentStore, namespaceStore, writer, process.NewOSExecutor(log), log), nil
+		return newProjectDebugStorage(ctx, parentStore, namespaceStore, physicalProcessStore, writer, process.NewOSExecutor(log), log), nil
 	}
 	return nil
 }
 
 func newProjectDebugStorage(
-	ctx context.Context, parent rest.StandardStorage, namespaces rest.Getter,
+	ctx context.Context, parent rest.StandardStorage, namespaces, physicalProcesses rest.Getter,
 	writer *projectDebugStatusWriter, executor process.Executor, log logr.Logger,
 ) *projectDebugStorage {
 	lifetime, cancel := context.WithCancel(ctx)
 	storage := &projectDebugStorage{
-		parent: parent, namespaces: namespaces, ctx: lifetime, cancel: cancel,
+		parent: parent, namespaces: namespaces, physicalProcesses: physicalProcesses, ctx: lifetime, cancel: cancel,
 		runtime:               newProjectDebugRuntime(lifetime, executor, writer, log),
 		secureTokenConfigured: os.Getenv(kubeconfig.DCP_SECURE_TOKEN) != "",
 		debugSessionToken:     os.Getenv(DCP_DEBUG_SESSION_TOKEN),
 	}
+	storage.runtime.adapterRetainable = storage.adapterRetainable
 	context.AfterFunc(ctx, storage.Destroy)
 	return storage
+}
+
+// adapterRetainable reports whether the Project tracks a host debug adapter execution for termination through its
+// controlled PhysicalProcess, which has adopted the adapter process, and neither stop or deletion of the Project nor
+// termination of its namespace was requested. A PhysicalProcess that has not adopted its process yet would never do so
+// once its namespace begins terminating, leaving the adapter untracked.
+func (storage *projectDebugStorage) adapterRetainable(name types.NamespacedName, uid types.UID, executionID string, pid process.Pid_t) bool {
+	// The in-memory stores fail only when the object is gone or the server is stopping, neither of which permits retention.
+	readCtx := context.WithoutCancel(storage.ctx)
+	namespacedCtx := requestinfo.WithNamespace(readCtx, name.Namespace)
+	current, getErr := storage.parent.Get(namespacedCtx, name.Name, &metav1.GetOptions{})
+	if getErr != nil {
+		return false
+	}
+	project := current.(apiv2.ProjectObject)
+	if project.GetUID() != uid || !project.GetDeletionTimestamp().IsZero() || project.GetProjectSpec().Stop {
+		return false
+	}
+	namespace, namespaceErr := storage.namespaces.Get(readCtx, name.Namespace, &metav1.GetOptions{})
+	if namespaceErr != nil {
+		return false
+	}
+	if currentNamespace := namespace.(*apiv2.Namespace); !currentNamespace.DeletionTimestamp.IsZero() ||
+		currentNamespace.Status.Phase == apiv2.NamespacePhaseTerminating {
+		return false
+	}
+	current, trackerErr := storage.physicalProcesses.Get(namespacedCtx, apiv2.DebugAdapterPhysicalProcessName(uid, executionID), &metav1.GetOptions{})
+	if trackerErr != nil {
+		return false
+	}
+	tracker := current.(*apiv2.PhysicalProcess)
+	return tracker.DeletionTimestamp.IsZero() && metav1.IsControlledBy(tracker, project) &&
+		tracker.Spec.PID != nil && *tracker.Spec.PID == int64(pid) && tracker.Status.Phase == apiv2.PhysicalProcessPhaseRunning
 }
 
 func (storage *projectDebugStorage) New() runtime.Object {
@@ -411,18 +453,33 @@ func (storage *projectDebugStorage) serve(
 	defer cancel(nil)
 	stopServer := context.AfterFunc(storage.ctx, func() { cancel(fmt.Errorf("debug server is stopping")) })
 	defer stopServer()
+	// An admitted stream reserves the shared adapter it is about to join, such as a child of a session whose stream ends
+	// before the child acquires it.
+	unreserve := storage.runtime.reserve(project.NamespacedName(), project.GetUID())
 	sessionID, idErr := randdata.MakeRandomString(16)
 	if idErr != nil {
+		if unreserveErr := unreserve(); unreserveErr != nil {
+			storage.runtime.log.Error(unreserveErr, "Failed to release debug adapter reservation")
+		}
 		responder.Error(idErr)
 		return
 	}
 	session := &apiv2.ProjectDebugSessionStatus{ID: string(sessionID), ClientSessionID: clientSessionID, Phase: apiv2.ProjectDebugPhasePending}
 	if _, publishErr := storage.runtime.writer.update(ctx, project.NamespacedName(), project.GetUID(), nil, session); publishErr != nil {
+		if unreserveErr := unreserve(); unreserveErr != nil {
+			storage.runtime.log.Error(unreserveErr, "Failed to release debug adapter reservation")
+		}
 		responder.Error(publishErr)
 		return
 	}
 	var sessionErr error
 	defer func() {
+		// The reservation is released before the session is reported finished, so an adapter that its release stops is
+		// gone before the Project observes no active session.
+		if unreserveErr := unreserve(); unreserveErr != nil {
+			sessionErr = errors.Join(sessionErr, unreserveErr)
+			storage.runtime.log.Error(unreserveErr, "Failed to release debug adapter reservation")
+		}
 		session.Phase, session.FinishedAt = apiv2.ProjectDebugPhaseExited, metav1.NowMicro()
 		apimeta.SetStatusCondition(&session.Conditions, debugCondition("SessionClosed", "The debug session closed.", false, project.GetGeneration()))
 		if sessionErr != nil {
@@ -458,6 +515,11 @@ func (storage *projectDebugStorage) serve(
 	setupCtx, setupCancel := context.WithTimeout(ctx, project.GetDebugAdapterConnectionTimeout())
 	execution, transport, release, acquireErr := storage.runtime.acquire(setupCtx, project)
 	setupCancel()
+	unreserveErr := unreserve()
+	if unreserveErr != nil {
+		sessionErr = errors.Join(sessionErr, unreserveErr)
+		storage.runtime.log.Error(unreserveErr, "Failed to release debug adapter reservation")
+	}
 	if acquireErr != nil {
 		sessionErr = acquireErr
 		var statusErr *apierrors.StatusError
@@ -476,6 +538,8 @@ func (storage *projectDebugStorage) serve(
 		} else {
 			responder.Error(apierrors.NewInternalError(acquireErr))
 		}
+		// The reservation's release can stop an unused adapter, so its failure stays part of the session result.
+		sessionErr = errors.Join(sessionErr, unreserveErr)
 		return
 	}
 	transport = bufferProjectDebugTransport(transport)

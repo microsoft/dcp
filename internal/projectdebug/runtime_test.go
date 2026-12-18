@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -24,6 +25,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/registry/rest"
 
@@ -39,7 +41,7 @@ import (
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
-// Verifies that a TCP-connect debug adapter claims its port in the state store while it runs
+// Verifies that a per-stream TCP-connect debug adapter claims its port in the state store while it runs
 // and releases the claim once its execution ends.
 func TestProjectDebugAdapterPortReservationReleasedOnExit(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, 0)
@@ -65,7 +67,7 @@ func TestProjectDebugAdapterPortReservationReleasedOnExit(t *testing.T) {
 	}
 
 	apiClient, writer := startProjectDebugStatusServer(t, ctx)
-	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnectShared, "listen")
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
 	executor := newAdapterServingExecutor(ctx)
 	t.Cleanup(executor.Dispose)
 	debugRuntime := newProjectDebugRuntime(ctx, executor, writer, logr.Discard())
@@ -79,13 +81,14 @@ func TestProjectDebugAdapterPortReservationReleasedOnExit(t *testing.T) {
 	}))
 }
 
-// Verifies that a shared host provider preserves an incomplete-descendant cleanup warning
-// after confirmed root exit while allowing a subsequent provider to launch.
+// Verifies that releasing a per-stream host adapter preserves an unconfirmed descendant cleanup warning after confirmed
+// root exit, both for an incomplete tree and for any other tree stop failure, while a later adapter that exits cleanly is
+// pruned.
 func TestProjectDebugReleasePreservesDescendantCleanupWarning(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, 0)
 	defer cancel()
 	apiClient, writer := startProjectDebugStatusServer(t, ctx)
-	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnectShared, "listen")
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeStdio, "stdio")
 	executor := newAdapterServingExecutor(ctx)
 	t.Cleanup(executor.Dispose)
 	debugRuntime := newProjectDebugRuntime(ctx, executor, writer, logr.Discard())
@@ -115,6 +118,72 @@ func TestProjectDebugReleasePreservesDescendantCleanupWarning(t *testing.T) {
 	require.Len(t, project.GetProjectStatus().Debug.Executions, 1)
 	require.Equal(t, execution.status.ID, project.GetProjectStatus().Debug.Executions[0].ID)
 	require.Equal(t, "DescendantCleanupUnconfirmed", project.GetProjectStatus().Debug.Executions[0].Conditions[0].Reason)
+
+	executor.failTreeStop.Store(true)
+	// Windows stops adapters through dcp stop-process-tree, which reports a generic failure only by its exit code.
+	treeStopFailure := "injected tree stop failure"
+	if osutil.IsWindows() {
+		treeStopFailure = "command returned non-zero exit code: 1"
+	}
+	failed, failedTransport, releaseFailed, failedErr := debugRuntime.acquire(ctx, project)
+	require.NoError(t, failedErr)
+	require.NoError(t, failedTransport.Close())
+	require.ErrorContains(t, releaseFailed(), treeStopFailure)
+	require.True(t, process.IsProcessGoneErr(executor.CheckProcessRunning(failed.handle)))
+	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+	failedIndex := slices.IndexFunc(project.GetProjectStatus().Debug.Executions, func(entry apiv2.ProjectDebugExecutionStatus) bool {
+		return entry.ID == failed.status.ID
+	})
+	require.GreaterOrEqual(t, failedIndex, 0, "a failed tree stop after root exit keeps the execution as a cleanup warning")
+	failedReady := project.GetProjectStatus().Debug.Executions[failedIndex].Conditions[0]
+	require.Equal(t, "DescendantCleanupUnconfirmed", failedReady.Reason)
+	require.Contains(t, failedReady.Message, treeStopFailure)
+}
+
+// Verifies that a host adapter that DCP stops is reported finished only once its process tree stop completes, although
+// its root process exit is observed first, so a Project waiting for the execution does not finish while the adapter's
+// descendants are still stopping.
+func TestProjectDebugStopReportsCompletionAfterTreeStop(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, 0)
+	defer cancel()
+	apiClient, writer := startProjectDebugStatusServer(t, ctx)
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeStdio, "stdio")
+	executor := newAdapterServingExecutor(ctx)
+	t.Cleanup(executor.Dispose)
+	debugRuntime := newProjectDebugRuntime(ctx, executor, writer, logr.Discard())
+	execution, transport, release, acquireErr := debugRuntime.acquire(ctx, project)
+	require.NoError(t, acquireErr)
+	require.NoError(t, transport.Close())
+	descendantsStopped := make(chan struct{})
+	executor.descendantStopGate.Store(&descendantsStopped)
+	released := make(chan error, 1)
+	go func() { released <- release() }()
+
+	select {
+	case <-execution.done:
+	case <-ctx.Done():
+		require.FailNow(t, "the adapter root process did not exit")
+	}
+	// The exit callback holds the status lock until it finishes, including any publication.
+	execution.statusMu.Lock()
+	execution.statusMu.Unlock()
+	require.True(t, process.IsProcessGoneErr(executor.CheckProcessRunning(execution.handle)))
+	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+	require.Len(t, project.GetProjectStatus().Debug.Executions, 1)
+	stopping := project.GetProjectStatus().Debug.Executions[0]
+	require.Equal(t, apiv2.ProjectDebugPhaseRunning, stopping.Phase)
+	require.True(t, stopping.FinishedAt.IsZero())
+
+	close(descendantsStopped)
+	select {
+	case releaseErr := <-released:
+		require.NoError(t, releaseErr)
+	case <-ctx.Done():
+		require.FailNow(t, "the adapter release did not complete")
+	}
+	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+	// The cleanly stopped adapter, referenced by no session, is pruned once its completion is published.
+	require.Empty(t, project.GetProjectStatus().Debug.Executions)
 }
 
 // Verifies that acquisition waits behind stopping host/container providers without launching,
@@ -255,7 +324,7 @@ func TestProjectDebugAcquireRefusesWaiterWhenReleaseFencesProvider(t *testing.T)
 		debugRuntime.providers[project.GetUID()] = provider
 
 		released := make(chan error, 1)
-		go func() { released <- debugRuntime.release(project.GetUID(), provider) }()
+		go func() { released <- debugRuntime.release(project.NamespacedName(), project.GetUID(), provider) }()
 		synctest.Wait()
 		require.True(test, provider.stopping)
 		require.False(test, provider.fenced)
@@ -276,6 +345,90 @@ func TestProjectDebugAcquireRefusesWaiterWhenReleaseFencesProvider(t *testing.T)
 		require.ErrorContains(test, acquireErr, "recreate the Project")
 		require.Less(test, time.Since(started), time.Minute)
 	})
+}
+
+// Verifies that projectDebugRuntime.acquire never joins a shared adapter that has exited: it waits for a completed
+// adapter that a stream still holds to be released, then launches a new adapter.
+func TestProjectDebugAcquireDoesNotJoinExitedSharedAdapter(t *testing.T) {
+	synctest.Test(t, func(test *testing.T) {
+		ctx := test.Context()
+		executor := internaltest.NewTestProcessExecutor(ctx)
+		defer executor.Dispose()
+		project := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "debug", UID: "project-uid"},
+			Spec: apiv2.ProjectProcessSpec{DebugAdapter: &apiv2.DebugAdapterConfig{Mode: apiv2.DebugAdapterModeTCPConnectShared}}}
+		// Without status storage, a new launch fails at its first status write, which identifies the launch.
+		debugRuntime := newProjectDebugRuntime(ctx, executor, &projectDebugStatusWriter{prototype: project}, logr.Discard())
+		// The handle names no process the executor knows, so the adapter's termination is confirmed.
+		execution := &projectDebugExecution{runtime: debugRuntime, done: make(chan struct{}), cancel: func() {},
+			handle: process.NewHandle(4242, time.Now())}
+		execution.stopOnce.Do(func() {})
+		// The adapter exited while the stream that holds it is still releasing.
+		provider := &projectDebugProvider{shared: true, ready: make(chan struct{}), stopped: make(chan struct{}),
+			execution: execution, refs: 1, cancel: func() {}}
+		close(provider.ready)
+		close(execution.done)
+		debugRuntime.providers[project.GetUID()] = provider
+
+		acquired := make(chan error, 1)
+		go func() {
+			_, _, _, acquireErr := debugRuntime.acquire(ctx, project)
+			acquired <- acquireErr
+		}()
+		synctest.Wait()
+		select {
+		case acquireErr := <-acquired:
+			test.Fatalf("acquisition completed against an adapter that exited: %v", acquireErr)
+		default:
+		}
+		require.Equal(test, 1, provider.refs, "a new session must not join an exited adapter")
+		require.NoError(test, debugRuntime.release(project.NamespacedName(), project.GetUID(), provider))
+		acquireErr := <-acquired
+		require.ErrorContains(test, acquireErr, "status storage is not initialized",
+			"the session must launch a new adapter instead of joining the exited one")
+	})
+}
+
+// Verifies that reserve keeps an untracked shared host adapter running for an admitted stream when the last acquired
+// stream ends first, that the stream then joins the same adapter, and that the adapter is stopped by the final release
+// of its last stream or of an unused reservation.
+func TestProjectDebugReservationKeepsSharedAdapterForAdmittedStream(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, 0)
+	defer cancel()
+	apiClient, writer := startProjectDebugStatusServer(t, ctx)
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnectShared, "listen")
+	executor := newAdapterServingExecutor(ctx)
+	t.Cleanup(executor.Dispose)
+	debugRuntime := newProjectDebugRuntime(ctx, executor, writer, logr.Discard())
+	// The Project does not track the adapter yet, so no idle adapter may be retained.
+	debugRuntime.adapterRetainable = func(types.NamespacedName, types.UID, string, process.Pid_t) bool { return false }
+
+	parent, parentTransport, releaseParent, parentErr := debugRuntime.acquire(ctx, project)
+	require.NoError(t, parentErr)
+	unreserveChild := debugRuntime.reserve(project.NamespacedName(), project.GetUID())
+	require.NoError(t, parentTransport.Close())
+	require.NoError(t, releaseParent())
+	require.NoError(t, executor.CheckProcessRunning(parent.handle), "the reservation keeps the adapter running")
+	child, childTransport, releaseChild, childErr := debugRuntime.acquire(ctx, project)
+	require.NoError(t, childErr)
+	require.Equal(t, parent.status.ID, child.status.ID, "the admitted stream joins the adapter it reserved")
+	require.NoError(t, unreserveChild())
+	require.NoError(t, executor.CheckProcessRunning(child.handle))
+	require.NoError(t, childTransport.Close())
+	require.NoError(t, releaseChild())
+	require.True(t, process.IsProcessGoneErr(executor.CheckProcessRunning(child.handle)))
+
+	next, nextTransport, releaseNext, nextErr := debugRuntime.acquire(ctx, project)
+	require.NoError(t, nextErr)
+	require.NotEqual(t, parent.status.ID, next.status.ID)
+	unreserveUnused := debugRuntime.reserve(project.NamespacedName(), project.GetUID())
+	require.NoError(t, nextTransport.Close())
+	require.NoError(t, releaseNext())
+	require.NoError(t, executor.CheckProcessRunning(next.handle))
+	require.NoError(t, unreserveUnused())
+	require.True(t, process.IsProcessGoneErr(executor.CheckProcessRunning(next.handle)),
+		"an unused reservation makes the final release decision")
+	require.NoError(t, unreserveUnused(), "a reservation is released once")
 }
 
 // Verifies that acquire settles an idle shared host provider whose execution has already exited before its release,
@@ -417,7 +570,7 @@ func TestProjectDebugStorageDestroyWaitsForBackgroundWork(t *testing.T) {
 		ctx := test.Context()
 		executor := &disposalObservingExecutor{TestProcessExecutor: internaltest.NewTestProcessExecutor(ctx), disposed: make(chan struct{})}
 		project := &apiv2.ProjectContainer{}
-		storage := newProjectDebugStorage(ctx, nil, nil, &projectDebugStatusWriter{prototype: project}, executor, logr.Discard())
+		storage := newProjectDebugStorage(ctx, nil, nil, nil, &projectDebugStatusWriter{prototype: project}, executor, logr.Discard())
 		finishBackground := make(chan struct{})
 		storage.runtime.background.Go(func() {
 			<-storage.runtime.ctx.Done()

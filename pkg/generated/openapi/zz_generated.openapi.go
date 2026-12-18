@@ -10005,13 +10005,13 @@ func schema_microsoft_dcp_api_v2_ProjectCommonStatus(ref common.ReferenceCallbac
 					},
 					"finishedAt": {
 						SchemaProps: spec.SchemaProps{
-							Description: "FinishedAt is when the run ended: when the container's primary adapter process exited, or when the main debug session of a ProjectProcess ended.",
+							Description: "FinishedAt is when the run ended: when the container's primary adapter process exited, including when it was stopped after the only debug session of a container tcp-connect adapter ended, or when the main debug session of a ProjectProcess ended.",
 							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
 						},
 					},
 					"exitCode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own.",
+							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own, or for a container tcp-connect run whose adapter DCP stopped because it did not exit on its own after its only debug session ended.",
 							Type:        []string{"integer"},
 							Format:      "int32",
 						},
@@ -10329,13 +10329,13 @@ func schema_microsoft_dcp_api_v2_ProjectContainerStatus(ref common.ReferenceCall
 					},
 					"finishedAt": {
 						SchemaProps: spec.SchemaProps{
-							Description: "FinishedAt is when the run ended: when the container's primary adapter process exited, or when the main debug session of a ProjectProcess ended.",
+							Description: "FinishedAt is when the run ended: when the container's primary adapter process exited, including when it was stopped after the only debug session of a container tcp-connect adapter ended, or when the main debug session of a ProjectProcess ended.",
 							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
 						},
 					},
 					"exitCode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own.",
+							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own, or for a container tcp-connect run whose adapter DCP stopped because it did not exit on its own after its only debug session ended.",
 							Type:        []string{"integer"},
 							Format:      "int32",
 						},
@@ -11200,7 +11200,7 @@ func schema_microsoft_dcp_api_v2_ProjectDebugStatus(ref common.ReferenceCallback
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "ProjectDebugStatus reports adapter executions and sessions independently of application status. Finished history is bounded: a session that ended successfully is removed, along with its reported processes, and an execution that finished successfully is removed once no remaining session references it, unless it is a container's primary adapter, reports a failed launch or unconfirmed descendant cleanup, or ended on its own without a zero exit code. Other entries are retained until Project deletion. The lifetime of each client session group is recorded in clientSessions, which is not pruned. Active provider references are not reconstructed from this history.",
+				Description: "ProjectDebugStatus reports adapter executions and sessions independently of application status. Finished history is bounded: a session that ended successfully is removed, along with its reported processes, and an execution that finished successfully is removed once no remaining session references it, unless it is a container's primary adapter, reports a failed launch or unconfirmed descendant cleanup, or ended on its own without a zero exit code. Other entries are retained until Project deletion. A ProjectProcess stops its remaining host adapters on stop or deletion through owned PhysicalProcesses, and reports in its Ready condition message any whose termination or descendant cleanup could not be confirmed, because their executions are pruned once their exit is recorded. The lifetime of each client session group is recorded in clientSessions, which is not pruned. Active provider references are not reconstructed from this history.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"executions": {
@@ -11503,13 +11503,13 @@ func schema_microsoft_dcp_api_v2_ProjectProcessStatus(ref common.ReferenceCallba
 					},
 					"finishedAt": {
 						SchemaProps: spec.SchemaProps{
-							Description: "FinishedAt is when the run ended: when the container's primary adapter process exited, or when the main debug session of a ProjectProcess ended.",
+							Description: "FinishedAt is when the run ended: when the container's primary adapter process exited, including when it was stopped after the only debug session of a container tcp-connect adapter ended, or when the main debug session of a ProjectProcess ended.",
 							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
 						},
 					},
 					"exitCode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own.",
+							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own, or for a container tcp-connect run whose adapter DCP stopped because it did not exit on its own after its only debug session ended.",
 							Type:        []string{"integer"},
 							Format:      "int32",
 						},

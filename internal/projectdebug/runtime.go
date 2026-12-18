@@ -53,8 +53,12 @@ type projectDebugRuntime struct {
 	containerRuntimes    map[string]containerAdapterRuntime
 	findContainerRuntime func(string) (containerAdapterRuntime, error)
 	// background tracks goroutines that can outlive the debug request that started them, such as the completion
-	// observation of a retained container adapter, so shutdown can wait for them before disposing the executor.
+	// observation of a retained adapter, so shutdown can wait for them before disposing the executor.
 	background sync.WaitGroup
+	// adapterRetainable reports whether an idle shared host adapter may outlive its last stream; nil permits it. An
+	// adapter that its Project does not track for termination, or whose Project is ending, is stopped instead, because
+	// nothing else would stop it or no new stream can use it.
+	adapterRetainable func(name types.NamespacedName, uid types.UID, executionID string, pid process.Pid_t) bool
 }
 
 // containerAdapterRuntime starts a prepared container attached to its primary adapter or execs additional adapters.
@@ -78,9 +82,12 @@ type projectDebugProvider struct {
 	shared bool
 	ready  chan struct{}
 	// stopped closes once the provider is stopped or fenced, so waiting acquisitions re-evaluate it.
-	stopped   chan struct{}
-	stopOnce  sync.Once
-	refs      int
+	stopped  chan struct{}
+	stopOnce sync.Once
+	refs     int
+	// reserved counts admitted streams that have not acquired the provider yet; they keep a running provider from
+	// being stopped by final release.
+	reserved  int
 	stopping  bool
 	fenced    bool
 	execution *projectDebugExecution
@@ -105,6 +112,9 @@ type projectDebugExecution struct {
 	primary bool
 	// stopRequested reports that DCP initiated termination of a host adapter process that was still running.
 	stopRequested atomic.Bool
+	// stopPublished reports that the requested termination published its outcome, so a later exit callback publishes
+	// its own. Guarded by statusMu.
+	stopPublished bool
 	stopOnce      sync.Once
 	stopErr       error
 }
@@ -204,6 +214,8 @@ func (execution *projectDebugExecution) stopExecution() error {
 	if process.IsProcessGoneErr(stopErr) && !errors.Is(stopErr, process.ErrIncompleteProcessTree) {
 		stopErr = nil
 	}
+	// Like PhysicalProcess, any failed tree stop leaves descendant cleanup unconfirmed, even once the root has exited.
+	treeStopErr := stopErr
 	execution.cancel()
 	select {
 	case <-execution.done:
@@ -216,24 +228,31 @@ func (execution *projectDebugExecution) stopExecution() error {
 		execution.statusMu.Lock()
 		execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.MicroTime{}
 		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("StopFailed", stopErr.Error(), false, execution.generation))
+		execution.stopPublished = true
 		publishErr := execution.runtime.publish(execution.projectName, execution.projectUID, execution.status.DeepCopy(), nil)
 		execution.statusMu.Unlock()
 		stopErr = errors.Join(stopErr, publishErr)
 	} else {
 		execution.statusMu.Lock()
-		publishCompletion := execution.status.FinishedAt.IsZero()
-		if publishCompletion {
+		// The exit callback leaves publishing a requested termination to this stop, which has now stopped the process tree.
+		publishCompletion := execution.status.FinishedAt.IsZero() || execution.stopRequested.Load()
+		if execution.status.FinishedAt.IsZero() {
 			execution.status.FinishedAt = metav1.NowMicro()
 		}
-		if errors.Is(stopErr, process.ErrIncompleteProcessTree) {
+		if treeStopErr != nil {
 			execution.status.Phase = apiv2.ProjectDebugPhaseExited
 			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition(string(apiv2.PhysicalProcessReasonDescendantCleanupUnconfirmed),
-				fmt.Sprintf("The adapter root exited, but descendant cleanup could not be confirmed: %v", stopErr),
+				fmt.Sprintf("The adapter root exited, but descendant cleanup could not be confirmed: %v", treeStopErr),
 				false, execution.generation))
 			publishCompletion = true
 		}
 		if publishCompletion {
-			stopErr = errors.Join(stopErr, execution.runtime.publish(execution.projectName, execution.projectUID, execution.status.DeepCopy(), nil))
+			execution.stopPublished = true
+			publishErr := execution.runtime.publish(execution.projectName, execution.projectUID, execution.status.DeepCopy(), nil)
+			// As for an exit the callback publishes, the Project may be gone or recreated once its adapter's stop completes.
+			if publishErr != nil && !apierrors.IsNotFound(publishErr) {
+				stopErr = errors.Join(stopErr, publishErr)
+			}
 		}
 		execution.statusMu.Unlock()
 	}
@@ -382,7 +401,7 @@ func (runtime *projectDebugRuntime) launch(
 			(existing != nil && existing.Reason == string(apiv2.PhysicalProcessReasonDescendantCleanupUnconfirmed))
 		if !preserveOutcome {
 			execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseExited, metav1.NowMicro()
-			reason, message := "AdapterExited", "The adapter process exited."
+			reason, message := adapterExitedReason, "The adapter process exited."
 			if execution.stopRequested.Load() {
 				reason, message = adapterStoppedReason, "The adapter process exited after DCP requested its termination."
 			}
@@ -397,7 +416,15 @@ func (runtime *projectDebugRuntime) launch(
 			execution.status.FinishedAt = metav1.NowMicro()
 		}
 		close(execution.done)
-		if publishErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil); publishErr != nil {
+		// A termination DCP requested publishes the completion once the adapter's process tree is stopped, so the execution
+		// is not reported finished while its descendants are still stopping.
+		if execution.stopRequested.Load() && !execution.stopPublished {
+			return
+		}
+		publishErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil)
+		// The Project terminates retained adapters before its deletion completes, but their completion can be observed after
+		// it, including after the Project is recreated under the same name.
+		if publishErr != nil && !apierrors.IsNotFound(publishErr) {
 			runtime.log.Error(publishErr, "Failed to publish debug adapter completion")
 		}
 	})
@@ -629,11 +656,13 @@ func (runtime *projectDebugRuntime) launchContainer(
 		} else {
 			execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseExited, metav1.NowMicro()
 			execution.status.ExitCode = &code
-			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("AdapterExecExited",
+			apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition(adapterExecExitedReason,
 				"The runtime reported completion of the container adapter command.", false, project.GetGeneration()))
 		}
 		close(execution.done)
-		if completionErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil); completionErr != nil {
+		// The container's teardown can complete the adapter after its Project was deleted or recreated under the same name.
+		if completionErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil); completionErr != nil &&
+			!apierrors.IsNotFound(completionErr) {
 			runtime.log.Error(completionErr, "Failed to publish container adapter completion", "Project", project.NamespacedName())
 		}
 		execution.statusMu.Unlock()
@@ -1043,14 +1072,19 @@ func (runtime *projectDebugRuntime) acquire(
 			}
 		}
 		if !shared && provider != nil {
-			active := provider.refs > 0
 			runtime.mu.Unlock()
-			if active {
-				return nil, nil, nil, apierrors.NewConflict(project.GetGroupVersionResource().GroupResource(), project.GetName(),
-					fmt.Errorf("container tcp-connect debug adapters support only one active debug session at a time"))
+			return nil, nil, nil, singleDebugSessionError(project)
+		}
+		if provider != nil && provider.executionEnded() {
+			// A shared adapter that exited while a stream still holds it is settled by the release of its last stream,
+			// whose bridge ends with the adapter; a new session must not join it.
+			runtime.mu.Unlock()
+			select {
+			case <-provider.stopped:
+				continue
+			case <-ctx.Done():
+				return nil, nil, nil, ctx.Err()
 			}
-			return nil, nil, nil, apierrors.NewConflict(project.GetGroupVersionResource().GroupResource(), project.GetName(),
-				fmt.Errorf("the previous container tcp-connect debug adapter is still running"))
 		}
 		first := provider == nil
 		if first {
@@ -1062,14 +1096,14 @@ func (runtime *projectDebugRuntime) acquire(
 				active.execution, active.initial, active.err = runtime.launch(startCtx, project, mode)
 				close(active.ready)
 				startCancel()
-				if active.err == nil && active.execution.containerID != "" {
+				if active.err == nil {
 					runtime.background.Go(func() { runtime.forgetOnExit(project.GetUID(), active) })
 				}
 			})
 		}
 		provider.refs++
 		runtime.mu.Unlock()
-		release := func() error { return runtime.release(project.GetUID(), provider) }
+		release := func() error { return runtime.release(project.NamespacedName(), project.GetUID(), provider) }
 		select {
 		case <-provider.ready:
 		case <-ctx.Done():
@@ -1096,15 +1130,64 @@ func (runtime *projectDebugRuntime) acquire(
 	}
 }
 
-func (runtime *projectDebugRuntime) release(uid types.UID, provider *projectDebugProvider) error {
+// reserve keeps the Project's current shared provider running for an admitted stream until the returned function is
+// called, after the stream's acquisition, so a child stream does not lose its parent's adapter when the parent stream
+// ends first. Releasing the last reservation of an unused provider makes the final release decision. Only the first
+// call of the returned function releases the reservation and reports its error.
+func (runtime *projectDebugRuntime) reserve(name types.NamespacedName, uid types.UID) func() error {
+	runtime.mu.Lock()
+	provider := runtime.providers[uid]
+	if provider == nil || !provider.shared || provider.stopping || provider.fenced {
+		runtime.mu.Unlock()
+		return func() error { return nil }
+	}
+	provider.reserved++
+	runtime.mu.Unlock()
+	var once sync.Once
+	return func() error {
+		var releaseErr error
+		once.Do(func() {
+			runtime.mu.Lock()
+			provider.reserved--
+			if provider.reserved != 0 || provider.refs != 0 || provider.stopping {
+				runtime.mu.Unlock()
+				return
+			}
+			provider.refs++
+			runtime.mu.Unlock()
+			releaseErr = runtime.release(name, uid, provider)
+		})
+		return releaseErr
+	}
+}
+
+func (runtime *projectDebugRuntime) release(name types.NamespacedName, uid types.UID, provider *projectDebugProvider) error {
+	// The Project is observed before taking the lock, so no storage read happens while holding it. A ready provider's
+	// execution does not change. A provider that is not ready yet is not retainable, even if its launch completes before
+	// the lock is taken, because its Project was not checked.
+	retainable := false
+	select {
+	case <-provider.ready:
+		retainable = true
+		if provider.err == nil && provider.execution.containerID == "" && runtime.adapterRetainable != nil {
+			provider.execution.statusMu.Lock()
+			executionID := provider.execution.status.ID
+			provider.execution.statusMu.Unlock()
+			retainable = runtime.adapterRetainable(name, uid, executionID, provider.execution.handle.Pid)
+		}
+	default:
+	}
 	runtime.mu.Lock()
 	provider.refs--
 	if provider.refs != 0 {
 		runtime.mu.Unlock()
 		return nil
 	}
-	if provider.retained() {
-		// DCP does not stop a container adapter when its last stream ends, so the adapter stays tracked until it exits on its own.
+	if provider.retained() && (retainable || provider.reserved != 0) {
+		// A shared host adapter that its Project tracks outlives its streams so clients can reconnect to it; it stays
+		// available until it exits on its own or its Project terminates it on stop or deletion. DCP does not stop a
+		// container adapter when its last stream ends, so the adapter stays tracked until it exits on its own. A
+		// reserved adapter is kept for the admitted stream about to join it, which decides its retention on release.
 		initial := provider.initial
 		provider.initial = nil
 		runtime.mu.Unlock()
@@ -1167,14 +1250,15 @@ func (provider *projectDebugProvider) executionEnded() bool {
 	}
 }
 
-// retained reports whether an idle provider has a still-running container adapter; callers must hold runtime.mu.
+// retained reports whether an idle provider has a still-running shared host adapter or container adapter; callers must
+// hold runtime.mu. A provider whose launch is still in flight is not retained, so abandoning its only acquisition stops it.
 func (provider *projectDebugProvider) retained() bool {
 	select {
 	case <-provider.ready:
 	default:
 		return false
 	}
-	if provider.err != nil || provider.execution.containerID == "" {
+	if provider.err != nil {
 		return false
 	}
 	select {
@@ -1217,7 +1301,7 @@ func (runtime *projectDebugRuntime) settleExitedProvider(uid types.UID, provider
 	}
 }
 
-// forgetOnExit removes an idle container provider once its adapter completes on its own.
+// forgetOnExit removes an idle provider once its adapter completes on its own or is terminated by its Project.
 func (runtime *projectDebugRuntime) forgetOnExit(uid types.UID, provider *projectDebugProvider) {
 	<-provider.execution.done
 	runtime.settleExitedProvider(uid, provider)
@@ -1226,6 +1310,12 @@ func (runtime *projectDebugRuntime) forgetOnExit(uid types.UID, provider *projec
 // adapterStoppedReason marks a host adapter execution that exited after DCP requested its termination, so a nonzero
 // exit code it reports is not an adapter failure.
 const adapterStoppedReason = "AdapterStopped"
+
+// adapterExitedReason marks a host adapter execution that exited without DCP's runtime requesting its termination.
+const adapterExitedReason = "AdapterExited"
+
+// adapterExecExitedReason marks an attached container adapter command whose completion the container runtime reported.
+const adapterExecExitedReason = "AdapterExecExited"
 
 // debugCondition describes debug entry readiness; apply it with apimeta.SetStatusCondition so the transition
 // time changes only when readiness changes.

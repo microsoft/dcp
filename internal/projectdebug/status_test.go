@@ -44,6 +44,7 @@ func startProjectDebugStatusServer(
 		WithResourceMemoryStorage(&apiv2.ProjectProcess{}, "data").
 		WithResourceMemoryStorage(&apiv2.ProjectContainer{}, "data").
 		WithResourceMemoryStorage(&apiv2.Namespace{}, "data").
+		WithResourceMemoryStorage(&apiv2.PhysicalProcess{}, "data").
 		WithOpenAPIDefinitions("debug-status-test", "1", openapi.GetOpenAPIDefinitions).
 		WithBearerToken("debug-status-test-token")
 	for _, additional := range apiv2.AdditionalTypes {
@@ -63,6 +64,11 @@ func startProjectDebugStatusServer(
 		sets.NewString("watch"), sets.NewString(apiv2.DebugSubresourceName))
 	require.NoError(t, apiv2.RegisterProjectDebugOptionsConversions(config.ExtraConfig.Scheme))
 	config.ExtraConfig.ParameterCodec = runtime.NewParameterCodec(config.ExtraConfig.Scheme)
+	// PhysicalProcess is registered for the adapter trackers that permit idle shared adapters to be retained.
+	physicalProcessGVR := (&apiv2.PhysicalProcess{}).GetGroupVersionResource()
+	config.GenericConfig.OpenAPIConfig.IgnorePrefixes = append(config.GenericConfig.OpenAPIConfig.IgnorePrefixes,
+		"/apis/"+apiv2.GroupVersion.String()+"/"+physicalProcessGVR.Resource+"/"+apiv2.LogSubresourceName)
+	apiv2.ResourceLogStreamers.Store(physicalProcessGVR, v2resourcelogs.NewLogStreamer(testutil.NewLogForTesting(t.Name())))
 	writers := []*projectDebugStatusWriter{{prototype: &apiv2.ProjectProcess{}}, {prototype: &apiv2.ProjectContainer{}}}
 	for _, writer := range writers {
 		gvr := writer.prototype.GetGroupVersionResource()
@@ -256,8 +262,8 @@ func TestProjectDebugStatusConcurrentUpdates(t *testing.T) {
 	require.Equal(t, apiv2.ProjectPhaseReady, project.GetProjectStatus().Phase)
 }
 
-// Verifies that deleting Projects accept completion of existing debug history but reject new entries,
-// and delayed observations cannot mutate a same-name replacement Project.
+// Verifies that deleting Projects accept completion of existing debug history but reject new entries, and that delayed
+// observations report the deleted Project as not found rather than mutating a same-name replacement Project.
 func TestProjectDebugStatusDeletionAndReplacement(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, time.Minute)
 	defer cancel()
@@ -284,9 +290,58 @@ func TestProjectDebugStatusDeletionAndReplacement(t *testing.T) {
 	replacement := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: project.Name, Namespace: project.Namespace}, Spec: *project.Spec.DeepCopy()}
 	require.NoError(t, apiClient.Create(ctx, replacement))
 	_, staleErr := writer.update(ctx, replacement.NamespacedName(), oldUID, nil, session)
-	require.True(t, apierrors.IsConflict(staleErr), "%v", staleErr)
+	require.True(t, apierrors.IsNotFound(staleErr), "a replacement is not the Project the observation belongs to: %v", staleErr)
 	require.NoError(t, apiClient.Get(ctx, replacement.NamespacedName(), replacement))
 	require.Nil(t, replacement.GetProjectStatus().Debug)
+}
+
+// Verifies that projectDebugStatusWriter attributes the exit of a running host adapter or attached container adapter
+// command recorded while its Project is stopping to DCP, so its nonzero exit code is pruned like other DCP-initiated
+// terminations, while an adapter that exits before stop keeps its own outcome.
+func TestProjectDebugStatusAttributesProjectAdapterTermination(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, time.Minute)
+	defer cancel()
+	apiClient, writer := startProjectDebugStatusServer(t, ctx)
+	project := &apiv2.ProjectProcess{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: "debug-attribution"},
+		Spec: apiv2.ProjectProcessSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Process: apiv2.ProjectProcessTemplate{LogicalProcessConfig: apiv2.LogicalProcessConfig{ExecutablePath: "unused"}}, DebugAdapter: &apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"adapter"}}}}
+	require.NoError(t, apiClient.Create(ctx, project))
+	pid, code := int64(1234), int32(1)
+	run := func(id string, host bool) *apiv2.ProjectDebugExecutionStatus {
+		t.Helper()
+		execution := &apiv2.ProjectDebugExecutionStatus{ID: id, Phase: apiv2.ProjectDebugPhaseRunning}
+		if host {
+			execution.PID, execution.IdentityTimestamp = &pid, metav1.NowMicro()
+		}
+		_, runErr := writer.update(ctx, project.NamespacedName(), project.UID, execution, nil)
+		require.NoError(t, runErr)
+		return execution
+	}
+	exit := func(execution *apiv2.ProjectDebugExecutionStatus) {
+		t.Helper()
+		execution.Phase, execution.FinishedAt, execution.ExitCode = apiv2.ProjectDebugPhaseExited, metav1.NowMicro(), &code
+		reason := adapterExecExitedReason
+		if execution.PID != nil {
+			reason = adapterExitedReason
+		}
+		execution.Conditions = []metav1.Condition{{Type: string(apiv2.ConditionReady), Status: metav1.ConditionFalse,
+			Reason: reason, Message: "The adapter exited.", LastTransitionTime: metav1.Now()}}
+		_, exitErr := writer.update(ctx, project.NamespacedName(), project.UID, execution, nil)
+		require.NoError(t, exitErr)
+	}
+	ownExit, ownExecExit := run("own-exit", true), run("own-exec-exit", false)
+	terminated, execTerminated := run("terminated", true), run("exec-terminated", false)
+	exit(ownExit)
+	exit(ownExecExit)
+	require.NoError(t, apiClient.Patch(ctx, project, ctrlclient.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
+	exit(terminated)
+	exit(execTerminated)
+	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+	executions := project.GetProjectStatus().Debug.Executions
+	require.Len(t, executions, 2, "adapters terminated by their Project's stop are pruned despite their nonzero exit codes")
+	require.Equal(t, "own-exit", executions[0].ID)
+	require.Equal(t, adapterExitedReason, executions[0].Conditions[0].Reason)
+	require.Equal(t, "own-exec-exit", executions[1].ID)
+	require.Equal(t, adapterExecExitedReason, executions[1].Conditions[0].Reason)
 }
 
 // Verifies that pruneDebugHistory removes successfully finished sessions, including client session group streams and

@@ -76,7 +76,7 @@ func TestProjectDebugSessionProgressOwnership(t *testing.T) {
 		stillCompleted.GetProjectStatus().Debug.Sessions[0].FinishedAt.Time, time.Microsecond)
 	require.Equal(t, progress, stillCompleted.GetProjectStatus().Debug.Sessions[0].Progress)
 	_, wrongUIDErr := writer.updateProgress(ctx, project.NamespacedName(), "wrong-uid", session.ID, progress)
-	require.True(t, apierrors.IsConflict(wrongUIDErr))
+	require.True(t, apierrors.IsNotFound(wrongUIDErr), "%v", wrongUIDErr)
 }
 
 // Verifies that applyProjectDebugSessionProgress makes a session ready from either the adapter
