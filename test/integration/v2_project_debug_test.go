@@ -173,16 +173,13 @@ func TestV2ProjectContainerAdapterWithRealOrchestrator(t *testing.T) {
 		for name, value := range tracker.MapLabels() {
 			labels = append(labels, commonapi.Label{Key: name, Value: value})
 		}
-		// The adapter is a script installed from the adapter directory, so its execute permission comes from ExecutableFiles.
-		adapterDirectory := t.TempDir()
-		require.NoError(t, usvc_io.WriteFile(filepath.Join(adapterDirectory, "adapter.sh"), []byte("#!/bin/sh\nexec cat\n"), 0600))
 		project := &apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{Name: "project", Namespace: namespace.Name},
 			Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{
 				Image: &apiv2.PhysicalContainerImageConfig{Image: "busybox:latest"}, Labels: labels,
 			}},
 				DebugAdapter: &apiv2.ContainerDebugAdapterConfig{
-					DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: adapterDirectory, Args: []string{apiv2.DefaultContainerDebugAdapterDirectory + "/adapter.sh"}},
-					ExecutableFiles:    []string{"adapter.sh"},
+					DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: writeContainerAdapterScript(t, "cat"), Args: []string{containerAdapterScript}},
+					ExecutableFiles:    []string{containerAdapterScriptName},
 				},
 			}}
 		require.NoError(t, server.Client.Create(ctx, project))
@@ -250,8 +247,9 @@ func TestV2ProjectContainerPrimaryAdapterFailureEndsRunWithRealOrchestrator(t *t
 			Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{
 				Image: &apiv2.PhysicalContainerImageConfig{Image: "busybox:latest"}, Labels: labels, RunArgs: []string{"--network", "host"},
 			}},
-				DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Mode: apiv2.DebugAdapterModeTCPConnect,
-					Args: []string{"sleep", "300"}, ConnectionTimeout: &metav1.Duration{Duration: 5 * time.Second}}},
+				DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: writeContainerAdapterScript(t, "sleep"),
+					Mode: apiv2.DebugAdapterModeTCPConnect, Args: []string{containerAdapterScript, "300"}, ConnectionTimeout: &metav1.Duration{Duration: 5 * time.Second}},
+					ExecutableFiles: []string{containerAdapterScriptName}},
 			}}
 		require.NoError(t, server.Client.Create(ctx, project))
 		require.NoError(t, tracker.TrackContainer("project-"+string(project.UID)))
@@ -310,8 +308,9 @@ func TestV2ProjectContainerTCPAdapterWithRealOrchestrator(t *testing.T) {
 			Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{
 				Image: &apiv2.PhysicalContainerImageConfig{Image: "busybox:latest"}, Labels: labels,
 			}},
-				DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Mode: apiv2.DebugAdapterModeTCPConnectShared,
-					Args: []string{"nc", "-ll", "-p", "{{port}}", "-e", "cat"}}},
+				DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: writeContainerAdapterScript(t, "nc"),
+					Mode: apiv2.DebugAdapterModeTCPConnectShared, Args: []string{containerAdapterScript, "-ll", "-p", "{{port}}", "-e", "cat"}},
+					ExecutableFiles: []string{containerAdapterScriptName}},
 			}}
 		require.NoError(t, server.Client.Create(ctx, project))
 		require.NoError(t, tracker.TrackContainer("project-"+string(project.UID)))
@@ -439,8 +438,9 @@ func TestV2ProjectContainerTCPConnectSingleSessionWithRealOrchestrator(t *testin
 					Spec: apiv2.ProjectContainerSpec{ProjectCommonSpec: apiv2.ProjectCommonSpec{RootDirectory: t.TempDir()}, Container: apiv2.ProjectContainerTemplate{LogicalContainerConfig: apiv2.LogicalContainerConfig{
 						Image: &apiv2.PhysicalContainerImageConfig{Image: "busybox:latest"}, Labels: labels,
 					}},
-						DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Mode: apiv2.DebugAdapterModeTCPConnect,
-							Args: []string{"nc", scenario.listen, "-p", "{{port}}", "-e", "cat"}}},
+						DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: writeContainerAdapterScript(t, "nc"),
+							Mode: apiv2.DebugAdapterModeTCPConnect, Args: []string{containerAdapterScript, scenario.listen, "-p", "{{port}}", "-e", "cat"}},
+							ExecutableFiles: []string{containerAdapterScriptName}},
 					}}
 				require.NoError(t, server.Client.Create(ctx, project))
 				require.NoError(t, tracker.TrackContainer("project-"+string(project.UID)))
@@ -541,7 +541,8 @@ func TestV2ProjectContainerAdapterEndpointsWithdrawWhenPausedWithRealOrchestrato
 				}}},
 			},
 				// cat echoes client messages, so the client can supply the adapter's initialized event and launch response itself.
-				DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: t.TempDir(), Args: []string{"cat"}}},
+				DebugAdapter: &apiv2.ContainerDebugAdapterConfig{DebugAdapterConfig: apiv2.DebugAdapterConfig{Directory: writeContainerAdapterScript(t, "cat"),
+					Args: []string{containerAdapterScript}}, ExecutableFiles: []string{containerAdapterScriptName}},
 			}}
 		require.NoError(t, server.Client.Create(ctx, project))
 		require.NoError(t, tracker.TrackContainer("project-"+string(project.UID)))
@@ -1290,6 +1291,23 @@ func TestV2ProjectProcessTerminatesIdleAdapter(t *testing.T) {
 			})
 		})
 	}
+}
+
+// containerAdapterScriptName names the adapter script that writeContainerAdapterScript writes into the adapter directory.
+const containerAdapterScriptName = "adapter.sh"
+
+// containerAdapterScript is the container path of the adapter script installed from the adapter directory.
+const containerAdapterScript = apiv2.DefaultContainerDebugAdapterDirectory + "/" + containerAdapterScriptName
+
+// writeContainerAdapterScript writes an adapter directory whose adapter script runs command with the adapter's arguments,
+// so real-runtime tests provide their adapter through the adapter directory as Projects do. Execute permission comes
+// from ExecutableFiles.
+func writeContainerAdapterScript(t *testing.T, command string) string {
+	t.Helper()
+	directory := t.TempDir()
+	script := []byte("#!/bin/sh\nexec " + command + " \"$@\"\n")
+	require.NoError(t, usvc_io.WriteFile(filepath.Join(directory, containerAdapterScriptName), script, 0600))
+	return directory
 }
 
 // waitSharedAdapterTracked waits until the Project tracks its shared adapter through a PhysicalProcess that adopted the
