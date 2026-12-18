@@ -9,6 +9,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -71,6 +73,23 @@ func TestCopyArchiveToCommandReportsFailedArchiveWithoutEntries(t *testing.T) {
 
 	_, copyErr := CopyArchiveToCommand(ctx, nil, logr.Discard(), "CopyFiles", nil, options, nil)
 	require.ErrorIs(t, copyErr, fs.ErrNotExist)
+}
+
+// Verifies that inspectCopyArchive reports a producer failure that wraps io.ErrUnexpectedEOF, whether it ends the header
+// read or the read of the remaining archive after an all-zero header block, rather than skipping the archive as empty.
+func TestInspectCopyArchiveReportsProducerShortReadFailures(t *testing.T) {
+	t.Parallel()
+	producerErr := fmt.Errorf("archive producer failed: %w", io.ErrUnexpectedEOF)
+	for name, contents := range map[string][]byte{"header": nil, "drain": make([]byte, tarBlockSize)} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			archive := io.MultiReader(bytes.NewReader(contents), iotest.ErrReader(producerErr))
+
+			_, empty, inspectErr := inspectCopyArchive(context.Background(), archive, func() error { return nil })
+			require.ErrorIs(t, inspectErr, producerErr)
+			require.False(t, empty)
+		})
+	}
 }
 
 // Verifies that CopyArchiveToCommand validates its options and closes the archive before inspecting it for entries.

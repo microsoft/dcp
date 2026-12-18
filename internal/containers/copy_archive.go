@@ -151,15 +151,21 @@ func inspectCopyArchive(ctx context.Context, archive io.Reader, closeArchive fun
 	read, readErr := io.ReadFull(archive, header)
 	header = header[:read]
 	empty := read == 0 || (read == tarBlockSize && !slices.ContainsFunc(header, func(value byte) bool { return value != 0 }))
+	var drainErr error
 	if empty && readErr == nil {
-		_, readErr = io.Copy(io.Discard, archive)
+		_, drainErr = io.Copy(io.Discard, archive)
 	}
 	if !stopClosing() {
 		_ = closeArchive()
 		return nil, false, ctx.Err()
 	}
-	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+	// io.ReadFull reports a short archive with these unwrapped sentinels; any other error, including a producer error
+	// that wraps them, is a failure.
+	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
 		return nil, false, fmt.Errorf("inspect copy archive: %w", readErr)
+	}
+	if drainErr != nil {
+		return nil, false, fmt.Errorf("inspect copy archive: %w", drainErr)
 	}
 	if empty {
 		return nil, true, nil

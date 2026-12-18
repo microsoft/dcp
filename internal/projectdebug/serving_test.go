@@ -67,6 +67,9 @@ type adapterServingExecutor struct {
 	incompleteTree atomic.Bool
 	// failTreeStop makes a tree stop report a failure other than an incomplete tree after the root has exited.
 	failTreeStop atomic.Bool
+	// descendantStopGate, when set, holds a tree stop after the root has exited until the channel closes, modeling
+	// descendants that are still stopping.
+	descendantStopGate atomic.Pointer[chan struct{}]
 	// gateExitCallbacks holds each adapter's exit callback until StopProcess is called for it, modeling an exit callback
 	// that runs only after DCP has requested the adapter's termination. Like OSExecutor, the held callback reports the
 	// cancellation of the adapter's context together with its exit code.
@@ -1015,6 +1018,13 @@ func (executor *adapterServingExecutor) StopProcess(ctx context.Context, handle 
 		releaseExit()
 	}
 	stopErr := executor.TestProcessExecutor.StopProcess(ctx, handle, options...)
+	if gate := executor.descendantStopGate.Load(); gate != nil {
+		select {
+		case <-*gate:
+		case <-ctx.Done():
+			return errors.Join(stopErr, ctx.Err())
+		}
+	}
 	if executor.incompleteTree.Load() {
 		stopErr = errors.Join(stopErr, process.ErrIncompleteProcessTree)
 	}

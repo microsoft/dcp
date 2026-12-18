@@ -112,6 +112,9 @@ type projectDebugExecution struct {
 	primary bool
 	// stopRequested reports that DCP initiated termination of a host adapter process that was still running.
 	stopRequested atomic.Bool
+	// stopPublished reports that the requested termination published its outcome, so a later exit callback publishes
+	// its own. Guarded by statusMu.
+	stopPublished bool
 	stopOnce      sync.Once
 	stopErr       error
 }
@@ -225,13 +228,15 @@ func (execution *projectDebugExecution) stopExecution() error {
 		execution.statusMu.Lock()
 		execution.status.Phase, execution.status.FinishedAt = apiv2.ProjectDebugPhaseFailed, metav1.MicroTime{}
 		apimeta.SetStatusCondition(&execution.status.Conditions, debugCondition("StopFailed", stopErr.Error(), false, execution.generation))
+		execution.stopPublished = true
 		publishErr := execution.runtime.publish(execution.projectName, execution.projectUID, execution.status.DeepCopy(), nil)
 		execution.statusMu.Unlock()
 		stopErr = errors.Join(stopErr, publishErr)
 	} else {
 		execution.statusMu.Lock()
-		publishCompletion := execution.status.FinishedAt.IsZero()
-		if publishCompletion {
+		// The exit callback leaves publishing a requested termination to this stop, which has now stopped the process tree.
+		publishCompletion := execution.status.FinishedAt.IsZero() || execution.stopRequested.Load()
+		if execution.status.FinishedAt.IsZero() {
 			execution.status.FinishedAt = metav1.NowMicro()
 		}
 		if treeStopErr != nil {
@@ -242,7 +247,12 @@ func (execution *projectDebugExecution) stopExecution() error {
 			publishCompletion = true
 		}
 		if publishCompletion {
-			stopErr = errors.Join(stopErr, execution.runtime.publish(execution.projectName, execution.projectUID, execution.status.DeepCopy(), nil))
+			execution.stopPublished = true
+			publishErr := execution.runtime.publish(execution.projectName, execution.projectUID, execution.status.DeepCopy(), nil)
+			// As for an exit the callback publishes, the Project may be gone or recreated once its adapter's stop completes.
+			if publishErr != nil && !apierrors.IsNotFound(publishErr) {
+				stopErr = errors.Join(stopErr, publishErr)
+			}
 		}
 		execution.statusMu.Unlock()
 	}
@@ -403,6 +413,11 @@ func (runtime *projectDebugRuntime) launch(
 			execution.status.FinishedAt = metav1.NowMicro()
 		}
 		close(execution.done)
+		// A termination DCP requested publishes the completion once the adapter's process tree is stopped, so the execution
+		// is not reported finished while its descendants are still stopping.
+		if execution.stopRequested.Load() && !execution.stopPublished {
+			return
+		}
 		publishErr := runtime.publish(project.NamespacedName(), project.GetUID(), execution.status.DeepCopy(), nil)
 		// The Project terminates retained adapters before its deletion completes, but their completion can be observed after
 		// it, including after the Project is recreated under the same name.

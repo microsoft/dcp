@@ -94,6 +94,52 @@ func TestProjectDebugReleasePreservesDescendantCleanupWarning(t *testing.T) {
 	require.Contains(t, failedReady.Message, treeStopFailure)
 }
 
+// Verifies that a host adapter that DCP stops is reported finished only once its process tree stop completes, although
+// its root process exit is observed first, so a Project waiting for the execution does not finish while the adapter's
+// descendants are still stopping.
+func TestProjectDebugStopReportsCompletionAfterTreeStop(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, 0)
+	defer cancel()
+	apiClient, writer := startProjectDebugStatusServer(t, ctx)
+	project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeStdio, "stdio")
+	executor := newAdapterServingExecutor(ctx)
+	t.Cleanup(executor.Dispose)
+	debugRuntime := newProjectDebugRuntime(ctx, executor, writer, logr.Discard())
+	execution, transport, release, acquireErr := debugRuntime.acquire(ctx, project)
+	require.NoError(t, acquireErr)
+	require.NoError(t, transport.Close())
+	descendantsStopped := make(chan struct{})
+	executor.descendantStopGate.Store(&descendantsStopped)
+	released := make(chan error, 1)
+	go func() { released <- release() }()
+
+	select {
+	case <-execution.done:
+	case <-ctx.Done():
+		require.FailNow(t, "the adapter root process did not exit")
+	}
+	// The exit callback holds the status lock until it finishes, including any publication.
+	execution.statusMu.Lock()
+	execution.statusMu.Unlock()
+	require.True(t, process.IsProcessGoneErr(executor.CheckProcessRunning(execution.handle)))
+	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+	require.Len(t, project.GetProjectStatus().Debug.Executions, 1)
+	stopping := project.GetProjectStatus().Debug.Executions[0]
+	require.Equal(t, apiv2.ProjectDebugPhaseRunning, stopping.Phase)
+	require.True(t, stopping.FinishedAt.IsZero())
+
+	close(descendantsStopped)
+	select {
+	case releaseErr := <-released:
+		require.NoError(t, releaseErr)
+	case <-ctx.Done():
+		require.FailNow(t, "the adapter release did not complete")
+	}
+	require.NoError(t, apiClient.Get(ctx, project.NamespacedName(), project))
+	// The cleanly stopped adapter, referenced by no session, is pruned once its completion is published.
+	require.Empty(t, project.GetProjectStatus().Debug.Executions)
+}
+
 // Verifies that acquisition waits behind stopping host/container providers without launching,
 // cancellation preserves the fence, and a waiting acquisition proceeds when a ready provider replaces it.
 func TestProjectDebugAcquireFencesStoppingProvider(t *testing.T) {
