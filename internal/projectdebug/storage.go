@@ -514,7 +514,8 @@ func (storage *projectDebugStorage) serve(
 	setupCtx, setupCancel := context.WithTimeout(ctx, project.GetDebugAdapterConnectionTimeout())
 	execution, transport, release, acquireErr := storage.runtime.acquire(setupCtx, project)
 	setupCancel()
-	if unreserveErr := unreserve(); unreserveErr != nil {
+	unreserveErr := unreserve()
+	if unreserveErr != nil {
 		sessionErr = errors.Join(sessionErr, unreserveErr)
 		storage.runtime.log.Error(unreserveErr, "Failed to release debug adapter reservation")
 	}
@@ -536,6 +537,8 @@ func (storage *projectDebugStorage) serve(
 		} else {
 			responder.Error(apierrors.NewInternalError(acquireErr))
 		}
+		// The reservation's release can stop an unused adapter, so its failure stays part of the session result.
+		sessionErr = errors.Join(sessionErr, unreserveErr)
 		return
 	}
 	transport = bufferProjectDebugTransport(transport)

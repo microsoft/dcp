@@ -553,7 +553,7 @@ func handleProjectContainerTerminal(
 			log.Error(getErr, "Failed to observe terminal Project container")
 		} else {
 			// Completion observed after failure is reported; the lookup copy keeps the failure diagnosis intact.
-			data.finishedAt, data.exitCode = lookupData.finishedAt, lookupData.exitCode
+			data.finishedAt, data.exitCode, data.stoppedAfterSession = lookupData.finishedAt, lookupData.exitCode, lookupData.stoppedAfterSession
 			exited := physical.Status.Phase == apiv2.PhysicalContainerPhaseExited
 			if !data.sessionEndedAt.IsZero() && !exited && time.Since(data.sessionEndedAt) < apiv2.ProjectDebugShutdownGrace {
 				// An adapter that ends with its session gets the shutdown grace to exit on its own, so its exit code

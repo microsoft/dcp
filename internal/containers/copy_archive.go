@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"slices"
 	"sync"
 
 	"github.com/go-logr/logr"
@@ -122,6 +123,52 @@ func CopyArchiveToCommand(
 		return errBuf, commandErr
 	}
 	return errBuf, archiveErr
+}
+
+// tarBlockSize is the size of a tar header block. An uncompressed archive without entries ends before its first header,
+// so its first block, if any, is part of the zero-filled end-of-archive marker.
+const tarBlockSize = 512
+
+type replayedArchive struct {
+	io.Reader
+	io.Closer
+}
+
+// SkipEmptyCopyArchive inspects the first tar header block of options.Archive and reports whether the archive has no
+// entries, in which case it closes the archive and the copy should be skipped. Otherwise it replaces options.Archive
+// with a reader that replays the inspected bytes before the rest of the archive and closes the original archive.
+// Reading is bounded by ctx and the copy timeout; on failure the archive is closed.
+func SkipEmptyCopyArchive(ctx context.Context, log logr.Logger, options *CopyFilesOptions) (bool, error) {
+	if options.Archive == nil {
+		return false, nil
+	}
+	timeout := options.Timeout
+	if timeout <= 0 {
+		timeout = CopyFilesTimeout
+	}
+	inspectCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	archive := options.Archive
+	stopClosing := context.AfterFunc(inspectCtx, func() { _ = archive.Close() })
+	header := make([]byte, tarBlockSize)
+	read, readErr := io.ReadFull(archive, header)
+	if !stopClosing() {
+		return false, inspectCtx.Err()
+	}
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return false, errors.Join(fmt.Errorf("inspect copy archive: %w", readErr), archive.Close())
+	}
+	header = header[:read]
+	if read == 0 || (read == tarBlockSize && !slices.ContainsFunc(header, func(value byte) bool { return value != 0 })) {
+		closeErr := archive.Close()
+		if isCopyTeardownErr(closeErr) {
+			closeErr = nil
+		}
+		log.Info("Skipping container copy of an archive with no entries", "Container", options.Container, "Destination", options.Destination)
+		return true, closeErr
+	}
+	options.Archive = &replayedArchive{Reader: io.MultiReader(bytes.NewReader(header), archive), Closer: archive}
+	return false, nil
 }
 
 func isCopyTeardownErr(err error) bool {

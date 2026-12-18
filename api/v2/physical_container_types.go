@@ -121,7 +121,8 @@ const (
 	// PhysicalContainerReasonPortMappingResolutionFailed indicates that runtime port mappings could not be resolved.
 	PhysicalContainerReasonPortMappingResolutionFailed ConditionReason = "PortMappingResolutionFailed"
 
-	// PhysicalContainerReasonRuntimeContainerMissing indicates that the runtime container was not found.
+	// PhysicalContainerReasonRuntimeContainerMissing indicates that the runtime container was not found, rather than
+	// removed by DCP on deletion.
 	PhysicalContainerReasonRuntimeContainerMissing ConditionReason = "RuntimeContainerMissing"
 
 	// PhysicalContainerReasonRuntimeContainerAlreadyTracked indicates that another PhysicalContainer tracks the runtime container.
@@ -134,7 +135,7 @@ const (
 	PhysicalContainerReasonRuntimeContainerExited ConditionReason = "RuntimeContainerExited"
 
 	// PhysicalContainerReasonRuntimeContainerStopped indicates that the runtime container exited after DCP began stopping
-	// it at the request of spec.stop.
+	// it, at the request of spec.stop or because deletion removed the running container.
 	PhysicalContainerReasonRuntimeContainerStopped ConditionReason = "RuntimeContainerStopped"
 
 	// PhysicalContainerReasonRuntimeContainerDead indicates that the runtime reports the container as dead.

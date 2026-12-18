@@ -191,6 +191,12 @@ type physicalContainerData struct {
 
 	// Whether the retained-container lifecycle monitor has been launched.
 	retainedMonitorStarted bool
+
+	// Lifecycle outcome reported once deletion removes the runtime container, kept while removal is retried.
+	removalOutcome physicalContainerState
+
+	// Whether deletion removed the runtime container.
+	runtimeContainerRemoved bool
 }
 
 func (data *physicalContainerData) Clone() *physicalContainerData {
@@ -205,6 +211,8 @@ func (data *physicalContainerData) Clone() *physicalContainerData {
 		cleanupMessage:            data.cleanupMessage,
 		retryAfter:                data.retryAfter,
 		retainedMonitorStarted:    data.retainedMonitorStarted,
+		removalOutcome:            data.removalOutcome,
+		runtimeContainerRemoved:   data.runtimeContainerRemoved,
 	}
 }
 
@@ -248,6 +256,14 @@ func (data *physicalContainerData) UpdateFrom(other *physicalContainerData) bool
 	}
 	if data.retainedMonitorStarted != other.retainedMonitorStarted {
 		data.retainedMonitorStarted = other.retainedMonitorStarted
+		updated = true
+	}
+	if data.removalOutcome != other.removalOutcome {
+		data.removalOutcome = other.removalOutcome
+		updated = true
+	}
+	if data.runtimeContainerRemoved != other.runtimeContainerRemoved {
+		data.runtimeContainerRemoved = other.runtimeContainerRemoved
 		updated = true
 	}
 
@@ -416,7 +432,7 @@ var physicalContainerProjections = physicalResourceProjectionTable[physicalConta
 		},
 		physicalContainerStateRuntimeStopped: {
 			phase: apiv2.PhysicalContainerPhaseExited, conditionStatus: metav1.ConditionFalse, conditionReason: apiv2.PhysicalContainerReasonRuntimeContainerStopped,
-			message: "Runtime container exited after it was requested to stop.",
+			message: "Runtime container exited after DCP began stopping it.",
 		},
 		physicalContainerStateDead: {
 			phase: apiv2.PhysicalContainerPhaseExited, conditionStatus: metav1.ConditionFalse, conditionReason: apiv2.PhysicalContainerReasonRuntimeContainerDead,

@@ -920,6 +920,11 @@ func (pco *PodmanCliOrchestrator) CreateFiles(ctx context.Context, options conta
 }
 
 func (pco *PodmanCliOrchestrator) CopyFiles(ctx context.Context, options containers.CopyFilesOptions) error {
+	// Podman rejects an archive without entries, such as one created from an empty directory, which has nothing to copy.
+	skip, skipErr := containers.SkipEmptyCopyArchive(ctx, pco.log, &options)
+	if skip || skipErr != nil {
+		return skipErr
+	}
 	cmd := makePodmanCommand("container", "cp", "-a=false", "-", options.Container+":"+options.Destination)
 	errBuf, err := containers.CopyArchiveToCommand(ctx, pco.executor, pco.log, "CopyFiles", cmd, options,
 		func(started bool, ctxErr error, exitCode int32, runErr error) error {

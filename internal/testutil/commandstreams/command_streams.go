@@ -103,6 +103,10 @@ func VerifyTarCopy(t *testing.T, prefix []string, run func(context.Context, proc
 				pipeReader, pipeWriter = io.Pipe()
 				defer func() { _ = pipeWriter.Close() }()
 				archive.inner = pipeReader
+				// The archive stalls after its first header block, so a copy that inspects that block before
+				// launching the CLI still launches it and observes its early exit while the archive is blocked.
+				header := bytes.Repeat([]byte{'h'}, 512)
+				go func() { _, _ = pipeWriter.Write(header) }()
 			}
 			before := time.Now()
 			copyErr := run(ctx, executor, archive)

@@ -1675,7 +1675,10 @@ func (r *PhysicalContainerReconciler) handleDeletionRequest(
 	}
 
 	if container.Spec.Container != nil && !container.Spec.Container.RetainRuntimeContainer && containerID != "" &&
-		data.state != physicalContainerStateMissing {
+		!data.runtimeContainerRemoved && data.state != physicalContainerStateMissing {
+		if data.state != physicalContainerStateRemoveRetry {
+			data.removalOutcome = physicalContainerRemovalOutcome(container, data.state)
+		}
 		_, removeErr := r.orchestrator.RemoveContainers(ctx, containers.RemoveContainersOptions{
 			Containers: []string{containerID},
 			Force:      true,
@@ -1687,7 +1690,7 @@ func (r *PhysicalContainerReconciler) handleDeletionRequest(
 			data.failureMessage = fmt.Sprintf("Failed to remove runtime container: %v", removeErr)
 			return connectionChange | setValue(&container.Status.ContainerID, containerID) | additionalReconciliationNeeded, delay
 		}
-		data.state = physicalContainerStateMissing
+		data.state, data.runtimeContainerRemoved = data.removalOutcome, true
 		data.failureMessage, data.cleanupMessage, data.portMappingFailureMessage = "", "", ""
 	}
 
@@ -1700,6 +1703,20 @@ func (r *PhysicalContainerReconciler) handleDeletionRequest(
 	data = nil
 	defer logger.ReleaseResourceLog(container.GetResourceId())
 	return connectionChange | deleteFinalizer(container, physicalContainerFinalizer, log), delay
+}
+
+// physicalContainerRemovalOutcome selects the lifecycle outcome reported once deletion removes the runtime container.
+// A container that already reached an outcome keeps it; removal ends a container that started and has not exited, so
+// DCP is credited with stopping it, and a container that never started reports that it was not started.
+func physicalContainerRemovalOutcome(container *apiv2.PhysicalContainer, state physicalContainerState) physicalContainerState {
+	if projection, valid := physicalContainerProjections.project(state); valid &&
+		(projection.phase == apiv2.PhysicalContainerPhaseExited || projection.phase == apiv2.PhysicalContainerPhaseFailed) {
+		return state
+	}
+	if container.Status.StartedAt.IsZero() {
+		return physicalContainerStateStopped
+	}
+	return physicalContainerStateRuntimeStopped
 }
 
 func (r *PhysicalContainerReconciler) processContainerEvent(em containers.EventMessage) {
