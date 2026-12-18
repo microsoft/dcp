@@ -200,6 +200,21 @@ type physicalContainerData struct {
 
 	// Whether deletion removed the runtime container.
 	runtimeContainerRemoved bool
+
+	// Whether DCP began stopping the runtime container, so that an exit observed afterwards is credited to the stop.
+	stopStarted bool
+
+	// Status of the runtime container from its latest inspection.
+	runtimeStatus string
+
+	// Start time of the runtime container from its latest inspection.
+	startedAt metav1.MicroTime
+
+	// Finish time of the runtime container from its latest inspection.
+	finishedAt metav1.MicroTime
+
+	// Exit code of the runtime container from its latest inspection, set once it has finished.
+	exitCode *int32
 }
 
 func (data *physicalContainerData) Clone() *physicalContainerData {
@@ -217,6 +232,11 @@ func (data *physicalContainerData) Clone() *physicalContainerData {
 		removalOutcome:            data.removalOutcome,
 		removalOutcomeMessage:     data.removalOutcomeMessage,
 		runtimeContainerRemoved:   data.runtimeContainerRemoved,
+		stopStarted:               data.stopStarted,
+		runtimeStatus:             data.runtimeStatus,
+		startedAt:                 data.startedAt,
+		finishedAt:                data.finishedAt,
+		exitCode:                  cloneInt32Pointer(data.exitCode),
 	}
 }
 
@@ -274,8 +294,40 @@ func (data *physicalContainerData) UpdateFrom(other *physicalContainerData) bool
 		data.runtimeContainerRemoved = other.runtimeContainerRemoved
 		updated = true
 	}
+	if data.stopStarted != other.stopStarted {
+		data.stopStarted = other.stopStarted
+		updated = true
+	}
+	if data.runtimeStatus != other.runtimeStatus {
+		data.runtimeStatus = other.runtimeStatus
+		updated = true
+	}
+	if !data.startedAt.Equal(&other.startedAt) {
+		data.startedAt = other.startedAt
+		updated = true
+	}
+	if !data.finishedAt.Equal(&other.finishedAt) {
+		data.finishedAt = other.finishedAt
+		updated = true
+	}
+	if !int32PointersEqual(data.exitCode, other.exitCode) {
+		data.exitCode = cloneInt32Pointer(other.exitCode)
+		updated = true
+	}
 
 	return updated
+}
+
+// recordInspectedLifecycle records the runtime status, start and finish times and exit code of the inspected container.
+func (data *physicalContainerData) recordInspectedLifecycle(inspectedContainer *containers.InspectedContainer) {
+	data.runtimeStatus = string(inspectedContainer.Status)
+	data.startedAt = metav1.NewMicroTime(inspectedContainer.StartedAt)
+	data.finishedAt = metav1.NewMicroTime(inspectedContainer.FinishedAt)
+	data.exitCode = nil
+	if !inspectedContainer.FinishedAt.IsZero() {
+		exitCode := inspectedContainer.ExitCode
+		data.exitCode = &exitCode
+	}
 }
 
 func (data *physicalContainerData) operationInProgress() bool {
@@ -286,6 +338,10 @@ func (data *physicalContainerData) applyTo(
 	container *apiv2.PhysicalContainer,
 ) (objectChange, AdditionalReconciliationDelay, bool) {
 	change := setValue(&container.Status.ContainerID, data.containerID)
+	change |= setValue(&container.Status.RuntimeStatus, data.runtimeStatus)
+	change |= setTimestamp(&container.Status.StartedAt, data.startedAt)
+	change |= setTimestamp(&container.Status.FinishedAt, data.finishedAt)
+	change |= setExitCode(&container.Status.ExitCode, data.exitCode)
 	if data.containerID != "" {
 		if container.Spec.Container != nil {
 			change |= setValue(&container.Status.ContainerName, container.Spec.Container.ContainerName)

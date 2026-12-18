@@ -549,6 +549,7 @@ func handlePhysicalContainerStopping(
 		log.Error(connectionErr, "Failed to remove PhysicalContainerNetworkConnections while stopping")
 		connectionChange |= additionalReconciliationNeeded
 	}
+	data.stopStarted = true
 	containerID := data.containerID
 	inspectedContainer, inspectErr := r.inspectPhysicalContainer(ctx, containerID)
 	if errors.Is(inspectErr, containers.ErrNotFound) {
@@ -570,7 +571,7 @@ func handlePhysicalContainerStopping(
 		log.Error(stopErr, "Failed to stop runtime container", "ContainerID", containerID)
 		data.state = physicalContainerStateStopRetry
 		data.failureMessage = fmt.Sprintf("Failed to stop runtime container: %v", stopErr)
-		return connectionChange | applyInspectedPhysicalContainerDetails(container, inspectedContainer, log) | additionalReconciliationNeeded
+		return connectionChange | applyInspectedPhysicalContainerDetails(container, data, inspectedContainer, log) | additionalReconciliationNeeded
 	}
 
 	change := r.applyInspectedPhysicalContainerStatus(container, data, stoppedContainer, log)
@@ -923,7 +924,7 @@ func handlePhysicalContainerTerminal(
 			}
 			return change
 		}
-		change |= applyInspectedPhysicalContainerDetails(container, inspected, log)
+		change |= applyInspectedPhysicalContainerDetails(container, data, inspected, log)
 	}
 	return change
 }
@@ -1717,9 +1718,10 @@ func (r *PhysicalContainerReconciler) handleDeletionRequest(
 
 // selectPhysicalContainerRemovalOutcome records the lifecycle outcome reported once deletion removes the runtime container.
 // A container that already reached an outcome keeps it, with its message. Otherwise the runtime container is inspected,
-// so an exit that was not yet observed keeps its outcome too; removal ends a container that started and has not exited,
-// so DCP is credited with stopping it, and a container that never started reports that it was not started. A runtime
-// container that is already gone is reported missing and needs no removal.
+// so an exit that was not yet observed keeps its outcome too, unless DCP had begun stopping the container, which is then
+// credited with the exit as when stopping observes it. Removal ends a container that started and has not exited, so DCP
+// is credited with stopping it, and a container that never started reports that it was not started. A runtime container
+// that is already gone is reported missing and needs no removal.
 func (r *PhysicalContainerReconciler) selectPhysicalContainerRemovalOutcome(
 	ctx context.Context,
 	container *apiv2.PhysicalContainer,
@@ -1742,9 +1744,11 @@ func (r *PhysicalContainerReconciler) selectPhysicalContainerRemovalOutcome(
 	}
 	change := r.applyInspectedPhysicalContainerStatus(container, data, inspected, log)
 	switch {
+	case data.state == physicalContainerStateExited && data.stopStarted:
+		data.removalOutcome = physicalContainerStateRuntimeStopped
 	case data.state == physicalContainerStateExited || data.state == physicalContainerStateDead:
 		data.removalOutcome = data.state
-	case data.state == physicalContainerStateNotStarted || inspected.StartedAt.IsZero():
+	case data.state == physicalContainerStateNotStarted || data.startedAt.IsZero():
 		data.removalOutcome = physicalContainerStateStopped
 	default:
 		data.removalOutcome = physicalContainerStateRuntimeStopped
@@ -1836,7 +1840,15 @@ func physicalContainerCreationLabels(container *apiv2.PhysicalContainer, log log
 	return v2LabelsToMap(creationLabels)
 }
 
-func applyInspectedPhysicalContainerDetails(container *apiv2.PhysicalContainer, inspectedContainer *containers.InspectedContainer, _ logr.Logger) objectChange {
+// applyInspectedPhysicalContainerDetails writes the inspected container configuration to status and records its lifecycle
+// in data, which applyTo projects so that it survives the removal of the runtime container.
+func applyInspectedPhysicalContainerDetails(
+	container *apiv2.PhysicalContainer,
+	data *physicalContainerData,
+	inspectedContainer *containers.InspectedContainer,
+	_ logr.Logger,
+) objectChange {
+	data.recordInspectedLifecycle(inspectedContainer)
 	change := noChange
 	if !std_slices.Equal(container.Status.EffectiveCommand, inspectedContainer.Command) {
 		container.Status.EffectiveCommand = std_slices.Clone(inspectedContainer.Command)
@@ -1857,11 +1869,7 @@ func applyInspectedPhysicalContainerDetails(container *apiv2.PhysicalContainer, 
 	}
 	change |= setValue(&container.Status.ContainerID, inspectedContainer.Id)
 	change |= setValue(&container.Status.ContainerName, inspectedContainer.Name)
-	change |= setValue(&container.Status.RuntimeStatus, string(inspectedContainer.Status))
 	change |= setTimestamp(&container.Status.CreatedAt, metav1.NewMicroTime(inspectedContainer.CreatedAt))
-	change |= setTimestamp(&container.Status.StartedAt, metav1.NewMicroTime(inspectedContainer.StartedAt))
-	change |= setTimestamp(&container.Status.FinishedAt, metav1.NewMicroTime(inspectedContainer.FinishedAt))
-	change |= setPhysicalContainerExitCode(container, inspectedContainer)
 	return change
 }
 
@@ -1871,7 +1879,7 @@ func (r *PhysicalContainerReconciler) applyInspectedPhysicalContainerStatus(
 	inspectedContainer *containers.InspectedContainer,
 	log logr.Logger,
 ) objectChange {
-	change := applyInspectedPhysicalContainerDetails(container, inspectedContainer, log)
+	change := applyInspectedPhysicalContainerDetails(container, data, inspectedContainer, log)
 	data.failureMessage = ""
 	data.state = physicalContainerRuntimeState(inspectedContainer.Status)
 	if data.state == physicalContainerStateUnknown {
@@ -1981,23 +1989,6 @@ func physicalContainerPortMappingEqual(left, right apiv2.PhysicalContainerPortMa
 		left.Protocol == right.Protocol &&
 		left.HostIP == right.HostIP &&
 		left.HostPort == right.HostPort
-}
-
-func setPhysicalContainerExitCode(container *apiv2.PhysicalContainer, inspectedContainer *containers.InspectedContainer) objectChange {
-	if inspectedContainer.FinishedAt.IsZero() {
-		if container.Status.ExitCode == nil {
-			return noChange
-		}
-		container.Status.ExitCode = nil
-		return statusChanged
-	}
-
-	if container.Status.ExitCode != nil && *container.Status.ExitCode == inspectedContainer.ExitCode {
-		return noChange
-	}
-	exitCode := inspectedContainer.ExitCode
-	container.Status.ExitCode = &exitCode
-	return statusChanged
 }
 
 func v2FileSystemEntriesToContainerFileSystemEntries(entries []apiv2.FileSystemEntry) []containers.FileSystemEntry {

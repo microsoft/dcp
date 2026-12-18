@@ -1835,8 +1835,9 @@ func TestV2PhysicalContainerControllerReportsRuntimePhases(t *testing.T) {
 // Verifies that PhysicalContainer deletion removes its runtime container and reports the lifecycle outcome of the
 // removal while a test-owned finalizer retains the API object for observation: a running container is reported as
 // stopped by DCP, a container that already exited on its own keeps its exit outcome, including an exit the controller
-// had not observed before deletion, a runtime container removed outside DCP before deletion is reported missing, and a
-// removal retry entered before deletion still reaches an outcome.
+// had not observed before deletion, a container whose stop was not confirmed before deletion is reported as stopped by
+// DCP, a runtime container removed outside DCP before deletion is reported missing, and a removal retry entered before
+// deletion still reaches an outcome.
 func TestV2PhysicalContainerControllerDeletesCreatedContainer(t *testing.T) {
 	t.Parallel()
 	type deletionScenario struct {
@@ -1850,6 +1851,7 @@ func TestV2PhysicalContainerControllerDeletesCreatedContainer(t *testing.T) {
 		{name: "running", expectedPhase: apiv2.PhysicalContainerPhaseExited, expectedReason: apiv2.PhysicalContainerReasonRuntimeContainerStopped},
 		{name: "exited", expectedPhase: apiv2.PhysicalContainerPhaseExited, expectedReason: apiv2.PhysicalContainerReasonRuntimeContainerExited, exitCodeKept: true},
 		{name: "exited-unobserved", expectedPhase: apiv2.PhysicalContainerPhaseExited, expectedReason: apiv2.PhysicalContainerReasonRuntimeContainerExited, exitCodeKept: true},
+		{name: "stop-retry", expectedPhase: apiv2.PhysicalContainerPhaseExited, expectedReason: apiv2.PhysicalContainerReasonRuntimeContainerStopped, exitCodeKept: true},
 		{name: "removed-unobserved", expectedPhase: apiv2.PhysicalContainerPhaseFailed, expectedReason: apiv2.PhysicalContainerReasonRuntimeContainerMissing, runtimeRemoved: true},
 		{name: "remove-retry", expectedPhase: apiv2.PhysicalContainerPhaseExited, expectedReason: apiv2.PhysicalContainerReasonRuntimeContainerStopped},
 	}
@@ -1893,6 +1895,17 @@ func TestV2PhysicalContainerControllerDeletesCreatedContainer(t *testing.T) {
 				restoreInspection = containerOrchestrator.FailInspectContainer(containerID, nil)
 				_, stopErr := containerOrchestrator.StopContainers(ctx, containers.StopContainersOptions{Containers: []string{containerID}})
 				require.NoError(t, stopErr)
+			case "stop-retry":
+				// The stop succeeds, but its confirming inspection fails, so the controller retries the stop.
+				releaseStop := containerOrchestrator.BlockStopContainers(containerID)
+				defer releaseStop()
+				require.NoError(t, client.Patch(ctx, updatedContainer, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
+				require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(context.Context) (bool, error) {
+					return containerOrchestrator.StopContainerCallCount(containerID) > 0, nil
+				}))
+				restoreInspection = containerOrchestrator.FailInspectContainer(containerID, nil)
+				releaseStop()
+				updatedContainer = waitPhysicalContainerReadyReason(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerReasonRuntimeContainerStopFailed)
 			case "removed-unobserved":
 				restoreInspection = containerOrchestrator.FailInspectContainer(containerID, nil)
 				_, removeErr := containerOrchestrator.RemoveContainers(ctx, containers.RemoveContainersOptions{Containers: []string{containerID}, Force: true})
