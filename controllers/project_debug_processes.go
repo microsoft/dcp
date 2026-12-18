@@ -36,6 +36,9 @@ type projectAdapterTracker struct {
 	// began terminating, or the adapter was registered too late to be tracked and the API server could not confirm its
 	// termination.
 	untracked bool
+	// rootExited reports that the PhysicalProcess observed the adapter process exit; the API server finishes the adapter's
+	// execution once it has stopped the adapter's descendants.
+	rootExited bool
 	// warning reports unconfirmed termination or descendant cleanup, retained after the PhysicalProcess is removed.
 	warning string
 }
@@ -48,8 +51,9 @@ func projectAdapterPhysicalPrefix(resource *apiv2.ProjectProcess) string {
 // Project runs, so that its controller confirms the adapter's termination, requests that they stop when stop is set, and
 // removes those whose adapter has exited. Once stop or deletion is requested, no adapter is registered and none is newly
 // tracked; the API server keeps an idle shared adapter only while this Project tracks it, and otherwise stops it when its
-// last stream ends, so an untracked adapter is waited for until its execution finishes or reports unconfirmed
-// termination, which is reported as a warning. It reports
+// last stream ends, so an untracked adapter, or one whose PhysicalProcess observed it exit while the API server still
+// stops its descendants, is waited for until its execution finishes or reports unconfirmed termination, which is
+// reported as a warning. It reports
 // whether no adapter remains tracked and, if some do, a message describing the wait. A non-nil error means the
 // observation is incomplete and must be retried.
 func (r *ProjectProcessReconciler) trackProjectAdapters(
@@ -76,30 +80,36 @@ func (r *ProjectProcessReconciler) trackProjectAdapters(
 	}
 
 	var trackingErr error
-	// untrackedRunning counts adapters registered too late to be tracked that the API server is still stopping.
-	untrackedRunning := 0
+	// stoppingExecutions counts adapter executions that no PhysicalProcess tracks and the API server is still stopping.
+	stoppingExecutions := 0
 	if resource.Status.Debug != nil {
 		creating := resource.DeletionTimestamp.IsZero() && !resource.Spec.Stop
 		for _, execution := range resource.Status.Debug.Executions {
 			// A finish time confirms termination; container executions and failed launches have no host process identity.
-			if _, tracked := data.adapters[execution.ID]; tracked || observed[execution.ID] != nil ||
-				!execution.FinishedAt.IsZero() || execution.PID == nil || execution.IdentityTimestamp.IsZero() {
+			if observed[execution.ID] != nil || !execution.FinishedAt.IsZero() || execution.PID == nil || execution.IdentityTimestamp.IsZero() {
+				continue
+			}
+			tracker, tracked := data.adapters[execution.ID]
+			if tracked && (creating || !tracker.rootExited) {
 				continue
 			}
 			if !creating {
 				// Once stop or deletion is requested no adapter is newly tracked, and the API server stops an untracked
-				// adapter when its last stream ends; an unfinished Failed execution reports that it could not confirm the
-				// termination, which nothing retries.
+				// adapter when its last stream ends, finishing its execution only once its descendants are stopped; an
+				// unfinished Failed execution reports that it could not confirm the termination, which nothing retries.
 				if execution.Phase != apiv2.ProjectDebugPhaseFailed {
-					untrackedRunning++
+					stoppingExecutions++
 					continue
 				}
-				message := "The debug adapter's termination could not be confirmed."
-				if ready := apimeta.FindStatusCondition(execution.Conditions, string(apiv2.ConditionReady)); ready != nil && ready.Message != "" {
-					message = ready.Message
+				if tracker.warning == "" {
+					message := "The debug adapter's termination could not be confirmed."
+					if ready := apimeta.FindStatusCondition(execution.Conditions, string(apiv2.ConditionReady)); ready != nil && ready.Message != "" {
+						message = ready.Message
+					}
+					tracker.warning = fmt.Sprintf("Termination of debug adapter process %d could not be confirmed: %s", *execution.PID, message)
 				}
-				data.adapters[execution.ID] = projectAdapterTracker{pid: *execution.PID, untracked: true,
-					warning: fmt.Sprintf("Termination of debug adapter process %d could not be confirmed: %s", *execution.PID, message)}
+				tracker.pid, tracker.untracked, tracker.rootExited = *execution.PID, true, false
+				data.adapters[execution.ID] = tracker
 				continue
 			}
 			physical, createErr := r.createProjectAdapterProcess(ctx, resource, data, execution)
@@ -121,7 +131,10 @@ func (r *ProjectProcessReconciler) trackProjectAdapters(
 		if physical.Spec.PID != nil {
 			tracker.pid = *physical.Spec.PID
 		}
-		if physical.UID != tracker.uid || !hasFinalizer(physical, LogicalPhysicalHoldFinalizer) {
+		// The logical hold is released once the PhysicalProcess controller finishes with a deleted PhysicalProcess, which
+		// can remain while other finalizers are pending.
+		holdRequired := physical.DeletionTimestamp.IsZero() || hasFinalizer(physical, physicalProcessFinalizer)
+		if physical.UID != tracker.uid || (holdRequired && !hasFinalizer(physical, LogicalPhysicalHoldFinalizer)) {
 			trackingErr = errors.Join(trackingErr, fmt.Errorf("debug adapter physical process %q has a different UID or no logical hold", physical.NamespacedName()))
 			continue
 		}
@@ -132,6 +145,7 @@ func (r *ProjectProcessReconciler) trackProjectAdapters(
 				tracker.warning = fmt.Sprintf("Debug adapter process %d exited, but cleanup of its descendant processes could not be confirmed: %s",
 					tracker.pid, ready.Message)
 			}
+			tracker.rootExited = true
 			data.adapters[executionID] = tracker
 			trackingErr = errors.Join(trackingErr, releaseProjectAdapterProcess(ctx, r.Client, physical))
 		case apiv2.PhysicalProcessPhaseFailed:
@@ -177,7 +191,7 @@ func (r *ProjectProcessReconciler) trackProjectAdapters(
 	maps.DeleteFunc(data.adapters, func(executionID string, tracker projectAdapterTracker) bool {
 		return tracker.warning == "" && observed[executionID] == nil && !unfinished[executionID]
 	})
-	if len(observed) == 0 && untrackedRunning == 0 {
+	if len(observed) == 0 && stoppingExecutions == 0 {
 		return trackingErr == nil, "", trackingErr
 	}
 	if len(waits) == 0 {

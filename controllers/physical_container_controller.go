@@ -370,7 +370,7 @@ func handlePhysicalContainerResolve(
 			return additionalReconciliationNeeded
 		}
 		data.state = physicalContainerStateResolve
-		data.containerID = ""
+		data.containerID, data.containerName = "", ""
 		data.failureMessage = ""
 		data.retryAfter = time.Time{}
 	}
@@ -443,7 +443,6 @@ func handlePhysicalContainerPrepare(
 		data.state = physicalContainerStateResolve
 		return additionalReconciliationNeeded
 	}
-	data.image = ""
 	if container.Spec.Stop {
 		data.state = physicalContainerStateCreationSkipped
 		data.failureMessage = ""
@@ -455,9 +454,8 @@ func handlePhysicalContainerPrepare(
 	volumesReady, volumeMounts, volumeMessage, volumeErr := reconciler.resolvePhysicalContainerVolumes(ctx, container, log)
 	networksReady, networks, networkMessage, networkErr := reconciler.resolvePhysicalContainerNetworks(ctx, container, log)
 
-	change := noChange
 	if imageReady {
-		change |= setValue(&container.Status.Image, image)
+		data.image = image
 	}
 	if dependencyErr := errors.Join(imageErr, volumeErr, networkErr); dependencyErr != nil {
 		data.failureMessage = dependencyErr.Error()
@@ -465,24 +463,23 @@ func handlePhysicalContainerPrepare(
 		if errors.Is(dependencyErr, errPhysicalContainerDependencyFailed) {
 			data.state = physicalContainerStateDependencyFailed
 		}
-		return change
+		return noChange
 	}
 	data.state = physicalContainerStateDependencies
 	if !imageReady {
 		data.failureMessage = imageMessage
-		return change
+		return noChange
 	}
 	if !volumesReady {
 		data.failureMessage = volumeMessage
-		return change
+		return noChange
 	}
 	if !networksReady {
 		data.failureMessage = networkMessage
-		return change
+		return noChange
 	}
 
-	data.image = image
-	return change | reconciler.schedulePhysicalContainerCreate(container, data, volumeMounts, networks, log)
+	return reconciler.schedulePhysicalContainerCreate(container, data, volumeMounts, networks, log)
 }
 
 func handlePhysicalContainerRunning(
@@ -520,20 +517,20 @@ func handlePhysicalContainerRunning(
 		return noChange
 	}
 
-	change := reconciler.applyInspectedPhysicalContainerStatus(container, data, inspectedContainer, log)
+	reconciler.applyInspectedPhysicalContainerStatus(data, inspectedContainer, log)
 	if data.state != physicalContainerStateRunning && data.state != physicalContainerStatePaused {
-		return change | additionalReconciliationNeeded
+		return additionalReconciliationNeeded
 	}
 	if container.Spec.Stop {
 		data.state = physicalContainerStateStopping
-		return change | additionalReconciliationNeeded
+		return additionalReconciliationNeeded
 	}
 	connectionChange, connectionErr := reconciler.ensurePhysicalContainerNetworkConnections(ctx, container, false, log)
 	if connectionErr != nil {
 		log.Error(connectionErr, "Failed to ensure PhysicalContainerNetworkConnections")
 		connectionChange |= additionalReconciliationNeeded
 	}
-	return change | connectionChange
+	return connectionChange
 }
 
 func handlePhysicalContainerStopping(
@@ -571,10 +568,11 @@ func handlePhysicalContainerStopping(
 		log.Error(stopErr, "Failed to stop runtime container", "ContainerID", containerID)
 		data.state = physicalContainerStateStopRetry
 		data.failureMessage = fmt.Sprintf("Failed to stop runtime container: %v", stopErr)
-		return connectionChange | applyInspectedPhysicalContainerDetails(container, data, inspectedContainer, log) | additionalReconciliationNeeded
+		data.recordInspectedDetails(inspectedContainer)
+		return connectionChange | additionalReconciliationNeeded
 	}
 
-	change := r.applyInspectedPhysicalContainerStatus(container, data, stoppedContainer, log)
+	r.applyInspectedPhysicalContainerStatus(data, stoppedContainer, log)
 	switch data.state {
 	case physicalContainerStateNotStarted:
 		data.state = physicalContainerStateStopped
@@ -582,7 +580,7 @@ func handlePhysicalContainerStopping(
 		// A container that exits once stopping began is attributed to the stop, even if it was already exiting on its own.
 		data.state = physicalContainerStateRuntimeStopped
 	}
-	return connectionChange | change | additionalReconciliationNeeded
+	return connectionChange | additionalReconciliationNeeded
 }
 
 func handlePhysicalContainerStarting(
@@ -607,15 +605,15 @@ func handlePhysicalContainerStarting(
 		data.state, data.failureMessage = physicalContainerStateInspectFailed, inspectErr.Error()
 		return additionalReconciliationNeeded
 	}
-	change := reconciler.applyInspectedPhysicalContainerStatus(container, data, inspected, log)
+	reconciler.applyInspectedPhysicalContainerStatus(data, inspected, log)
 	switch data.state {
 	case physicalContainerStateExited, physicalContainerStateDead:
-		return change | additionalReconciliationNeeded
+		return additionalReconciliationNeeded
 	}
 	if container.Spec.Stop {
 		data.state = physicalContainerStateStopping
 	}
-	return change | additionalReconciliationNeeded
+	return additionalReconciliationNeeded
 }
 
 func handlePhysicalContainerUnknown(
@@ -641,8 +639,8 @@ func handlePhysicalContainerUnknown(
 		data.failureMessage = fmt.Sprintf("Failed to inspect runtime container: %v", inspectErr)
 		return noChange
 	}
-	change := reconciler.applyInspectedPhysicalContainerStatus(container, data, inspected, log)
-	return change | additionalReconciliationNeeded
+	reconciler.applyInspectedPhysicalContainerStatus(data, inspected, log)
+	return additionalReconciliationNeeded
 }
 
 func handlePhysicalContainerRemoving(
@@ -662,8 +660,8 @@ func handlePhysicalContainerRemoving(
 		data.state, data.failureMessage = physicalContainerStateRemoveRetry, inspectErr.Error()
 		return noChange
 	}
-	change := reconciler.applyInspectedPhysicalContainerStatus(container, data, inspected, log)
-	return change | additionalReconciliationNeeded
+	reconciler.applyInspectedPhysicalContainerStatus(data, inspected, log)
+	return additionalReconciliationNeeded
 }
 
 func handlePhysicalContainerMissing(
@@ -708,7 +706,7 @@ func handlePhysicalContainerCreated(
 	}
 	if !container.Spec.ShouldStart() {
 		data.state = physicalContainerStateAwaitingStart
-		return setValue(&container.Status.ContainerID, data.containerID) | additionalReconciliationNeeded
+		return additionalReconciliationNeeded
 	}
 	return reconciler.schedulePhysicalContainerStart(container, data, log)
 }
@@ -777,12 +775,12 @@ func handlePhysicalContainerAwaitingStart(
 		data.failureMessage = fmt.Sprintf("Failed to inspect runtime container: %v", inspectErr)
 		return noChange
 	}
-	change := reconciler.applyInspectedPhysicalContainerStatus(container, data, inspected, log)
+	reconciler.applyInspectedPhysicalContainerStatus(data, inspected, log)
 	if data.state == physicalContainerStateNotStarted {
 		data.state = physicalContainerStateAwaitingStart
-		return change
+		return noChange
 	}
-	return change | additionalReconciliationNeeded
+	return additionalReconciliationNeeded
 }
 
 func handlePhysicalContainerOperationFailed(
@@ -806,7 +804,7 @@ func handlePhysicalContainerOperationFailed(
 func handlePhysicalContainerCreateFailed(
 	ctx context.Context,
 	reconciler *PhysicalContainerReconciler,
-	container *apiv2.PhysicalContainer,
+	_ *apiv2.PhysicalContainer,
 	_ physicalContainerState,
 	data *physicalContainerData,
 	log logr.Logger,
@@ -815,13 +813,12 @@ func handlePhysicalContainerCreateFailed(
 		return additionalReconciliationNeeded
 	}
 
-	cleanupChange, cleanupComplete := reconciler.removePartiallyCreatedPhysicalContainer(ctx, container, data, log)
-	if !cleanupComplete {
-		return cleanupChange
+	if !reconciler.removePartiallyCreatedPhysicalContainer(ctx, data, log) {
+		return additionalReconciliationNeeded
 	}
 
 	log.V(1).Info("Physical container creation failed; saving container status", "Message", data.failureMessage)
-	return cleanupChange
+	return noChange
 }
 
 func handlePhysicalContainerRecoverableCreateFailed(
@@ -836,24 +833,22 @@ func handlePhysicalContainerRecoverableCreateFailed(
 		return additionalReconciliationNeeded
 	}
 
-	cleanupChange, cleanupComplete := reconciler.removePartiallyCreatedPhysicalContainer(ctx, container, data, log)
-	if !cleanupComplete {
-		return cleanupChange
+	if !reconciler.removePartiallyCreatedPhysicalContainer(ctx, data, log) {
+		return additionalReconciliationNeeded
 	}
 
 	log.V(1).Info("Retrying physical container creation", "ContainerName", container.Spec.Container.ContainerName)
 	data.state = physicalContainerStateDependencies
-	return cleanupChange | additionalReconciliationNeeded
+	return additionalReconciliationNeeded
 }
 
 func (r *PhysicalContainerReconciler) removePartiallyCreatedPhysicalContainer(
 	ctx context.Context,
-	container *apiv2.PhysicalContainer,
 	data *physicalContainerData,
 	log logr.Logger,
-) (objectChange, bool) {
+) bool {
 	if data.containerID == "" {
-		return noChange, true
+		return true
 	}
 
 	partialContainerID := data.containerID
@@ -871,19 +866,19 @@ func (r *PhysicalContainerReconciler) removePartiallyCreatedPhysicalContainer(
 		}
 		data.cleanupMessage = fmt.Sprintf("Failed to remove partially created runtime container: %v", removeErr)
 		data.retryAfter = time.Now().Add(r.ReconciliationDelay(LongDelay))
-		return additionalReconciliationNeeded, false
+		return false
 	}
 
 	data.state = physicalContainerStateCreateFailed
 	if retryCreation {
 		data.state = physicalContainerStateCreateRetry
 	}
-	data.containerID = ""
+	data.containerID, data.containerName = "", ""
 	data.cleanupMessage = ""
 	data.retryAfter = time.Time{}
 
 	log.V(1).Info("Removed partially created runtime container", "ContainerID", partialContainerID)
-	return setValue(&container.Status.ContainerID, ""), true
+	return true
 }
 
 func handleUnknownPhysicalContainerDataReason(
@@ -924,7 +919,7 @@ func handlePhysicalContainerTerminal(
 			}
 			return change
 		}
-		change |= applyInspectedPhysicalContainerDetails(container, data, inspected, log)
+		data.recordInspectedDetails(inspected)
 	}
 	return change
 }
@@ -1102,7 +1097,7 @@ func (r *PhysicalContainerReconciler) schedulePhysicalContainerCreate(
 	data := currentData.Clone()
 	data.state = physicalContainerStateCreate
 	data.workInProgress = true
-	data.containerID = ""
+	data.containerID, data.containerName = "", ""
 	data.failureMessage = ""
 	data.cleanupMessage = ""
 	data.retryAfter = time.Time{}
@@ -1285,7 +1280,7 @@ func (r *PhysicalContainerReconciler) schedulePhysicalContainerCreateFiles(
 	scheduledData.workInProgress = true
 	scheduledData.failureMessage = ""
 	if !r.containerData.Update(container.NamespacedName(), stateKey, scheduledData) {
-		return setValue(&container.Status.ContainerID, data.containerID) | additionalReconciliationNeeded
+		return additionalReconciliationNeeded
 	}
 	data.UpdateFrom(scheduledData)
 
@@ -1304,7 +1299,7 @@ func (r *PhysicalContainerReconciler) schedulePhysicalContainerCreateFiles(
 	}
 
 	log.V(1).Info("Queued PhysicalContainer file copy", "ContainerID", data.containerID)
-	return setValue(&container.Status.ContainerID, data.containerID)
+	return noChange
 }
 
 func (r *PhysicalContainerReconciler) copyPhysicalContainerCreateFiles(
@@ -1399,7 +1394,7 @@ func (r *PhysicalContainerReconciler) schedulePhysicalContainerStart(
 	scheduledData.workInProgress = true
 	scheduledData.failureMessage = ""
 	if !r.containerData.Update(container.NamespacedName(), stateKey, scheduledData) {
-		return setValue(&container.Status.ContainerID, data.containerID) | additionalReconciliationNeeded
+		return additionalReconciliationNeeded
 	}
 	data.UpdateFrom(scheduledData)
 
@@ -1417,7 +1412,7 @@ func (r *PhysicalContainerReconciler) schedulePhysicalContainerStart(
 	}
 
 	log.V(1).Info("Queued PhysicalContainer start", "ContainerID", data.containerID)
-	return setValue(&container.Status.ContainerID, data.containerID)
+	return noChange
 }
 
 func (r *PhysicalContainerReconciler) startPhysicalContainer(
@@ -1663,10 +1658,8 @@ func (r *PhysicalContainerReconciler) handleDeletionRequest(
 		(data.state == physicalContainerStateCreateFailed || data.state == physicalContainerStateCreateRetry ||
 			data.state == physicalContainerStateReplaceRetry || data.state == physicalContainerStateCleanupFailed ||
 			data.state == physicalContainerStateCleanupRetry) {
-		cleanupChange, cleanupComplete := r.removePartiallyCreatedPhysicalContainer(ctx, container, data, log)
-		connectionChange |= cleanupChange
-		if !cleanupComplete {
-			return connectionChange, delay
+		if !r.removePartiallyCreatedPhysicalContainer(ctx, data, log) {
+			return connectionChange | additionalReconciliationNeeded, delay
 		}
 	}
 
@@ -1677,14 +1670,12 @@ func (r *PhysicalContainerReconciler) handleDeletionRequest(
 
 	if container.Spec.Container != nil && !container.Spec.Container.RetainRuntimeContainer && containerID != "" &&
 		!data.runtimeContainerRemoved && data.state != physicalContainerStateMissing && data.removalOutcome == 0 {
-		outcomeChange, outcomeErr := r.selectPhysicalContainerRemovalOutcome(ctx, container, data, containerID, log)
-		connectionChange |= outcomeChange
-		if outcomeErr != nil {
+		if outcomeErr := r.selectPhysicalContainerRemovalOutcome(ctx, data, containerID, log); outcomeErr != nil {
 			log.Error(outcomeErr, "Failed to inspect runtime container before removal", "ContainerID", containerID)
 			data.state = physicalContainerStateRemoveRetry
 			data.containerID = containerID
 			data.failureMessage = fmt.Sprintf("Failed to inspect runtime container before removal: %v", outcomeErr)
-			return connectionChange | setValue(&container.Status.ContainerID, containerID) | additionalReconciliationNeeded, delay
+			return connectionChange | additionalReconciliationNeeded, delay
 		}
 	}
 
@@ -1699,7 +1690,7 @@ func (r *PhysicalContainerReconciler) handleDeletionRequest(
 			data.state = physicalContainerStateRemoveRetry
 			data.containerID = containerID
 			data.failureMessage = fmt.Sprintf("Failed to remove runtime container: %v", removeErr)
-			return connectionChange | setValue(&container.Status.ContainerID, containerID) | additionalReconciliationNeeded, delay
+			return connectionChange | additionalReconciliationNeeded, delay
 		}
 		data.state, data.runtimeContainerRemoved = data.removalOutcome, true
 		data.failureMessage, data.cleanupMessage, data.portMappingFailureMessage = data.removalOutcomeMessage, "", ""
@@ -1724,25 +1715,24 @@ func (r *PhysicalContainerReconciler) handleDeletionRequest(
 // that is already gone is reported missing and needs no removal.
 func (r *PhysicalContainerReconciler) selectPhysicalContainerRemovalOutcome(
 	ctx context.Context,
-	container *apiv2.PhysicalContainer,
 	data *physicalContainerData,
 	containerID string,
 	log logr.Logger,
-) (objectChange, error) {
+) error {
 	if projection, valid := physicalContainerProjections.project(data.state); valid &&
 		(projection.phase == apiv2.PhysicalContainerPhaseExited || projection.phase == apiv2.PhysicalContainerPhaseFailed) {
 		data.removalOutcome, data.removalOutcomeMessage = data.state, data.failureMessage
-		return noChange, nil
+		return nil
 	}
 	inspected, inspectErr := r.inspectPhysicalContainer(ctx, containerID)
 	if errors.Is(inspectErr, containers.ErrNotFound) {
 		data.state, data.failureMessage, data.portMappingFailureMessage = physicalContainerStateMissing, "", ""
-		return noChange, nil
+		return nil
 	}
 	if inspectErr != nil {
-		return noChange, inspectErr
+		return inspectErr
 	}
-	change := r.applyInspectedPhysicalContainerStatus(container, data, inspected, log)
+	r.applyInspectedPhysicalContainerStatus(data, inspected, log)
 	switch {
 	case data.state == physicalContainerStateExited && data.stopStarted:
 		data.removalOutcome = physicalContainerStateRuntimeStopped
@@ -1754,7 +1744,7 @@ func (r *PhysicalContainerReconciler) selectPhysicalContainerRemovalOutcome(
 		data.removalOutcome = physicalContainerStateRuntimeStopped
 	}
 	data.removalOutcomeMessage = ""
-	return change, nil
+	return nil
 }
 
 func (r *PhysicalContainerReconciler) processContainerEvent(em containers.EventMessage) {
@@ -1840,46 +1830,12 @@ func physicalContainerCreationLabels(container *apiv2.PhysicalContainer, log log
 	return v2LabelsToMap(creationLabels)
 }
 
-// applyInspectedPhysicalContainerDetails writes the inspected container configuration to status and records its lifecycle
-// in data, which applyTo projects so that it survives the removal of the runtime container.
-func applyInspectedPhysicalContainerDetails(
-	container *apiv2.PhysicalContainer,
-	data *physicalContainerData,
-	inspectedContainer *containers.InspectedContainer,
-	_ logr.Logger,
-) objectChange {
-	data.recordInspectedLifecycle(inspectedContainer)
-	change := noChange
-	if !std_slices.Equal(container.Status.EffectiveCommand, inspectedContainer.Command) {
-		container.Status.EffectiveCommand = std_slices.Clone(inspectedContainer.Command)
-		change |= statusChanged
-	}
-	if !std_slices.Equal(container.Status.EffectiveEntrypoint, inspectedContainer.Entrypoint) {
-		container.Status.EffectiveEntrypoint = std_slices.Clone(inspectedContainer.Entrypoint)
-		change |= statusChanged
-	}
-	var environment []commonapi.EnvVar
-	for name, value := range inspectedContainer.Env {
-		environment = append(environment, commonapi.EnvVar{Name: name, Value: value})
-	}
-	std_slices.SortFunc(environment, func(left, right commonapi.EnvVar) int { return strings.Compare(left.Name, right.Name) })
-	if !std_slices.Equal(container.Status.EffectiveEnv, environment) {
-		container.Status.EffectiveEnv = environment
-		change |= statusChanged
-	}
-	change |= setValue(&container.Status.ContainerID, inspectedContainer.Id)
-	change |= setValue(&container.Status.ContainerName, inspectedContainer.Name)
-	change |= setTimestamp(&container.Status.CreatedAt, metav1.NewMicroTime(inspectedContainer.CreatedAt))
-	return change
-}
-
 func (r *PhysicalContainerReconciler) applyInspectedPhysicalContainerStatus(
-	container *apiv2.PhysicalContainer,
 	data *physicalContainerData,
 	inspectedContainer *containers.InspectedContainer,
 	log logr.Logger,
-) objectChange {
-	change := applyInspectedPhysicalContainerDetails(container, data, inspectedContainer, log)
+) {
+	data.recordInspectedDetails(inspectedContainer)
 	data.failureMessage = ""
 	data.state = physicalContainerRuntimeState(inspectedContainer.Status)
 	if data.state == physicalContainerStateUnknown {
@@ -1888,7 +1844,8 @@ func (r *PhysicalContainerReconciler) applyInspectedPhysicalContainerStatus(
 
 	if data.state != physicalContainerStateRunning && data.state != physicalContainerStatePaused {
 		data.portMappingFailureMessage = ""
-		return change | setPhysicalContainerPortMappings(container, nil)
+		data.portMappings = nil
+		return
 	}
 
 	portMappings, portMappingErr := physicalContainerPortMappingsFromInspected(inspectedContainer.Ports)
@@ -1896,11 +1853,9 @@ func (r *PhysicalContainerReconciler) applyInspectedPhysicalContainerStatus(
 		log.Error(portMappingErr, "Failed to resolve physical container port mappings", "ContainerID", inspectedContainer.Id)
 		data.portMappingFailureMessage = fmt.Sprintf("Failed to resolve physical container port mappings: %v", portMappingErr)
 	} else {
-		change |= setPhysicalContainerPortMappings(container, portMappings)
+		data.portMappings = portMappings
 		data.portMappingFailureMessage = ""
 	}
-
-	return change
 }
 
 func physicalContainerPortMappingsFromInspected(ports containers.InspectedContainerPortMapping) ([]apiv2.PhysicalContainerPortMapping, error) {
@@ -1980,7 +1935,7 @@ func setPhysicalContainerPortMappings(container *apiv2.PhysicalContainer, portMa
 		return noChange
 	}
 
-	container.Status.PortMappings = portMappings
+	container.Status.PortMappings = std_slices.Clone(portMappings)
 	return statusChanged
 }
 

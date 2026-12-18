@@ -9,6 +9,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -76,20 +77,44 @@ func TestCopyArchiveToCommandReportsFailedArchiveWithoutEntries(t *testing.T) {
 }
 
 // Verifies that inspectCopyArchive reports a producer failure that wraps io.ErrUnexpectedEOF, whether it ends the header
-// read or the read of the remaining archive after an all-zero header block, rather than skipping the archive as empty.
+// read or the read of the remaining archive after an all-zero header block, and a producer failure that is a bare
+// io.ErrUnexpectedEOF before any bytes, rather than skipping the archive as empty.
 func TestInspectCopyArchiveReportsProducerShortReadFailures(t *testing.T) {
 	t.Parallel()
-	producerErr := fmt.Errorf("archive producer failed: %w", io.ErrUnexpectedEOF)
-	for name, contents := range map[string][]byte{"header": nil, "drain": make([]byte, tarBlockSize)} {
+	wrapped := fmt.Errorf("archive producer failed: %w", io.ErrUnexpectedEOF)
+	for name, testCase := range map[string]struct {
+		contents    []byte
+		producerErr error
+	}{
+		"header":      {producerErr: wrapped},
+		"drain":       {contents: make([]byte, tarBlockSize), producerErr: wrapped},
+		"bare-header": {producerErr: io.ErrUnexpectedEOF},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			archive := io.MultiReader(bytes.NewReader(contents), iotest.ErrReader(producerErr))
+			archive := io.MultiReader(bytes.NewReader(testCase.contents), iotest.ErrReader(testCase.producerErr))
 
 			_, empty, inspectErr := inspectCopyArchive(context.Background(), archive, func() error { return nil })
-			require.ErrorIs(t, inspectErr, producerErr)
+			require.ErrorIs(t, inspectErr, testCase.producerErr)
 			require.False(t, empty)
 		})
 	}
+}
+
+// Verifies that inspectCopyArchive closes an archive it fails to inspect and reports a failure to close it together
+// with the inspection failure.
+func TestInspectCopyArchiveReportsCloseFailure(t *testing.T) {
+	t.Parallel()
+	readErr, closeErr := errors.New("archive read failed"), errors.New("archive close failed")
+	closed := false
+
+	_, _, inspectErr := inspectCopyArchive(context.Background(), iotest.ErrReader(readErr), func() error {
+		closed = true
+		return closeErr
+	})
+	require.True(t, closed)
+	require.ErrorIs(t, inspectErr, readErr)
+	require.ErrorIs(t, inspectErr, closeErr)
 }
 
 // Verifies that CopyArchiveToCommand validates its options and closes the archive before inspecting it for entries.

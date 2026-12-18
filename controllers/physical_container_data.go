@@ -7,6 +7,8 @@ package controllers
 
 import (
 	"fmt"
+	std_slices "slices"
+	"strings"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -14,6 +16,7 @@ import (
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/containers"
+	"github.com/microsoft/dcp/pkg/commonapi"
 )
 
 type physicalContainerDataStateKey string
@@ -174,8 +177,23 @@ type physicalContainerData struct {
 	// ID of the associated runtime container, including a partially created container.
 	containerID string
 
+	// Name of the runtime container from its latest inspection.
+	containerName string
+
 	// Image name resolved from the referenced PhysicalContainerImage.
 	image string
+
+	// Command arguments of the runtime container from its latest inspection.
+	effectiveCommand []string
+
+	// Entrypoint of the runtime container from its latest inspection.
+	effectiveEntrypoint []string
+
+	// Environment variables of the runtime container from its latest inspection.
+	effectiveEnv []commonapi.EnvVar
+
+	// Published host port bindings resolved from the running or paused runtime container.
+	portMappings []apiv2.PhysicalContainerPortMapping
 
 	// Diagnostic message from the current failed runtime operation.
 	failureMessage string
@@ -207,6 +225,9 @@ type physicalContainerData struct {
 	// Status of the runtime container from its latest inspection.
 	runtimeStatus string
 
+	// Creation time of the runtime container from its latest inspection.
+	createdAt metav1.MicroTime
+
 	// Start time of the runtime container from its latest inspection.
 	startedAt metav1.MicroTime
 
@@ -223,7 +244,12 @@ func (data *physicalContainerData) Clone() *physicalContainerData {
 		state:                     data.state,
 		workInProgress:            data.workInProgress,
 		containerID:               data.containerID,
+		containerName:             data.containerName,
 		image:                     data.image,
+		effectiveCommand:          std_slices.Clone(data.effectiveCommand),
+		effectiveEntrypoint:       std_slices.Clone(data.effectiveEntrypoint),
+		effectiveEnv:              std_slices.Clone(data.effectiveEnv),
+		portMappings:              std_slices.Clone(data.portMappings),
 		failureMessage:            data.failureMessage,
 		portMappingFailureMessage: data.portMappingFailureMessage,
 		cleanupMessage:            data.cleanupMessage,
@@ -234,6 +260,7 @@ func (data *physicalContainerData) Clone() *physicalContainerData {
 		runtimeContainerRemoved:   data.runtimeContainerRemoved,
 		stopStarted:               data.stopStarted,
 		runtimeStatus:             data.runtimeStatus,
+		createdAt:                 data.createdAt,
 		startedAt:                 data.startedAt,
 		finishedAt:                data.finishedAt,
 		exitCode:                  cloneInt32Pointer(data.exitCode),
@@ -258,8 +285,28 @@ func (data *physicalContainerData) UpdateFrom(other *physicalContainerData) bool
 		data.containerID = other.containerID
 		updated = true
 	}
+	if data.containerName != other.containerName {
+		data.containerName = other.containerName
+		updated = true
+	}
 	if data.image != other.image {
 		data.image = other.image
+		updated = true
+	}
+	if !std_slices.Equal(data.effectiveCommand, other.effectiveCommand) {
+		data.effectiveCommand = std_slices.Clone(other.effectiveCommand)
+		updated = true
+	}
+	if !std_slices.Equal(data.effectiveEntrypoint, other.effectiveEntrypoint) {
+		data.effectiveEntrypoint = std_slices.Clone(other.effectiveEntrypoint)
+		updated = true
+	}
+	if !std_slices.Equal(data.effectiveEnv, other.effectiveEnv) {
+		data.effectiveEnv = std_slices.Clone(other.effectiveEnv)
+		updated = true
+	}
+	if !std_slices.EqualFunc(data.portMappings, other.portMappings, physicalContainerPortMappingEqual) {
+		data.portMappings = std_slices.Clone(other.portMappings)
 		updated = true
 	}
 	if data.failureMessage != other.failureMessage {
@@ -302,6 +349,10 @@ func (data *physicalContainerData) UpdateFrom(other *physicalContainerData) bool
 		data.runtimeStatus = other.runtimeStatus
 		updated = true
 	}
+	if !data.createdAt.Equal(&other.createdAt) {
+		data.createdAt = other.createdAt
+		updated = true
+	}
 	if !data.startedAt.Equal(&other.startedAt) {
 		data.startedAt = other.startedAt
 		updated = true
@@ -318,9 +369,20 @@ func (data *physicalContainerData) UpdateFrom(other *physicalContainerData) bool
 	return updated
 }
 
-// recordInspectedLifecycle records the runtime status, start and finish times and exit code of the inspected container.
-func (data *physicalContainerData) recordInspectedLifecycle(inspectedContainer *containers.InspectedContainer) {
+// recordInspectedDetails records the configuration and lifecycle reported by inspecting the runtime container.
+func (data *physicalContainerData) recordInspectedDetails(inspectedContainer *containers.InspectedContainer) {
+	data.containerID = inspectedContainer.Id
+	data.containerName = inspectedContainer.Name
+	data.effectiveCommand = std_slices.Clone(inspectedContainer.Command)
+	data.effectiveEntrypoint = std_slices.Clone(inspectedContainer.Entrypoint)
+	var environment []commonapi.EnvVar
+	for name, value := range inspectedContainer.Env {
+		environment = append(environment, commonapi.EnvVar{Name: name, Value: value})
+	}
+	std_slices.SortFunc(environment, func(left, right commonapi.EnvVar) int { return strings.Compare(left.Name, right.Name) })
+	data.effectiveEnv = environment
 	data.runtimeStatus = string(inspectedContainer.Status)
+	data.createdAt = metav1.NewMicroTime(inspectedContainer.CreatedAt)
 	data.startedAt = metav1.NewMicroTime(inspectedContainer.StartedAt)
 	data.finishedAt = metav1.NewMicroTime(inspectedContainer.FinishedAt)
 	data.exitCode = nil
@@ -338,27 +400,42 @@ func (data *physicalContainerData) applyTo(
 	container *apiv2.PhysicalContainer,
 ) (objectChange, AdditionalReconciliationDelay, bool) {
 	change := setValue(&container.Status.ContainerID, data.containerID)
+	containerName := data.containerName
+	if containerName == "" && data.containerID != "" && container.Spec.Container != nil {
+		containerName = container.Spec.Container.ContainerName
+	}
+	change |= setValue(&container.Status.ContainerName, containerName)
+	change |= setValue(&container.Status.Image, data.image)
+	if !std_slices.Equal(container.Status.EffectiveCommand, data.effectiveCommand) {
+		container.Status.EffectiveCommand = std_slices.Clone(data.effectiveCommand)
+		change |= statusChanged
+	}
+	if !std_slices.Equal(container.Status.EffectiveEntrypoint, data.effectiveEntrypoint) {
+		container.Status.EffectiveEntrypoint = std_slices.Clone(data.effectiveEntrypoint)
+		change |= statusChanged
+	}
+	if !std_slices.Equal(container.Status.EffectiveEnv, data.effectiveEnv) {
+		container.Status.EffectiveEnv = std_slices.Clone(data.effectiveEnv)
+		change |= statusChanged
+	}
 	change |= setValue(&container.Status.RuntimeStatus, data.runtimeStatus)
+	change |= setTimestamp(&container.Status.CreatedAt, data.createdAt)
 	change |= setTimestamp(&container.Status.StartedAt, data.startedAt)
 	change |= setTimestamp(&container.Status.FinishedAt, data.finishedAt)
 	change |= setExitCode(&container.Status.ExitCode, data.exitCode)
-	if data.containerID != "" {
-		if container.Spec.Container != nil {
-			change |= setValue(&container.Status.ContainerName, container.Spec.Container.ContainerName)
-		}
-	}
-	if data.image != "" {
-		change |= setValue(&container.Status.Image, data.image)
-	}
 
 	message := data.failureMessage
 	if data.state == physicalContainerStateCleanupFailed || data.state == physicalContainerStateCleanupRetry || data.cleanupMessage != "" {
 		message = data.cleanupMessage
 	}
 	projection, valid := physicalContainerProjections.project(data.state)
+	portMappings := data.portMappings
 	if valid && (projection.phase == apiv2.PhysicalContainerPhaseExited || projection.phase == apiv2.PhysicalContainerPhaseFailed) {
-		change |= setPhysicalContainerPortMappings(container, nil)
-	} else if data.portMappingFailureMessage != "" {
+		portMappings = nil
+	}
+	change |= setPhysicalContainerPortMappings(container, portMappings)
+	if !(valid && (projection.phase == apiv2.PhysicalContainerPhaseExited || projection.phase == apiv2.PhysicalContainerPhaseFailed)) &&
+		data.portMappingFailureMessage != "" {
 		if !valid {
 			stateChange, delay, _ := physicalContainerProjections.apply(
 				data.state,

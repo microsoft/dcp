@@ -104,6 +104,22 @@ func TestV2PhysicalContainerControllerCreatesContainer(t *testing.T) {
 	require.NotEqual(t, "caller-value", inspectedContainers[0].Labels[controllers.CreatorProcessStartTimeLabel])
 	require.NotEqual(t, "caller-last", inspectedContainers[0].Labels[controllers.CreatorProcessStartTimeLabel])
 	require.Len(t, physicalContainerMonitorProcesses(updatedContainer.Status.ContainerID), 1)
+	removeRuntimeContainerOnCleanup(t, updatedContainer.Status.ContainerID)
+
+	unnamed := &apiv2.PhysicalContainer{
+		ObjectMeta: metav1.ObjectMeta{Name: "unnamed-container", Namespace: namespace.Name},
+		Spec:       apiv2.PhysicalContainerSpec{Container: &apiv2.PhysicalContainerConfig{ImageRef: image.Name}},
+	}
+	require.NoError(t, client.Create(ctx, unnamed))
+	unnamedRunning := waitPhysicalContainerPhase(t, ctx, unnamed.NamespacedName(), apiv2.PhysicalContainerPhaseRunning)
+	removeRuntimeContainerOnCleanup(t, unnamedRunning.Status.ContainerID)
+	inspectedUnnamed, inspectUnnamedErr := containerOrchestrator.InspectContainers(ctx, containers.InspectContainersOptions{
+		Containers: []string{unnamedRunning.Status.ContainerID},
+	})
+	require.NoError(t, inspectUnnamedErr)
+	require.Len(t, inspectedUnnamed, 1)
+	require.NotEmpty(t, inspectedUnnamed[0].Name)
+	require.Equal(t, inspectedUnnamed[0].Name, unnamedRunning.Status.ContainerName)
 }
 
 // Verifies that PhysicalContainer starts when its namespace becomes active.
@@ -2323,10 +2339,15 @@ func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T)
 			}
 			t.Cleanup(releaseRemoval)
 			container := &apiv2.PhysicalContainer{
-				ObjectMeta: metav1.ObjectMeta{Name: "retry-container", Namespace: namespace.Name},
-				Spec:       apiv2.PhysicalContainerSpec{Container: config},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "retry-container",
+					Namespace:  namespace.Name,
+					Finalizers: []string{physicalObservationFinalizer},
+				},
+				Spec: apiv2.PhysicalContainerSpec{Container: config},
 			}
 			require.NoError(t, client.Create(ctx, container))
+			removeDependencyHoldOnCleanup(t, ctx, container, physicalObservationFinalizer)
 			waitObjectAssumesState(t, ctx, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
 				readyCondition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
 				return readyCondition != nil && apiv2.ConditionReason(readyCondition.Reason) == reason, nil
@@ -2339,7 +2360,11 @@ func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T)
 
 			require.NoError(t, client.Delete(ctx, container))
 			releaseRemoval()
-			ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainer](t, ctx, client, container)
+			cleaned := waitObjectAssumesState(t, ctx, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+				return len(current.Finalizers) == 1 && current.Finalizers[0] == physicalObservationFinalizer, nil
+			})
+			require.Empty(t, cleaned.Status.ContainerID)
+			require.Empty(t, cleaned.Status.ContainerName)
 			// A creation attempt may already be in flight when deletion is requested; none may start after deletion completes.
 			createCallCount := orchestrator.CreateContainerCallCount(containerName)
 
@@ -2355,6 +2380,9 @@ func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T)
 				require.Equal(t, existingContainerID, inspectedContainers[0].Id)
 			}
 			require.Equal(t, createCallCount, orchestrator.CreateContainerCallCount(containerName))
+			controllerutil.RemoveFinalizer(cleaned, physicalObservationFinalizer)
+			require.NoError(t, client.Update(ctx, cleaned))
+			ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainer](t, ctx, client, container)
 		})
 	}
 }

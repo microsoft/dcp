@@ -144,8 +144,16 @@ const tarBlockSize = 512
 // An archive without entries is read to its end, so a failure of its producer is reported rather than mistaken for an
 // empty archive. Otherwise it returns a reader that replays the inspected bytes before the rest of the archive.
 // Reading is bounded by ctx, which closes the archive through closeArchive; closeArchive must be safe to call
-// repeatedly and wait for an in-progress close, so that the close completes before this function returns.
+// repeatedly and wait for an in-progress close, so that the close completes before this function returns. On failure
+// the archive is closed, and a failure to close it is reported too.
 func inspectCopyArchive(ctx context.Context, archive io.Reader, closeArchive func() error) (io.Reader, bool, error) {
+	fail := func(cause, failure error) (io.Reader, bool, error) {
+		closeErr := closeArchive()
+		if closeErr != nil && !isCopyTeardownErr(closeErr) && !errors.Is(closeErr, cause) {
+			failure = errors.Join(failure, closeErr)
+		}
+		return nil, false, failure
+	}
 	stopClosing := context.AfterFunc(ctx, func() { _ = closeArchive() })
 	header := make([]byte, tarBlockSize)
 	read, readErr := io.ReadFull(archive, header)
@@ -156,16 +164,16 @@ func inspectCopyArchive(ctx context.Context, archive io.Reader, closeArchive fun
 		_, drainErr = io.Copy(io.Discard, archive)
 	}
 	if !stopClosing() {
-		_ = closeArchive()
-		return nil, false, ctx.Err()
+		return fail(ctx.Err(), ctx.Err())
 	}
-	// io.ReadFull reports a short archive with these unwrapped sentinels; any other error, including a producer error
-	// that wraps them, is a failure.
-	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
-		return nil, false, fmt.Errorf("inspect copy archive: %w", readErr)
+	// io.ReadFull reports an archive that ends before a full header block with these unwrapped sentinels, returning
+	// io.ErrUnexpectedEOF only once it has read some bytes; any other error, including io.ErrUnexpectedEOF before any
+	// bytes or a producer error that wraps the sentinels, is a failure.
+	if readErr != nil && readErr != io.EOF && (readErr != io.ErrUnexpectedEOF || read == 0) {
+		return fail(readErr, fmt.Errorf("inspect copy archive: %w", readErr))
 	}
 	if drainErr != nil {
-		return nil, false, fmt.Errorf("inspect copy archive: %w", drainErr)
+		return fail(drainErr, fmt.Errorf("inspect copy archive: %w", drainErr))
 	}
 	if empty {
 		return nil, true, nil
