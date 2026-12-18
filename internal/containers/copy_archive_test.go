@@ -76,29 +76,49 @@ func TestCopyArchiveToCommandReportsFailedArchiveWithoutEntries(t *testing.T) {
 	require.ErrorIs(t, copyErr, fs.ErrNotExist)
 }
 
-// Verifies that inspectCopyArchive reports a producer failure that wraps io.ErrUnexpectedEOF, whether it ends the header
-// read or the read of the remaining archive after an all-zero header block, and a producer failure that is a bare
-// io.ErrUnexpectedEOF before any bytes, rather than skipping the archive as empty.
+// Verifies that inspectCopyArchive reports a producer failure, rather than skipping the archive as empty, whether it
+// wraps io.ErrUnexpectedEOF and ends the header read or the read of the remaining archive after an all-zero header
+// block, is a bare io.ErrUnexpectedEOF before any bytes, or is returned together with the bytes that complete an
+// all-zero header block before the archive ends.
 func TestInspectCopyArchiveReportsProducerShortReadFailures(t *testing.T) {
 	t.Parallel()
 	wrapped := fmt.Errorf("archive producer failed: %w", io.ErrUnexpectedEOF)
+	completingErr := errors.New("archive producer failed")
 	for name, testCase := range map[string]struct {
-		contents    []byte
+		archive     io.Reader
 		producerErr error
 	}{
-		"header":      {producerErr: wrapped},
-		"drain":       {contents: make([]byte, tarBlockSize), producerErr: wrapped},
-		"bare-header": {producerErr: io.ErrUnexpectedEOF},
+		"header":      {archive: iotest.ErrReader(wrapped), producerErr: wrapped},
+		"drain":       {archive: io.MultiReader(bytes.NewReader(make([]byte, tarBlockSize)), iotest.ErrReader(wrapped)), producerErr: wrapped},
+		"bare-header": {archive: iotest.ErrReader(io.ErrUnexpectedEOF), producerErr: io.ErrUnexpectedEOF},
+		"header-completion": {
+			archive:     &dataWithErrorReader{data: make([]byte, tarBlockSize), err: completingErr},
+			producerErr: completingErr,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			archive := io.MultiReader(bytes.NewReader(testCase.contents), iotest.ErrReader(testCase.producerErr))
 
-			_, empty, inspectErr := inspectCopyArchive(context.Background(), archive, func() error { return nil })
+			_, empty, inspectErr := inspectCopyArchive(context.Background(), testCase.archive, func() error { return nil })
 			require.ErrorIs(t, inspectErr, testCase.producerErr)
 			require.False(t, empty)
 		})
 	}
+}
+
+// dataWithErrorReader returns all of its data together with its error from its first read, and io.EOF afterwards.
+type dataWithErrorReader struct {
+	data []byte
+	err  error
+	read bool
+}
+
+func (reader *dataWithErrorReader) Read(buffer []byte) (int, error) {
+	if reader.read {
+		return 0, io.EOF
+	}
+	reader.read = true
+	return copy(buffer, reader.data), reader.err
 }
 
 // Verifies that inspectCopyArchive closes an archive it fails to inspect and reports a failure to close it together

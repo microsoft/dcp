@@ -155,8 +155,15 @@ func inspectCopyArchive(ctx context.Context, archive io.Reader, closeArchive fun
 		return nil, false, failure
 	}
 	stopClosing := context.AfterFunc(ctx, func() { _ = closeArchive() })
+	// Unlike io.ReadFull, this keeps an error returned together with the bytes that complete the header block.
 	header := make([]byte, tarBlockSize)
-	read, readErr := io.ReadFull(archive, header)
+	read := 0
+	var readErr error
+	for read < tarBlockSize && readErr == nil {
+		var count int
+		count, readErr = archive.Read(header[read:])
+		read += count
+	}
 	header = header[:read]
 	empty := read == 0 || (read == tarBlockSize && !slices.ContainsFunc(header, func(value byte) bool { return value != 0 }))
 	var drainErr error
@@ -166,10 +173,8 @@ func inspectCopyArchive(ctx context.Context, archive io.Reader, closeArchive fun
 	if !stopClosing() {
 		return fail(ctx.Err(), ctx.Err())
 	}
-	// io.ReadFull reports an archive that ends before a full header block with these unwrapped sentinels, returning
-	// io.ErrUnexpectedEOF only once it has read some bytes; any other error, including io.ErrUnexpectedEOF before any
-	// bytes or a producer error that wraps the sentinels, is a failure.
-	if readErr != nil && readErr != io.EOF && (readErr != io.ErrUnexpectedEOF || read == 0) {
+	// Only an unwrapped io.EOF ends the archive; a producer error that wraps it is a failure.
+	if readErr != nil && readErr != io.EOF {
 		return fail(readErr, fmt.Errorf("inspect copy archive: %w", readErr))
 	}
 	if drainErr != nil {
