@@ -555,9 +555,10 @@ func handleProjectContainerTerminal(
 			// Completion observed after failure is reported; the lookup copy keeps the failure diagnosis intact.
 			data.finishedAt, data.exitCode, data.stoppedAfterSession = lookupData.finishedAt, lookupData.exitCode, lookupData.stoppedAfterSession
 			exited := physical.Status.Phase == apiv2.PhysicalContainerPhaseExited
-			if !data.sessionEndedAt.IsZero() && !exited && time.Since(data.sessionEndedAt) < apiv2.ProjectDebugShutdownGrace {
+			if !data.sessionEndedAt.IsZero() && !exited && !resource.Spec.Stop &&
+				time.Since(data.sessionEndedAt) < apiv2.ProjectDebugShutdownGrace {
 				// An adapter that ends with its session gets the shutdown grace to exit on its own, so its exit code
-				// remains the run's outcome.
+				// remains the run's outcome, unless stop is requested.
 				change |= additionalReconciliationNeeded
 			} else {
 				// A terminal Project never leaves its container running; stop failures are retried and only logged so

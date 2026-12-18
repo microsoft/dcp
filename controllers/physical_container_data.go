@@ -195,6 +195,9 @@ type physicalContainerData struct {
 	// Lifecycle outcome reported once deletion removes the runtime container, kept while removal is retried.
 	removalOutcome physicalContainerState
 
+	// Diagnostic message of the removal outcome, kept while removal is retried.
+	removalOutcomeMessage string
+
 	// Whether deletion removed the runtime container.
 	runtimeContainerRemoved bool
 }
@@ -212,6 +215,7 @@ func (data *physicalContainerData) Clone() *physicalContainerData {
 		retryAfter:                data.retryAfter,
 		retainedMonitorStarted:    data.retainedMonitorStarted,
 		removalOutcome:            data.removalOutcome,
+		removalOutcomeMessage:     data.removalOutcomeMessage,
 		runtimeContainerRemoved:   data.runtimeContainerRemoved,
 	}
 }
@@ -260,6 +264,10 @@ func (data *physicalContainerData) UpdateFrom(other *physicalContainerData) bool
 	}
 	if data.removalOutcome != other.removalOutcome {
 		data.removalOutcome = other.removalOutcome
+		updated = true
+	}
+	if data.removalOutcomeMessage != other.removalOutcomeMessage {
+		data.removalOutcomeMessage = other.removalOutcomeMessage
 		updated = true
 	}
 	if data.runtimeContainerRemoved != other.runtimeContainerRemoved {

@@ -630,6 +630,7 @@ type CreateFiles interface {
 
 // CopyFilesOptions supplies a tar archive to extract beneath an absolute container destination.
 // CopyFiles takes ownership of Archive and always closes it before returning. A zero Timeout uses CopyFilesTimeout.
+// An archive without entries has nothing to copy, so CopyFiles succeeds without running the runtime copy.
 type CopyFilesOptions struct {
 	Container   string
 	Destination string

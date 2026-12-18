@@ -142,8 +142,9 @@ func (r *ProjectProcessReconciler) trackProjectAdapters(
 		case apiv2.PhysicalProcessPhasePending:
 			if ready != nil && ready.Reason == string(apiv2.PhysicalResourceReasonNamespaceTerminating) {
 				// A PhysicalProcess that has not resolved its process before its namespace began terminating never acts,
-				// and namespace cleanup deletes it only after this Project is gone. The API server stops the adapter when
-				// it shuts down, with dcpproc as the backstop.
+				// and namespace cleanup deletes it only after this Project is gone. The API server retains only adapters
+				// whose PhysicalProcess adopted them, so it stops this adapter when its last stream ends or when it shuts
+				// down, with dcpproc as the backstop.
 				if !tracker.untracked {
 					tracker.untracked = true
 					tracker.warning = fmt.Sprintf("Debug adapter process %d could not be tracked for termination: %s", tracker.pid, ready.Message)

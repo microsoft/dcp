@@ -23,7 +23,9 @@ import (
 )
 
 // CopyArchiveToCommand runs a container copy CLI command with an owned OS pipe on stdin so early CLI
-// exit or timeout closes the archive and joins the copy worker before returning.
+// exit or timeout closes the archive and joins the copy worker before returning. An archive without entries, such as
+// one created from an empty directory, has nothing to copy and some runtimes reject it, so it is consumed and closed
+// without running the command.
 func CopyArchiveToCommand(
 	ctx context.Context,
 	executor process.Executor,
@@ -55,6 +57,15 @@ func CopyArchiveToCommand(
 		return nil, contextErr
 	}
 
+	archive, empty, inspectErr := inspectCopyArchive(effectiveCtx, options.Archive, closeArchive)
+	if inspectErr != nil {
+		return new(bytes.Buffer), inspectErr
+	}
+	if empty {
+		log.Info("Skipping container copy of an archive with no entries", "Container", options.Container, "Destination", options.Destination)
+		return new(bytes.Buffer), closeArchive()
+	}
+
 	pipeReader, pipeWriter, pipeErr := os.Pipe()
 	if pipeErr != nil {
 		return nil, fmt.Errorf("create copy archive pipe: %w", pipeErr)
@@ -79,7 +90,7 @@ func CopyArchiveToCommand(
 
 	copyErrCh := make(chan error, 1)
 	go func() {
-		_, writeErr := io.Copy(pipeWriter, options.Archive)
+		_, writeErr := io.Copy(pipeWriter, archive)
 		copyErrCh <- writeErr
 		_ = pipeWriter.Close()
 	}()
@@ -129,46 +140,31 @@ func CopyArchiveToCommand(
 // so its first block, if any, is part of the zero-filled end-of-archive marker.
 const tarBlockSize = 512
 
-type replayedArchive struct {
-	io.Reader
-	io.Closer
-}
-
-// SkipEmptyCopyArchive inspects the first tar header block of options.Archive and reports whether the archive has no
-// entries, in which case it closes the archive and the copy should be skipped. Otherwise it replaces options.Archive
-// with a reader that replays the inspected bytes before the rest of the archive and closes the original archive.
-// Reading is bounded by ctx and the copy timeout; on failure the archive is closed.
-func SkipEmptyCopyArchive(ctx context.Context, log logr.Logger, options *CopyFilesOptions) (bool, error) {
-	if options.Archive == nil {
-		return false, nil
-	}
-	timeout := options.Timeout
-	if timeout <= 0 {
-		timeout = CopyFilesTimeout
-	}
-	inspectCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	archive := options.Archive
-	stopClosing := context.AfterFunc(inspectCtx, func() { _ = archive.Close() })
+// inspectCopyArchive reads the first tar header block of archive and reports whether the archive has no entries.
+// An archive without entries is read to its end, so a failure of its producer is reported rather than mistaken for an
+// empty archive. Otherwise it returns a reader that replays the inspected bytes before the rest of the archive.
+// Reading is bounded by ctx, which closes the archive through closeArchive; closeArchive must be safe to call
+// repeatedly and wait for an in-progress close, so that the close completes before this function returns.
+func inspectCopyArchive(ctx context.Context, archive io.Reader, closeArchive func() error) (io.Reader, bool, error) {
+	stopClosing := context.AfterFunc(ctx, func() { _ = closeArchive() })
 	header := make([]byte, tarBlockSize)
 	read, readErr := io.ReadFull(archive, header)
+	header = header[:read]
+	empty := read == 0 || (read == tarBlockSize && !slices.ContainsFunc(header, func(value byte) bool { return value != 0 }))
+	if empty && readErr == nil {
+		_, readErr = io.Copy(io.Discard, archive)
+	}
 	if !stopClosing() {
-		return false, inspectCtx.Err()
+		_ = closeArchive()
+		return nil, false, ctx.Err()
 	}
 	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-		return false, errors.Join(fmt.Errorf("inspect copy archive: %w", readErr), archive.Close())
+		return nil, false, fmt.Errorf("inspect copy archive: %w", readErr)
 	}
-	header = header[:read]
-	if read == 0 || (read == tarBlockSize && !slices.ContainsFunc(header, func(value byte) bool { return value != 0 })) {
-		closeErr := archive.Close()
-		if isCopyTeardownErr(closeErr) {
-			closeErr = nil
-		}
-		log.Info("Skipping container copy of an archive with no entries", "Container", options.Container, "Destination", options.Destination)
-		return true, closeErr
+	if empty {
+		return nil, true, nil
 	}
-	options.Archive = &replayedArchive{Reader: io.MultiReader(bytes.NewReader(header), archive), Closer: archive}
-	return false, nil
+	return io.MultiReader(bytes.NewReader(header), archive), false, nil
 }
 
 func isCopyTeardownErr(err error) bool {

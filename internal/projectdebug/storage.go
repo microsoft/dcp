@@ -133,8 +133,9 @@ func newProjectDebugStorage(
 }
 
 // adapterRetainable reports whether the Project tracks a host debug adapter execution for termination through its
-// controlled PhysicalProcess adopting the adapter process, and neither stop or deletion of the Project nor termination of
-// its namespace was requested.
+// controlled PhysicalProcess, which has adopted the adapter process, and neither stop or deletion of the Project nor
+// termination of its namespace was requested. A PhysicalProcess that has not adopted its process yet would never do so
+// once its namespace begins terminating, leaving the adapter untracked.
 func (storage *projectDebugStorage) adapterRetainable(name types.NamespacedName, uid types.UID, executionID string, pid process.Pid_t) bool {
 	// The in-memory stores fail only when the object is gone or the server is stopping, neither of which permits retention.
 	readCtx := context.WithoutCancel(storage.ctx)
@@ -161,7 +162,7 @@ func (storage *projectDebugStorage) adapterRetainable(name types.NamespacedName,
 	}
 	tracker := current.(*apiv2.PhysicalProcess)
 	return tracker.DeletionTimestamp.IsZero() && metav1.IsControlledBy(tracker, project) &&
-		tracker.Spec.PID != nil && *tracker.Spec.PID == int64(pid)
+		tracker.Spec.PID != nil && *tracker.Spec.PID == int64(pid) && tracker.Status.Phase == apiv2.PhysicalProcessPhaseRunning
 }
 
 func (storage *projectDebugStorage) New() runtime.Object {

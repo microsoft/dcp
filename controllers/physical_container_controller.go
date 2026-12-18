@@ -1675,10 +1675,20 @@ func (r *PhysicalContainerReconciler) handleDeletionRequest(
 	}
 
 	if container.Spec.Container != nil && !container.Spec.Container.RetainRuntimeContainer && containerID != "" &&
-		!data.runtimeContainerRemoved && data.state != physicalContainerStateMissing {
-		if data.state != physicalContainerStateRemoveRetry {
-			data.removalOutcome = physicalContainerRemovalOutcome(container, data.state)
+		!data.runtimeContainerRemoved && data.state != physicalContainerStateMissing && data.removalOutcome == 0 {
+		outcomeChange, outcomeErr := r.selectPhysicalContainerRemovalOutcome(ctx, container, data, containerID, log)
+		connectionChange |= outcomeChange
+		if outcomeErr != nil {
+			log.Error(outcomeErr, "Failed to inspect runtime container before removal", "ContainerID", containerID)
+			data.state = physicalContainerStateRemoveRetry
+			data.containerID = containerID
+			data.failureMessage = fmt.Sprintf("Failed to inspect runtime container before removal: %v", outcomeErr)
+			return connectionChange | setValue(&container.Status.ContainerID, containerID) | additionalReconciliationNeeded, delay
 		}
+	}
+
+	if container.Spec.Container != nil && !container.Spec.Container.RetainRuntimeContainer && containerID != "" &&
+		!data.runtimeContainerRemoved && data.state != physicalContainerStateMissing {
 		_, removeErr := r.orchestrator.RemoveContainers(ctx, containers.RemoveContainersOptions{
 			Containers: []string{containerID},
 			Force:      true,
@@ -1691,7 +1701,7 @@ func (r *PhysicalContainerReconciler) handleDeletionRequest(
 			return connectionChange | setValue(&container.Status.ContainerID, containerID) | additionalReconciliationNeeded, delay
 		}
 		data.state, data.runtimeContainerRemoved = data.removalOutcome, true
-		data.failureMessage, data.cleanupMessage, data.portMappingFailureMessage = "", "", ""
+		data.failureMessage, data.cleanupMessage, data.portMappingFailureMessage = data.removalOutcomeMessage, "", ""
 	}
 
 	dataChange, _, valid := data.applyTo(container)
@@ -1705,18 +1715,42 @@ func (r *PhysicalContainerReconciler) handleDeletionRequest(
 	return connectionChange | deleteFinalizer(container, physicalContainerFinalizer, log), delay
 }
 
-// physicalContainerRemovalOutcome selects the lifecycle outcome reported once deletion removes the runtime container.
-// A container that already reached an outcome keeps it; removal ends a container that started and has not exited, so
-// DCP is credited with stopping it, and a container that never started reports that it was not started.
-func physicalContainerRemovalOutcome(container *apiv2.PhysicalContainer, state physicalContainerState) physicalContainerState {
-	if projection, valid := physicalContainerProjections.project(state); valid &&
+// selectPhysicalContainerRemovalOutcome records the lifecycle outcome reported once deletion removes the runtime container.
+// A container that already reached an outcome keeps it, with its message. Otherwise the runtime container is inspected,
+// so an exit that was not yet observed keeps its outcome too; removal ends a container that started and has not exited,
+// so DCP is credited with stopping it, and a container that never started reports that it was not started. A runtime
+// container that is already gone is reported missing and needs no removal.
+func (r *PhysicalContainerReconciler) selectPhysicalContainerRemovalOutcome(
+	ctx context.Context,
+	container *apiv2.PhysicalContainer,
+	data *physicalContainerData,
+	containerID string,
+	log logr.Logger,
+) (objectChange, error) {
+	if projection, valid := physicalContainerProjections.project(data.state); valid &&
 		(projection.phase == apiv2.PhysicalContainerPhaseExited || projection.phase == apiv2.PhysicalContainerPhaseFailed) {
-		return state
+		data.removalOutcome, data.removalOutcomeMessage = data.state, data.failureMessage
+		return noChange, nil
 	}
-	if container.Status.StartedAt.IsZero() {
-		return physicalContainerStateStopped
+	inspected, inspectErr := r.inspectPhysicalContainer(ctx, containerID)
+	if errors.Is(inspectErr, containers.ErrNotFound) {
+		data.state, data.failureMessage, data.portMappingFailureMessage = physicalContainerStateMissing, "", ""
+		return noChange, nil
 	}
-	return physicalContainerStateRuntimeStopped
+	if inspectErr != nil {
+		return noChange, inspectErr
+	}
+	change := r.applyInspectedPhysicalContainerStatus(container, data, inspected, log)
+	switch {
+	case data.state == physicalContainerStateExited || data.state == physicalContainerStateDead:
+		data.removalOutcome = data.state
+	case data.state == physicalContainerStateNotStarted || inspected.StartedAt.IsZero():
+		data.removalOutcome = physicalContainerStateStopped
+	default:
+		data.removalOutcome = physicalContainerStateRuntimeStopped
+	}
+	data.removalOutcomeMessage = ""
+	return change, nil
 }
 
 func (r *PhysicalContainerReconciler) processContainerEvent(em containers.EventMessage) {

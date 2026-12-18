@@ -1292,11 +1292,13 @@ func TestV2ProjectProcessTerminatesIdleAdapter(t *testing.T) {
 	}
 }
 
-// waitSharedAdapterTracked waits until the Project tracks its shared adapter through a PhysicalProcess, which the API
-// server requires before it retains the idle adapter after its last stream ends.
+// waitSharedAdapterTracked waits until the Project tracks its shared adapter through a PhysicalProcess that adopted the
+// adapter process, which the API server requires before it retains the idle adapter after its last stream ends.
 func waitSharedAdapterTracked(t *testing.T, ctx context.Context, apiClient ctrl_client.Client, namespace string) {
 	t.Helper()
-	waitObjectsAssumeTrackingState(t, ctx, apiClient, namespace, func(trackers []apiv2.PhysicalProcess) bool { return len(trackers) == 1 })
+	waitObjectsAssumeTrackingState(t, ctx, apiClient, namespace, func(trackers []apiv2.PhysicalProcess) bool {
+		return len(trackers) == 1 && trackers[0].Status.Phase == apiv2.PhysicalProcessPhaseRunning
+	})
 }
 
 // waitObjectsAssumeTrackingState waits until the PhysicalProcesses in a namespace satisfy the condition and returns them.

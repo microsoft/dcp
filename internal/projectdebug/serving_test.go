@@ -564,9 +564,10 @@ func TestProjectDebugServingParentStop(t *testing.T) {
 
 // Verifies that the last stream of a tcp-connect-shared adapter stops it rather than retaining it when its Project does
 // not track it for termination, including when a PhysicalProcess with the tracker's name is not controlled by the
-// Project, or when the Project's namespace is terminating, because nothing else would stop it.
+// Project or has not adopted the adapter process, or when the Project's namespace is terminating, because nothing else
+// would stop it.
 func TestProjectDebugServingStopsUnownedSharedAdapter(t *testing.T) {
-	for _, scenario := range []string{"untracked", "uncontrolled", "namespace-terminating"} {
+	for _, scenario := range []string{"untracked", "uncontrolled", "unadopted", "namespace-terminating"} {
 		t.Run(scenario, func(t *testing.T) {
 			ctx, cancel := testutil.GetTestContext(t, time.Minute)
 			defer cancel()
@@ -580,7 +581,10 @@ func TestProjectDebugServingStopsUnownedSharedAdapter(t *testing.T) {
 			case "untracked":
 				closeDebugServing(t, connection)
 			case "uncontrolled":
-				createSharedDebugAdapterTracker(t, ctx, apiClient, project, false)
+				createSharedDebugAdapterTracker(t, ctx, apiClient, project, false, true)
+				closeDebugServing(t, connection)
+			case "unadopted":
+				createSharedDebugAdapterTracker(t, ctx, apiClient, project, true, false)
 				closeDebugServing(t, connection)
 			default:
 				trackSharedDebugAdapter(t, ctx, apiClient, project)
@@ -1239,12 +1243,15 @@ func createDebugServingProject(t *testing.T, ctx context.Context, apiClient ctrl
 // running shared adapter for termination, which permits the API server to retain the adapter between streams.
 func trackSharedDebugAdapter(t *testing.T, ctx context.Context, apiClient ctrlclient.Client, project *apiv2.ProjectProcess) {
 	t.Helper()
-	createSharedDebugAdapterTracker(t, ctx, apiClient, project, true)
+	createSharedDebugAdapterTracker(t, ctx, apiClient, project, true, true)
 }
 
 // createSharedDebugAdapterTracker creates a PhysicalProcess named and configured as the tracker of the Project's running
-// shared adapter, controlled by the Project only when controlled is set.
-func createSharedDebugAdapterTracker(t *testing.T, ctx context.Context, apiClient ctrlclient.Client, project *apiv2.ProjectProcess, controlled bool) {
+// shared adapter, controlled by the Project only when controlled is set, and reporting that it adopted the adapter
+// process only when adopted is set.
+func createSharedDebugAdapterTracker(
+	t *testing.T, ctx context.Context, apiClient ctrlclient.Client, project *apiv2.ProjectProcess, controlled, adopted bool,
+) {
 	t.Helper()
 	var execution apiv2.ProjectDebugExecutionStatus
 	require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(pollCtx context.Context) (bool, error) {
@@ -1266,6 +1273,10 @@ func createSharedDebugAdapterTracker(t *testing.T, ctx context.Context, apiClien
 		require.NoError(t, controllerutil.SetControllerReference(project, tracker, apiClient.Scheme()))
 	}
 	require.NoError(t, apiClient.Create(ctx, tracker))
+	if adopted {
+		tracker.Status.Phase = apiv2.PhysicalProcessPhaseRunning
+		require.NoError(t, apiClient.Status().Update(ctx, tracker))
+	}
 }
 
 func createDebugServingContainerProject(t *testing.T, ctx context.Context, apiClient ctrlclient.Client, mode apiv2.DebugAdapterMode, command string) *apiv2.ProjectContainer {

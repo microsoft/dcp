@@ -10,9 +10,13 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
@@ -22,83 +26,121 @@ import (
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
-type trackedArchive struct {
-	io.Reader
-	closed bool
-}
-
-func (archive *trackedArchive) Close() error {
-	archive.closed = true
-	return nil
-}
-
-// Verifies that SkipEmptyCopyArchive skips and closes archives without entries, including an empty input stream and a
-// tar archive with only its end-of-archive marker.
-func TestSkipEmptyCopyArchiveSkipsArchiveWithoutEntries(t *testing.T) {
+// Verifies that CopyArchiveToCommand closes archives without entries without running the
+// command, including an empty input stream, a tar archive with only its end-of-archive marker, and the archive DCP
+// streams from an empty directory.
+func TestCopyArchiveToCommandSkipsArchiveWithoutEntries(t *testing.T) {
 	t.Parallel()
 	var emptyTar bytes.Buffer
 	require.NoError(t, tar.NewWriter(&emptyTar).Close())
-	for name, contents := range map[string][]byte{"empty-stream": nil, "end-of-archive": emptyTar.Bytes()} {
+	source := filepath.Join(t.TempDir(), "adapter")
+	require.NoError(t, os.Mkdir(source, osutil.PermissionOnlyOwnerReadWriteTraverse))
+	archives := map[string]func(context.Context) (io.ReadCloser, func() bool){
+		"empty-stream": func(context.Context) (io.ReadCloser, func() bool) { return trackArchive(bytes.NewReader(nil)) },
+		"end-of-archive": func(context.Context) (io.ReadCloser, func() bool) {
+			return trackArchive(bytes.NewReader(emptyTar.Bytes()))
+		},
+		"empty-directory": func(ctx context.Context) (io.ReadCloser, func() bool) {
+			return trackArchive(usvc_io.OpenDirectoryTar(ctx, source, "adapter", 0, 0, nil, osutil.DefaultUmaskBitmask))
+		},
+	}
+	for name, openArchive := range archives {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			archive := &trackedArchive{Reader: bytes.NewReader(contents)}
+			ctx, cancel := testutil.GetTestContext(t, 0)
+			defer cancel()
+			archive, closed := openArchive(ctx)
 			options := CopyFilesOptions{Container: "container", Destination: "/", Archive: archive}
-			skip, skipErr := SkipEmptyCopyArchive(context.Background(), logr.Discard(), &options)
-			require.NoError(t, skipErr)
-			require.True(t, skip)
-			require.True(t, archive.closed)
+			// A nil executor and command fail the test if the command is run.
+			_, copyErr := CopyArchiveToCommand(ctx, nil, logr.Discard(), "CopyFiles", nil, options, nil)
+			require.NoError(t, copyErr)
+			require.True(t, closed())
 		})
 	}
 }
 
-// Verifies that SkipEmptyCopyArchive keeps an archive with entries, replaying the inspected header bytes so the copied
-// archive is unchanged, and that closing the replacement closes the original archive.
-func TestSkipEmptyCopyArchiveReplaysArchiveWithEntries(t *testing.T) {
+// Verifies that CopyArchiveToCommand reports a failure of the archive producer rather than
+// skipping the end-of-archive marker that the producer writes after the failure.
+func TestCopyArchiveToCommandReportsFailedArchiveWithoutEntries(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, 0)
+	defer cancel()
+	missingSource := filepath.Join(t.TempDir(), "missing")
+	options := CopyFilesOptions{Container: "container", Destination: "/",
+		Archive: usvc_io.OpenDirectoryTar(ctx, missingSource, "adapter", 0, 0, nil, osutil.DefaultUmaskBitmask)}
+
+	_, copyErr := CopyArchiveToCommand(ctx, nil, logr.Discard(), "CopyFiles", nil, options, nil)
+	require.ErrorIs(t, copyErr, fs.ErrNotExist)
+}
+
+// Verifies that CopyArchiveToCommand validates its options and closes the archive before inspecting it for entries.
+func TestCopyArchiveToCommandValidatesBeforeSkippingArchive(t *testing.T) {
+	t.Parallel()
+	archive, closed := trackArchive(bytes.NewReader(nil))
+	options := CopyFilesOptions{Destination: "/", Archive: archive}
+
+	_, copyErr := CopyArchiveToCommand(context.Background(), nil, logr.Discard(), "CopyFiles", nil, options, nil)
+	require.ErrorContains(t, copyErr, "container, absolute destination, and archive are required")
+	require.True(t, closed())
+}
+
+// Verifies that inspectCopyArchive keeps an archive with entries, replaying the inspected header bytes so the copied
+// archive is unchanged, without closing it.
+func TestInspectCopyArchiveReplaysArchiveWithEntries(t *testing.T) {
 	t.Parallel()
 	var contents bytes.Buffer
 	writer := tar.NewWriter(&contents)
 	require.NoError(t, writer.WriteHeader(&tar.Header{Name: "adapter/", Typeflag: tar.TypeDir, Mode: 0o755}))
 	require.NoError(t, writer.Close())
-	archive := &trackedArchive{Reader: bytes.NewReader(contents.Bytes())}
-	options := CopyFilesOptions{Container: "container", Destination: "/", Archive: archive}
+	archive, closed := trackArchive(bytes.NewReader(contents.Bytes()))
 
-	skip, skipErr := SkipEmptyCopyArchive(context.Background(), logr.Discard(), &options)
-	require.NoError(t, skipErr)
-	require.False(t, skip)
-	copied, readErr := io.ReadAll(options.Archive)
+	inspected, empty, inspectErr := inspectCopyArchive(context.Background(), archive, archive.Close)
+	require.NoError(t, inspectErr)
+	require.False(t, empty)
+	copied, readErr := io.ReadAll(inspected)
 	require.NoError(t, readErr)
 	require.Equal(t, contents.Bytes(), copied)
-	require.False(t, archive.closed)
-	require.NoError(t, options.Archive.Close())
-	require.True(t, archive.closed)
+	require.False(t, closed())
 }
 
-// Verifies that SkipEmptyCopyArchive skips the archive DCP streams from an empty directory, whose producer is still
-// writing the end-of-archive marker when the archive is closed.
-func TestSkipEmptyCopyArchiveSkipsEmptyDirectoryArchive(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, 0)
-	defer cancel()
-	source := filepath.Join(t.TempDir(), "adapter")
-	require.NoError(t, os.Mkdir(source, osutil.PermissionOnlyOwnerReadWriteTraverse))
-	options := CopyFilesOptions{Container: "container", Destination: "/",
-		Archive: usvc_io.OpenDirectoryTar(ctx, source, "adapter", 0, 0, nil, osutil.DefaultUmaskBitmask)}
-
-	skip, skipErr := SkipEmptyCopyArchive(ctx, logr.Discard(), &options)
-	require.NoError(t, skipErr)
-	require.True(t, skip)
-}
-
-// Verifies that SkipEmptyCopyArchive stops waiting for an archive that produces no data once its context is done.
-func TestSkipEmptyCopyArchiveRespectsContext(t *testing.T) {
+// Verifies that inspectCopyArchive stops waiting for an archive that produces no data once its context is done, and
+// returns only after the archive close started by the context has completed.
+func TestInspectCopyArchiveRespectsContext(t *testing.T) {
 	t.Parallel()
 	reader, writer := io.Pipe()
 	defer writer.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	options := CopyFilesOptions{Container: "container", Destination: "/", Archive: reader}
+	var closed atomic.Bool
+	closeArchive := sync.OnceValue(func() error {
+		closeErr := reader.Close()
+		// Delays completion of the close past the end of the blocked read it unblocks.
+		time.Sleep(100 * time.Millisecond)
+		closed.Store(true)
+		return closeErr
+	})
 
-	skip, skipErr := SkipEmptyCopyArchive(ctx, logr.Discard(), &options)
-	require.ErrorIs(t, skipErr, context.Canceled)
-	require.False(t, skip)
+	_, empty, inspectErr := inspectCopyArchive(ctx, reader, closeArchive)
+	require.ErrorIs(t, inspectErr, context.Canceled)
+	require.False(t, empty)
+	require.True(t, closed.Load())
+}
+
+type trackedArchive struct {
+	io.ReadCloser
+	closed atomic.Bool
+}
+
+func (archive *trackedArchive) Close() error {
+	archive.closed.Store(true)
+	return archive.ReadCloser.Close()
+}
+
+func trackArchive(reader io.Reader) (io.ReadCloser, func() bool) {
+	readCloser, isReadCloser := reader.(io.ReadCloser)
+	if !isReadCloser {
+		readCloser = io.NopCloser(reader)
+	}
+	archive := &trackedArchive{ReadCloser: readCloser}
+	return archive, archive.closed.Load
 }
