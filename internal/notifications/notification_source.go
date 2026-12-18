@@ -66,24 +66,28 @@ func (ns *unixSocketNotificationSource) Subscribe(in *emptypb.Empty, stream prot
 		return status.Error(codes.FailedPrecondition, "NotificationSource is disposed")
 	}
 	sid := atomic.AddUint32(&nextSubscriptionID, 1)
-	schan := concurrency.NewUnboundedChan[Notification](ns.subCtx)
+	subscriptionCtx, cancelSubscription := context.WithCancel(ns.subCtx)
+	schan := concurrency.NewUnboundedChan[Notification](subscriptionCtx)
 	ns.subscriptions[sid] = schan
 	ns.lock.Unlock()
 
 	ns.log.V(1).Info("New client connected to notification stream", "SubscriptionID", sid)
 	ns.clientConnected.Signal()
 
+	// Remove the subscription before cancelling its context, otherwise NotifySubscribers
+	// could block writing to a channel whose worker has already stopped.
 	forgetSubscription := func() {
 		ns.lock.Lock()
 		defer ns.lock.Unlock()
 		delete(ns.subscriptions, sid)
+		cancelSubscription()
 	}
+	defer forgetSubscription()
 
 	for {
 		select {
 
 		case <-ns.subCtx.Done():
-			forgetSubscription()
 			return nil
 
 		case n := <-schan.Out:
@@ -96,13 +100,14 @@ func (ns *unixSocketNotificationSource) Subscribe(in *emptypb.Empty, stream prot
 			sendErr := stream.Send(nd)
 
 			if grpcutil.IsStreamDoneErr(sendErr) {
-				forgetSubscription()
 				return nil
 			}
 
 			if sendErr != nil {
+				// Any other error aborts the stream, and Send will keep returning the same error.
+				// End the subscription so that the client can establish a new one.
 				ns.log.Error(sendErr, "Failed to send notification to client", "SubscriptionID", sid, "Notification", n)
-				continue // Try again with next notification.
+				return nil
 			}
 		}
 	}
