@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"slices"
 	"sync"
 
 	"github.com/go-logr/logr"
@@ -22,7 +23,9 @@ import (
 )
 
 // CopyArchiveToCommand runs a container copy CLI command with an owned OS pipe on stdin so early CLI
-// exit or timeout closes the archive and joins the copy worker before returning.
+// exit or timeout closes the archive and joins the copy worker before returning. An archive without entries, such as
+// one created from an empty directory, has nothing to copy and some runtimes reject it, so it is consumed and closed
+// without running the command.
 func CopyArchiveToCommand(
 	ctx context.Context,
 	executor process.Executor,
@@ -54,6 +57,15 @@ func CopyArchiveToCommand(
 		return nil, contextErr
 	}
 
+	archive, empty, inspectErr := inspectCopyArchive(effectiveCtx, options.Archive, closeArchive)
+	if inspectErr != nil {
+		return new(bytes.Buffer), inspectErr
+	}
+	if empty {
+		log.Info("Skipping container copy of an archive with no entries", "Container", options.Container, "Destination", options.Destination)
+		return new(bytes.Buffer), closeArchive()
+	}
+
 	pipeReader, pipeWriter, pipeErr := os.Pipe()
 	if pipeErr != nil {
 		return nil, fmt.Errorf("create copy archive pipe: %w", pipeErr)
@@ -78,7 +90,7 @@ func CopyArchiveToCommand(
 
 	copyErrCh := make(chan error, 1)
 	go func() {
-		_, writeErr := io.Copy(pipeWriter, options.Archive)
+		_, writeErr := io.Copy(pipeWriter, archive)
 		copyErrCh <- writeErr
 		_ = pipeWriter.Close()
 	}()
@@ -122,6 +134,56 @@ func CopyArchiveToCommand(
 		return errBuf, commandErr
 	}
 	return errBuf, archiveErr
+}
+
+// tarBlockSize is the size of a tar header block. An uncompressed archive without entries ends before its first header,
+// so its first block, if any, is part of the zero-filled end-of-archive marker.
+const tarBlockSize = 512
+
+// inspectCopyArchive reads the first tar header block of archive and reports whether the archive has no entries.
+// An archive without entries is read to its end, so a failure of its producer is reported rather than mistaken for an
+// empty archive. Otherwise it returns a reader that replays the inspected bytes before the rest of the archive.
+// Reading is bounded by ctx, which closes the archive through closeArchive; closeArchive must be safe to call
+// repeatedly and wait for an in-progress close, so that the close completes before this function returns. On failure
+// the archive is closed, and a failure to close it is reported too.
+func inspectCopyArchive(ctx context.Context, archive io.Reader, closeArchive func() error) (io.Reader, bool, error) {
+	fail := func(cause, failure error) (io.Reader, bool, error) {
+		closeErr := closeArchive()
+		if closeErr != nil && !isCopyTeardownErr(closeErr) && !errors.Is(closeErr, cause) {
+			failure = errors.Join(failure, closeErr)
+		}
+		return nil, false, failure
+	}
+	stopClosing := context.AfterFunc(ctx, func() { _ = closeArchive() })
+	// Unlike io.ReadFull, this keeps an error returned together with the bytes that complete the header block.
+	header := make([]byte, tarBlockSize)
+	read := 0
+	var readErr error
+	for read < tarBlockSize && readErr == nil {
+		var count int
+		count, readErr = archive.Read(header[read:])
+		read += count
+	}
+	header = header[:read]
+	empty := read == 0 || (read == tarBlockSize && !slices.ContainsFunc(header, func(value byte) bool { return value != 0 }))
+	var drainErr error
+	if empty && readErr == nil {
+		_, drainErr = io.Copy(io.Discard, archive)
+	}
+	if !stopClosing() {
+		return fail(ctx.Err(), ctx.Err())
+	}
+	// Only an unwrapped io.EOF ends the archive; a producer error that wraps it is a failure.
+	if readErr != nil && readErr != io.EOF {
+		return fail(readErr, fmt.Errorf("inspect copy archive: %w", readErr))
+	}
+	if drainErr != nil {
+		return fail(drainErr, fmt.Errorf("inspect copy archive: %w", drainErr))
+	}
+	if empty {
+		return nil, true, nil
+	}
+	return io.MultiReader(bytes.NewReader(header), archive), false, nil
 }
 
 func isCopyTeardownErr(err error) bool {

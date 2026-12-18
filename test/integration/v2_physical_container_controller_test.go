@@ -104,6 +104,22 @@ func TestV2PhysicalContainerControllerCreatesContainer(t *testing.T) {
 	require.NotEqual(t, "caller-value", inspectedContainers[0].Labels[controllers.CreatorProcessStartTimeLabel])
 	require.NotEqual(t, "caller-last", inspectedContainers[0].Labels[controllers.CreatorProcessStartTimeLabel])
 	require.Len(t, physicalContainerMonitorProcesses(updatedContainer.Status.ContainerID), 1)
+	removeRuntimeContainerOnCleanup(t, updatedContainer.Status.ContainerID)
+
+	unnamed := &apiv2.PhysicalContainer{
+		ObjectMeta: metav1.ObjectMeta{Name: "unnamed-container", Namespace: namespace.Name},
+		Spec:       apiv2.PhysicalContainerSpec{Container: &apiv2.PhysicalContainerConfig{ImageRef: image.Name}},
+	}
+	require.NoError(t, client.Create(ctx, unnamed))
+	unnamedRunning := waitPhysicalContainerPhase(t, ctx, unnamed.NamespacedName(), apiv2.PhysicalContainerPhaseRunning)
+	removeRuntimeContainerOnCleanup(t, unnamedRunning.Status.ContainerID)
+	inspectedUnnamed, inspectUnnamedErr := containerOrchestrator.InspectContainers(ctx, containers.InspectContainersOptions{
+		Containers: []string{unnamedRunning.Status.ContainerID},
+	})
+	require.NoError(t, inspectUnnamedErr)
+	require.Len(t, inspectedUnnamed, 1)
+	require.NotEmpty(t, inspectedUnnamed[0].Name)
+	require.Equal(t, inspectedUnnamed[0].Name, unnamedRunning.Status.ContainerName)
 }
 
 // Verifies that PhysicalContainer starts when its namespace becomes active.
@@ -1832,42 +1848,169 @@ func TestV2PhysicalContainerControllerReportsRuntimePhases(t *testing.T) {
 	requireReadyCondition(t, deadContainer.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonRuntimeContainerDead)
 }
 
-// Verifies that PhysicalContainer removes its runtime container and publishes confirmed absence
-// while a test-owned finalizer retains the API object for observation.
+// Verifies that PhysicalContainer deletion removes its runtime container and reports the lifecycle outcome of the
+// removal while a test-owned finalizer retains the API object for observation: a running container is reported as
+// stopped by DCP, a container that already exited on its own keeps its exit outcome, including an exit the controller
+// had not observed before deletion, a container whose stop was not confirmed before deletion is reported as stopped by
+// DCP, a runtime container removed outside DCP before deletion is reported missing, and a removal retry entered before
+// deletion still reaches an outcome.
 func TestV2PhysicalContainerControllerDeletesCreatedContainer(t *testing.T) {
+	t.Parallel()
+	type deletionScenario struct {
+		name           string
+		expectedPhase  apiv2.PhysicalContainerPhase
+		expectedReason apiv2.ConditionReason
+		exitCodeKept   bool
+		runtimeRemoved bool
+	}
+	scenarios := []deletionScenario{
+		{name: "running", expectedPhase: apiv2.PhysicalContainerPhaseExited, expectedReason: apiv2.PhysicalContainerReasonRuntimeContainerStopped},
+		{name: "exited", expectedPhase: apiv2.PhysicalContainerPhaseExited, expectedReason: apiv2.PhysicalContainerReasonRuntimeContainerExited, exitCodeKept: true},
+		{name: "exited-unobserved", expectedPhase: apiv2.PhysicalContainerPhaseExited, expectedReason: apiv2.PhysicalContainerReasonRuntimeContainerExited, exitCodeKept: true},
+		{name: "stop-retry", expectedPhase: apiv2.PhysicalContainerPhaseExited, expectedReason: apiv2.PhysicalContainerReasonRuntimeContainerStopped, exitCodeKept: true},
+		{name: "removed-unobserved", expectedPhase: apiv2.PhysicalContainerPhaseFailed, expectedReason: apiv2.PhysicalContainerReasonRuntimeContainerMissing, runtimeRemoved: true},
+		{name: "remove-retry", expectedPhase: apiv2.PhysicalContainerPhaseExited, expectedReason: apiv2.PhysicalContainerReasonRuntimeContainerStopped},
+	}
+	for _, scenario := range scenarios {
+		t.Run(scenario.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+			defer cancel()
+
+			namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-pctr-delete"))
+			image := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "deleted-created-image", namespace.Name+"-image")
+			container := &apiv2.PhysicalContainer{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "deleted-created-container",
+					Namespace:  namespace.Name,
+					Finalizers: []string{physicalObservationFinalizer},
+				},
+				Spec: apiv2.PhysicalContainerSpec{Container: &apiv2.PhysicalContainerConfig{ImageRef: image.Name,
+					ContainerName: namespace.Name + "-created",
+					Ports:         []apiv2.ContainerPort{{ContainerPort: 8080}}},
+				},
+			}
+			require.NoError(t, client.Create(ctx, container))
+			removeDependencyHoldOnCleanup(t, ctx, container, physicalObservationFinalizer)
+
+			updatedContainer := waitPhysicalContainerPhase(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerPhaseRunning)
+			containerID := updatedContainer.Status.ContainerID
+			require.NotEmpty(t, containerID)
+			require.NotEmpty(t, updatedContainer.Status.PortMappings)
+			// Failed inspection keeps the controller from observing runtime changes, so a running container keeps its
+			// reported state until deletion inspects it.
+			restoreInspection := func() {}
+			switch scenario.name {
+			case "exited":
+				_, stopErr := containerOrchestrator.StopContainers(ctx, containers.StopContainersOptions{Containers: []string{containerID}})
+				require.NoError(t, stopErr)
+				updatedContainer = waitPhysicalContainerPhase(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerPhaseExited)
+				requireReadyCondition(t, updatedContainer.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonRuntimeContainerExited)
+				require.NotNil(t, updatedContainer.Status.ExitCode)
+			case "exited-unobserved":
+				restoreInspection = containerOrchestrator.FailInspectContainer(containerID, nil)
+				_, stopErr := containerOrchestrator.StopContainers(ctx, containers.StopContainersOptions{Containers: []string{containerID}})
+				require.NoError(t, stopErr)
+			case "stop-retry":
+				// The stop succeeds, but its confirming inspection fails, so the controller retries the stop.
+				releaseStop := containerOrchestrator.BlockStopContainers(containerID)
+				defer releaseStop()
+				require.NoError(t, client.Patch(ctx, updatedContainer, ctrl_client.RawPatch(types.MergePatchType, []byte(`{"spec":{"stop":true}}`))))
+				require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(context.Context) (bool, error) {
+					return containerOrchestrator.StopContainerCallCount(containerID) > 0, nil
+				}))
+				restoreInspection = containerOrchestrator.FailInspectContainer(containerID, nil)
+				releaseStop()
+				updatedContainer = waitPhysicalContainerReadyReason(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerReasonRuntimeContainerStopFailed)
+			case "removed-unobserved":
+				restoreInspection = containerOrchestrator.FailInspectContainer(containerID, nil)
+				_, removeErr := containerOrchestrator.RemoveContainers(ctx, containers.RemoveContainersOptions{Containers: []string{containerID}, Force: true})
+				require.NoError(t, removeErr)
+			case "remove-retry":
+				require.NoError(t, containerOrchestrator.SimulateContainerStatus(ctx, containerID, containers.ContainerStatusRemoving))
+				waitPhysicalContainerReadyReason(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerReasonRuntimeContainerRemoving)
+				restoreInspection = containerOrchestrator.FailInspectContainer(containerID, nil)
+				updatedContainer = waitPhysicalContainerReadyReason(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerReasonRuntimeContainerRemoveFailed)
+			}
+			defer restoreInspection()
+			removalsBeforeDeletion := containerOrchestrator.RemoveContainerCallCount(container.Spec.Container.ContainerName)
+
+			require.NoError(t, client.Delete(ctx, updatedContainer))
+			if scenario.name != "running" && scenario.name != "exited" {
+				require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(context.Context) (bool, error) {
+					current := &apiv2.PhysicalContainer{}
+					if getErr := client.Get(ctx, container.NamespacedName(), current); getErr != nil {
+						return false, getErr
+					}
+					readyCondition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+					return !current.DeletionTimestamp.IsZero() && readyCondition != nil &&
+						readyCondition.Reason == string(apiv2.PhysicalContainerReasonRuntimeContainerRemoveFailed) &&
+						strings.Contains(readyCondition.Message, "Failed to inspect runtime container before removal"), nil
+				}))
+				restoreInspection()
+			}
+			cleaned := waitObjectAssumesState(t, ctx, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+				return len(current.Finalizers) == 1 && current.Finalizers[0] == physicalObservationFinalizer, nil
+			})
+			requireReadyCondition(t, cleaned.Status.Conditions, metav1.ConditionFalse, scenario.expectedReason)
+			require.Equal(t, scenario.expectedPhase, cleaned.Status.Phase)
+			if scenario.exitCodeKept {
+				require.NotNil(t, cleaned.Status.ExitCode)
+			} else {
+				require.Nil(t, cleaned.Status.ExitCode)
+			}
+			require.Empty(t, cleaned.Status.PortMappings)
+			require.Equal(t, containerID, cleaned.Status.ContainerID)
+			expectedRemovals := removalsBeforeDeletion + 1
+			if scenario.runtimeRemoved {
+				expectedRemovals = removalsBeforeDeletion
+			}
+			require.Equal(t, expectedRemovals, containerOrchestrator.RemoveContainerCallCount(container.Spec.Container.ContainerName))
+			waitContainerMissing(t, ctx, containerID)
+			controllerutil.RemoveFinalizer(cleaned, physicalObservationFinalizer)
+			require.NoError(t, client.Update(ctx, cleaned))
+			ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainer](t, ctx, client, container)
+		})
+	}
+}
+
+// Verifies that PhysicalContainer deletion of a container that failed to start removes the runtime container and keeps
+// the start failure outcome, including its diagnostic message.
+func TestV2PhysicalContainerControllerKeepsStartFailureOnDeletion(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
 
-	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-pctr-delete"))
-	image := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "deleted-created-image", namespace.Name+"-image")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-pctr-delete-start-failure"))
+	image := createReadyV2PhysicalContainerImage(t, ctx, namespace.Name, "start-failure-image", namespace.Name+"-image")
+	containerName := namespace.Name + "-start-failure"
+	containerOrchestrator.FailMatchingContainers(ctx, containerName, 1, "simulated start failure")
 	container := &apiv2.PhysicalContainer{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:       "deleted-created-container",
+			Name:       "start-failure-container",
 			Namespace:  namespace.Name,
 			Finalizers: []string{physicalObservationFinalizer},
 		},
-		Spec: apiv2.PhysicalContainerSpec{Container: &apiv2.PhysicalContainerConfig{ImageRef: image.Name,
-			ContainerName: namespace.Name + "-created",
-			Ports:         []apiv2.ContainerPort{{ContainerPort: 8080}}},
-		},
+		Spec: apiv2.PhysicalContainerSpec{Container: &apiv2.PhysicalContainerConfig{ImageRef: image.Name, ContainerName: containerName}},
 	}
 	require.NoError(t, client.Create(ctx, container))
 	removeDependencyHoldOnCleanup(t, ctx, container, physicalObservationFinalizer)
 
-	updatedContainer := waitPhysicalContainerPhase(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerPhaseRunning)
-	containerID := updatedContainer.Status.ContainerID
+	failedContainer := waitPhysicalContainerReadyReason(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerReasonStartFailed)
+	require.Equal(t, apiv2.PhysicalContainerPhaseFailed, failedContainer.Status.Phase)
+	failure := apimeta.FindStatusCondition(failedContainer.Status.Conditions, string(apiv2.ConditionReady))
+	require.Contains(t, failure.Message, "simulated start failure")
+	containerID := failedContainer.Status.ContainerID
 	require.NotEmpty(t, containerID)
-	require.NotEmpty(t, updatedContainer.Status.PortMappings)
 
-	require.NoError(t, client.Delete(ctx, updatedContainer))
+	require.NoError(t, client.Delete(ctx, failedContainer))
 	cleaned := waitObjectAssumesState(t, ctx, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
 		return len(current.Finalizers) == 1 && current.Finalizers[0] == physicalObservationFinalizer, nil
 	})
-	requireReadyCondition(t, cleaned.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonRuntimeContainerMissing)
 	require.Equal(t, apiv2.PhysicalContainerPhaseFailed, cleaned.Status.Phase)
-	require.Empty(t, cleaned.Status.PortMappings)
-	require.Equal(t, containerID, cleaned.Status.ContainerID)
+	requireReadyCondition(t, cleaned.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonStartFailed)
+	require.Equal(t, failure.Message, apimeta.FindStatusCondition(cleaned.Status.Conditions, string(apiv2.ConditionReady)).Message)
+	require.Equal(t, 1, containerOrchestrator.RemoveContainerCallCount(containerName))
 	waitContainerMissing(t, ctx, containerID)
 	controllerutil.RemoveFinalizer(cleaned, physicalObservationFinalizer)
 	require.NoError(t, client.Update(ctx, cleaned))
@@ -2196,10 +2339,15 @@ func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T)
 			}
 			t.Cleanup(releaseRemoval)
 			container := &apiv2.PhysicalContainer{
-				ObjectMeta: metav1.ObjectMeta{Name: "retry-container", Namespace: namespace.Name},
-				Spec:       apiv2.PhysicalContainerSpec{Container: config},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:       "retry-container",
+					Namespace:  namespace.Name,
+					Finalizers: []string{physicalObservationFinalizer},
+				},
+				Spec: apiv2.PhysicalContainerSpec{Container: config},
 			}
 			require.NoError(t, client.Create(ctx, container))
+			removeDependencyHoldOnCleanup(t, ctx, container, physicalObservationFinalizer)
 			waitObjectAssumesState(t, ctx, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
 				readyCondition := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
 				return readyCondition != nil && apiv2.ConditionReason(readyCondition.Reason) == reason, nil
@@ -2212,7 +2360,11 @@ func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T)
 
 			require.NoError(t, client.Delete(ctx, container))
 			releaseRemoval()
-			ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainer](t, ctx, client, container)
+			cleaned := waitObjectAssumesState(t, ctx, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+				return len(current.Finalizers) == 1 && current.Finalizers[0] == physicalObservationFinalizer, nil
+			})
+			require.Empty(t, cleaned.Status.ContainerID)
+			require.Empty(t, cleaned.Status.ContainerName)
 			// A creation attempt may already be in flight when deletion is requested; none may start after deletion completes.
 			createCallCount := orchestrator.CreateContainerCallCount(containerName)
 
@@ -2228,11 +2380,15 @@ func TestV2PhysicalContainerControllerDeletesWhileRetryingCreation(t *testing.T)
 				require.Equal(t, existingContainerID, inspectedContainers[0].Id)
 			}
 			require.Equal(t, createCallCount, orchestrator.CreateContainerCallCount(containerName))
+			controllerutil.RemoveFinalizer(cleaned, physicalObservationFinalizer)
+			require.NoError(t, client.Update(ctx, cleaned))
+			ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainer](t, ctx, client, container)
 		})
 	}
 }
 
-// Verifies that PhysicalContainer stops its runtime container when requested.
+// Verifies that PhysicalContainer stops its runtime container when requested and reports that the container exited
+// because it was stopped.
 func TestV2PhysicalContainerControllerStopsContainer(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -2265,10 +2421,11 @@ func TestV2PhysicalContainerControllerStopsContainer(t *testing.T) {
 	updatedContainer = waitPhysicalContainerPhase(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerPhaseExited)
 	require.Equal(t, containerID, updatedContainer.Status.ContainerID)
 	require.Equal(t, string(containers.ContainerStatusExited), updatedContainer.Status.RuntimeStatus)
-	requireReadyCondition(t, updatedContainer.Status.Conditions, metav1.ConditionFalse, "RuntimeContainerExited")
+	requireReadyCondition(t, updatedContainer.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonRuntimeContainerStopped)
 }
 
-// Verifies that PhysicalContainer observes runtime start, exit, and removal events.
+// Verifies that PhysicalContainer observes runtime start, exit, and removal events, reporting a container that exits
+// without a stop request as exited rather than stopped.
 func TestV2PhysicalContainerControllerTracksRuntimeContainerEvents(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -2300,6 +2457,7 @@ func TestV2PhysicalContainerControllerTracksRuntimeContainerEvents(t *testing.T)
 	updatedContainer = waitPhysicalContainerPhase(t, ctx, container.NamespacedName(), apiv2.PhysicalContainerPhaseExited)
 	require.Equal(t, containerID, updatedContainer.Status.ContainerID)
 	require.Equal(t, string(containers.ContainerStatusExited), updatedContainer.Status.RuntimeStatus)
+	requireReadyCondition(t, updatedContainer.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerReasonRuntimeContainerExited)
 }
 
 func waitCreateContainerCallCount(t *testing.T, ctx context.Context, name string, expected int) {

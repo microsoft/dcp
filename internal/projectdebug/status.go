@@ -133,14 +133,19 @@ func (writer *projectDebugStatusWriter) update(
 			return apierrors.NewForbidden(project.GetGroupVersionResource().GroupResource(), name.Name, fmt.Errorf("cannot add debug entries to a stopping or deleting project"))
 		}
 		// Rejecting here, rather than after the session is recorded, keeps rejected streams out of the retained history.
+		if sessionSnapshot != nil && sessionIndex < 0 && singleDebugSessionProject(project) && debugSessionClaimed(debug) {
+			return singleDebugSessionError(project)
+		}
 		if sessionSnapshot != nil && sessionIndex < 0 && clientSessionEnded(project, sessionSnapshot.ClientSessionID) {
 			return clientSessionEndedError(project, sessionSnapshot.ClientSessionID)
 		}
 		if executionSnapshot != nil {
+			nextExecution := executionSnapshot.DeepCopy()
 			if executionIndex < 0 {
-				debug.Executions = append(debug.Executions, *executionSnapshot.DeepCopy())
+				debug.Executions = append(debug.Executions, *nextExecution)
 			} else {
-				debug.Executions[executionIndex] = *executionSnapshot.DeepCopy()
+				attributeProjectAdapterTermination(project, &debug.Executions[executionIndex], nextExecution)
+				debug.Executions[executionIndex] = *nextExecution
 			}
 		}
 		if sessionSnapshot != nil {
@@ -177,6 +182,24 @@ func (writer *projectDebugStatusWriter) update(
 		pruneDebugHistory(debug)
 		return nil
 	})
+}
+
+// attributeProjectAdapterTermination records a running host adapter or attached container adapter command whose exit is
+// recorded after its Project's stop or deletion was requested as stopped by DCP, however it exited, because Project
+// reconciliation terminates them outside the runtime that observes their exit. A nonzero exit code it reports is then not
+// an adapter failure.
+func attributeProjectAdapterTermination(project apiv2.ProjectObject, stored, next *apiv2.ProjectDebugExecutionStatus) {
+	if project.GetDeletionTimestamp().IsZero() && !project.GetProjectSpec().Stop {
+		return
+	}
+	if stored.Phase != apiv2.ProjectDebugPhaseRunning || next.Phase != apiv2.ProjectDebugPhaseExited {
+		return
+	}
+	ready := apimeta.FindStatusCondition(next.Conditions, string(apiv2.ConditionReady))
+	if ready == nil || (ready.Reason != adapterExitedReason && ready.Reason != adapterExecExitedReason) {
+		return
+	}
+	ready.Reason, ready.Message = adapterStoppedReason, "The adapter exited after its Project was stopped or deleted."
 }
 
 // recordClientSession starts the session's client session group when the session is the group's first stream to connect,
@@ -216,10 +239,28 @@ func debugSessionFinished(session *apiv2.ProjectDebugSessionStatus) bool {
 
 // clientSessionEnded reports whether the client session group has ended. Ending a ProjectProcess's default group, its main
 // session, ends the run, so it admits no new streams even before the controller observes the end. A container records no
-// default group, so its default-group streams are admitted until its run ends.
+// default group, so its default-group streams are admitted until its run ends, unless it admits a single session.
 func clientSessionEnded(project apiv2.ProjectObject, clientSessionID string) bool {
 	record := project.GetProjectStatus().Debug.ClientSession(clientSessionID)
 	return record != nil && record.Phase != apiv2.ProjectDebugPhaseRunning
+}
+
+// singleDebugSessionProject reports whether the Project admits only one debug session per run. A container's tcp-connect
+// adapter is its primary process and publishes the container's only adapter port, so no second adapter can serve a session.
+func singleDebugSessionProject(project apiv2.ProjectObject) bool {
+	_, isContainer := project.(*apiv2.ProjectContainer)
+	return isContainer && project.GetDebugAdapter() != nil && project.GetDebugAdapter().EffectiveMode() == apiv2.DebugAdapterModeTCPConnect
+}
+
+// debugSessionClaimed reports whether a session is pending or running, or a primary adapter has started the container.
+func debugSessionClaimed(debug *apiv2.ProjectDebugStatus) bool {
+	return slices.ContainsFunc(debug.Sessions, func(session apiv2.ProjectDebugSessionStatus) bool { return !debugSessionFinished(&session) }) ||
+		slices.ContainsFunc(debug.Executions, func(execution apiv2.ProjectDebugExecutionStatus) bool { return execution.Primary })
+}
+
+func singleDebugSessionError(project apiv2.ProjectObject) error {
+	return apierrors.NewConflict(project.GetGroupVersionResource().GroupResource(), project.GetName(),
+		fmt.Errorf("a container tcp-connect debug adapter supports only one debug session"))
 }
 
 func clientSessionEndedError(project apiv2.ProjectObject, clientSessionID string) error {
@@ -277,8 +318,9 @@ func (writer *projectDebugStatusWriter) mutate(
 			return nil, apierrors.NewNotFound(writer.prototype.GetGroupVersionResource().GroupResource(), name.Name)
 		}
 		project := current.(apiv2.ProjectObject).DeepCopyObject().(apiv2.ProjectObject)
+		// A Project recreated under the same name is a different object; the one that owned this status is gone.
 		if project.GetUID() != uid {
-			return nil, apierrors.NewConflict(project.GetGroupVersionResource().GroupResource(), name.Name, fmt.Errorf("project UID changed"))
+			return nil, apierrors.NewNotFound(project.GetGroupVersionResource().GroupResource(), name.Name)
 		}
 		if mutationErr := mutate(project); mutationErr != nil {
 			return nil, mutationErr

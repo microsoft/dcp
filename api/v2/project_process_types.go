@@ -22,6 +22,12 @@ import (
 	"github.com/microsoft/dcp/pkg/commonapi"
 )
 
+// DebugAdapterPhysicalProcessName returns the name of the PhysicalProcess through which a ProjectProcess tracks one of its
+// host debug adapter executions for termination.
+func DebugAdapterPhysicalProcessName(projectUID types.UID, executionID string) string {
+	return "project-" + string(projectUID) + "-adapter-" + executionID
+}
+
 // ProjectProcessSpec identifies source code and its host process launch configuration.
 // +k8s:openapi-gen=true
 type ProjectProcessSpec struct {

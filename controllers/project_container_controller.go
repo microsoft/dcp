@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -414,7 +415,7 @@ func handleProjectContainerReady(
 	if !contextReady {
 		return change | reconciler.withdrawUnreadyProjectEndpoints(ctx, resource, data, log)
 	}
-	if failOnPrimaryAdapterFailure(resource, data) {
+	if failOnPrimaryAdapterFailure(resource, data) || endOnSingleDebugSessionEnd(resource, data) {
 		return change | reconciler.syncProjectEndpoints(ctx, resource, data, nil, log) | additionalReconciliationNeeded
 	}
 	if projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) {
@@ -436,7 +437,7 @@ func handleProjectContainerActive(
 	if !contextReady {
 		return change | reconciler.withdrawUnreadyProjectEndpoints(ctx, resource, data, log)
 	}
-	if failOnPrimaryAdapterFailure(resource, data) {
+	if failOnPrimaryAdapterFailure(resource, data) || endOnSingleDebugSessionEnd(resource, data) {
 		return change | reconciler.syncProjectEndpoints(ctx, resource, data, nil, log) | additionalReconciliationNeeded
 	}
 	if !projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) {
@@ -478,6 +479,21 @@ func failOnPrimaryAdapterFailure(resource *apiv2.ProjectContainer, data *project
 		return true
 	}
 	return false
+}
+
+// endOnSingleDebugSessionEnd ends the run of a tcp-connect container once its only debug session has ended. The
+// container's primary adapter publishes its only adapter port, so no further session can run and the terminal handler
+// stops the container unless its adapter exits on its own. A stop requested before the run ended reports Stopped however
+// the session ended.
+func endOnSingleDebugSessionEnd(resource *apiv2.ProjectContainer, data *projectContainerData) bool {
+	if resource.Spec.Stop || resource.Spec.DebugAdapter == nil || resource.Spec.DebugAdapter.EffectiveMode() != apiv2.DebugAdapterModeTCPConnect ||
+		resource.Status.Debug == nil || projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) ||
+		!slices.ContainsFunc(resource.Status.Debug.Executions, func(execution apiv2.ProjectDebugExecutionStatus) bool { return execution.Primary }) {
+		return false
+	}
+	data.state, data.reason, data.message = projectStateExited, apiv2.ProjectReasonCompleted, "The debug session has ended."
+	data.sessionEndedAt = time.Now()
+	return true
 }
 
 // observePreparedProject observes the owned physical resources of a prepared Project and returns the observed container.
@@ -537,11 +553,19 @@ func handleProjectContainerTerminal(
 			log.Error(getErr, "Failed to observe terminal Project container")
 		} else {
 			// Completion observed after failure is reported; the lookup copy keeps the failure diagnosis intact.
-			data.finishedAt, data.exitCode = lookupData.finishedAt, lookupData.exitCode
-			// A terminal Project never leaves its container running; stop failures are retried and only logged so
-			// the outcome message is preserved.
-			if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
+			data.finishedAt, data.exitCode, data.stoppedAfterSession = lookupData.finishedAt, lookupData.exitCode, lookupData.stoppedAfterSession
+			exited := physical.Status.Phase == apiv2.PhysicalContainerPhaseExited
+			if !data.sessionEndedAt.IsZero() && !exited && !resource.Spec.Stop &&
+				time.Since(data.sessionEndedAt) < apiv2.ProjectDebugShutdownGrace {
+				// An adapter that ends with its session gets the shutdown grace to exit on its own, so its exit code
+				// remains the run's outcome, unless stop is requested.
 				change |= additionalReconciliationNeeded
+			} else {
+				// A terminal Project never leaves its container running; stop failures are retried and only logged so
+				// the outcome message is preserved.
+				if stopErr := requestPhysicalStop(ctx, reconciler.Client, physical, log); stopErr != nil {
+					change |= additionalReconciliationNeeded
+				}
 			}
 		}
 	}
@@ -611,6 +635,14 @@ func (r *ProjectContainerReconciler) applyProjectContainerPhysicalStatus(
 	change |= setTimestamp(&resource.Status.StartedAt, physical.Status.StartedAt)
 	data.finishedAt = physical.Status.FinishedAt
 	data.exitCode = cloneInt32Pointer(physical.Status.ExitCode)
+	if ready := apimeta.FindStatusCondition(physical.Status.Conditions, string(apiv2.ConditionReady)); !data.sessionEndedAt.IsZero() &&
+		ready != nil && ready.Reason == string(apiv2.PhysicalContainerReasonRuntimeContainerStopped) {
+		data.stoppedAfterSession = true
+	}
+	// A container that DCP stopped after its run ended with its debug session exits because it was stopped.
+	if data.stoppedAfterSession {
+		data.exitCode = nil
+	}
 	if !reflect.DeepEqual(resource.Status.PortMappings, physical.Status.PortMappings) {
 		resource.Status.PortMappings = slices.Clone(physical.Status.PortMappings)
 		change |= statusChanged

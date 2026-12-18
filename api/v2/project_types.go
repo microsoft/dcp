@@ -47,8 +47,9 @@ const (
 	ProjectReasonPrepared ConditionReason = "Prepared"
 	// ProjectReasonAwaitingStart indicates that prepared execution is waiting for start.
 	ProjectReasonAwaitingStart ConditionReason = "AwaitingStart"
-	// ProjectReasonCompleted indicates that the run has ended: the container's primary adapter exited, or the last
-	// pending or running stream of the main debug session (the default client session group) of a ProjectProcess ended.
+	// ProjectReasonCompleted indicates that the run has ended: the container's primary adapter exited, the only debug
+	// session of a container tcp-connect adapter ended, or the last pending or running stream of the main debug session
+	// (the default client session group) of a ProjectProcess ended.
 	// Runs are one-shot; recreate the Project to run again.
 	ProjectReasonCompleted ConditionReason = "Completed"
 	// ProjectReasonDebugSessionsActive indicates that the prepared context has active debug sessions.
@@ -80,10 +81,13 @@ type DebugAdapterMode string
 const (
 	// DebugAdapterModeStdio uses a separate adapter's stdin/stdout for each debug stream.
 	DebugAdapterModeStdio DebugAdapterMode = "stdio"
-	// DebugAdapterModeTCPConnect connects each debug stream to its own listening adapter instance.
+	// DebugAdapterModeTCPConnect connects each debug stream to its own listening adapter instance. In a ProjectContainer,
+	// the only instance is the container's primary adapter, so a run serves one debug session and ends when it ends; use
+	// stdio or tcp-connect-shared for concurrent or child sessions.
 	// The adapter's listener is unauthenticated and reachable by any local process that can reach loopback.
 	DebugAdapterModeTCPConnect DebugAdapterMode = "tcp-connect"
-	// DebugAdapterModeTCPConnectShared connects debug streams to a shared listening adapter provider.
+	// DebugAdapterModeTCPConnectShared connects debug streams to a shared listening adapter provider. A ProjectProcess's
+	// provider stays running between streams until it exits on its own or its Project is stopped or deleted.
 	// The adapter's listener is unauthenticated and reachable by any local process that can reach loopback.
 	DebugAdapterModeTCPConnectShared DebugAdapterMode = "tcp-connect-shared"
 	// DebugAdapterModeTCPCallback accepts an outbound adapter connection on a separate listener per stream.
@@ -296,7 +300,9 @@ const (
 // Finished history is bounded: a session that ended successfully is removed, along with its reported processes, and an
 // execution that finished successfully is removed once no remaining session references it, unless it is a container's
 // primary adapter, reports a failed launch or unconfirmed descendant cleanup, or ended on its own without a zero exit code.
-// Other entries are retained until Project deletion. The lifetime of each client session group is recorded in
+// Other entries are retained until Project deletion. A ProjectProcess stops its remaining host adapters on stop or
+// deletion through owned PhysicalProcesses, and reports in its Ready condition message any whose termination or
+// descendant cleanup could not be confirmed, because their executions are pruned once their exit is recorded. The lifetime of each client session group is recorded in
 // clientSessions, which is not pruned. Active provider references are not reconstructed from this history.
 // +k8s:openapi-gen=true
 type ProjectDebugStatus struct {
@@ -581,11 +587,13 @@ type ProjectCommonStatus struct {
 	// Phase summarizes Project preparation, execution, debug activity and shutdown.
 	// +kubebuilder:validation:Enum=Pending;Ready;Active;Exited;Stopping;Stopped;Unknown;Failed
 	Phase ProjectPhase `json:"phase,omitempty"`
-	// FinishedAt is when the run ended: when the container's primary adapter process exited, or when the main debug
-	// session of a ProjectProcess ended.
+	// FinishedAt is when the run ended: when the container's primary adapter process exited, including when it was
+	// stopped after the only debug session of a container tcp-connect adapter ended, or when the main debug session of a
+	// ProjectProcess ended.
 	FinishedAt metav1.MicroTime `json:"finishedAt,omitempty"`
 	// ExitCode is the exit code of the container's primary adapter process, when available. It is not set for
-	// ProjectProcess runs, whose adapter-launched applications DCP does not own.
+	// ProjectProcess runs, whose adapter-launched applications DCP does not own, or for a container tcp-connect run
+	// whose adapter DCP stopped because it did not exit on its own after its only debug session ended.
 	ExitCode *int32 `json:"exitCode,omitempty"`
 	// RuntimeLogs describes capture owned by the physical container, whose primary process is the adapter (see
 	// debugAdapter.captureOutput). A ProjectProcess owns no physical execution and reports no runtime capture.

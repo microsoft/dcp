@@ -72,19 +72,22 @@ func NewProjectProcessReconciler(
 }
 
 func (r *ProjectProcessReconciler) SetupWithManager(mgr ctrl.Manager, name string) error {
-	indexErr := mgr.GetFieldIndexer().IndexField(r.LifetimeCtx, &apiv2.ServiceEndpoint{}, projectProcessOwnerUIDField, func(obj ctrl_client.Object) []string {
-		owner := metav1.GetControllerOf(obj)
-		if owner == nil || owner.Kind != "ProjectProcess" {
-			return nil
+	for _, owned := range []ctrl_client.Object{&apiv2.PhysicalProcess{}, &apiv2.ServiceEndpoint{}} {
+		indexErr := mgr.GetFieldIndexer().IndexField(r.LifetimeCtx, owned, projectProcessOwnerUIDField, func(obj ctrl_client.Object) []string {
+			owner := metav1.GetControllerOf(obj)
+			if owner == nil || owner.Kind != "ProjectProcess" {
+				return nil
+			}
+			return []string{string(owner.UID)}
+		})
+		if indexErr != nil {
+			return fmt.Errorf("index process project owned resource owner: %w", indexErr)
 		}
-		return []string{string(owner.UID)}
-	})
-	if indexErr != nil {
-		return fmt.Errorf("index process project endpoint owner: %w", indexErr)
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		WithOptions(controller.Options{MaxConcurrentReconciles: MaxConcurrentReconciles}).
 		For(&apiv2.ProjectProcess{}).
+		Owns(&apiv2.PhysicalProcess{}, builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
 		Owns(&apiv2.ServiceEndpoint{}, builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})).
 		Watches(&apiv2.Namespace{}, handler.EnqueueRequestsFromMapFunc(r.mapNamespaceToReconcileRequests(&apiv2.ProjectProcessList{}))).
 		Named(name).Complete(r)
@@ -242,6 +245,11 @@ func handleProjectProcessReady(
 	ctx context.Context, reconciler *ProjectProcessReconciler, resource *apiv2.ProjectProcess,
 	_ projectState, data *projectProcessData, log logr.Logger,
 ) objectChange {
+	change := noChange
+	if _, _, trackErr := reconciler.trackProjectAdapters(ctx, resource, data, false, log); trackErr != nil {
+		log.Error(trackErr, "Failed to track debug adapter processes")
+		change = additionalReconciliationNeeded
+	}
 	// The main session is the default client session group. Like the primary adapter of a container Project, its end ends
 	// the run; sessions that name a client session group do not end the run. A stop requested before the run
 	// ended reports Stopped however its streams ended, while an ended run is not rewritten by a later stop.
@@ -249,25 +257,39 @@ func handleProjectProcessReady(
 		mainSession.Phase != apiv2.ProjectDebugPhaseRunning && !resource.Spec.Stop {
 		data.state, data.reason, data.message = projectStateExited, apiv2.ProjectReasonCompleted, "The main debug session has ended."
 		data.finishedAt = mainSession.FinishedAt
-		return reconciler.syncProjectEndpoints(ctx, resource, data, log)
+		return change | reconciler.syncProjectEndpoints(ctx, resource, data, log)
 	}
 	data.state, data.reason, data.message = projectStateReady, "", ""
 	if projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) {
 		data.state, data.message = projectStateActive, "Project has active debug sessions."
 	}
-	return reconciler.syncProjectEndpoints(ctx, resource, data, log)
+	return change | reconciler.syncProjectEndpoints(ctx, resource, data, log)
 }
 
-// handleProjectProcessStopping waits for active debug sessions to end before reporting Stopped.
+// handleProjectProcessStopping waits for active debug sessions to end, then stops the tracked debug adapters before
+// reporting Stopped.
 func handleProjectProcessStopping(
 	ctx context.Context, reconciler *ProjectProcessReconciler, resource *apiv2.ProjectProcess,
 	_ projectState, data *projectProcessData, log logr.Logger,
 ) objectChange {
 	data.reason, data.message = "", ""
 	change := reconciler.syncProjectEndpoints(ctx, resource, data, log)
-	if projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) {
+	sessionsActive := projectDebugSessionsActive(&resource.Status.ProjectCommonStatus)
+	adaptersStopped, adapterMessage, trackErr := reconciler.trackProjectAdapters(ctx, resource, data, !sessionsActive, log)
+	if trackErr != nil {
+		log.Error(trackErr, "Failed to stop debug adapter processes")
+		change |= additionalReconciliationNeeded
+	}
+	if sessionsActive {
 		data.reason, data.message = apiv2.ProjectReasonStopping, "Waiting for debug sessions and adapter cleanup to finish."
 		return change | additionalReconciliationNeeded
+	}
+	if !adaptersStopped {
+		data.reason, data.message = apiv2.ProjectReasonStopping, adapterMessage
+		if data.message == "" {
+			data.message = "Waiting for debug adapters to stop."
+		}
+		return change
 	}
 	if mainSession := resource.Status.Debug.ClientSession(""); mainSession != nil && !mainSession.FinishedAt.IsZero() {
 		data.finishedAt = mainSession.FinishedAt
@@ -280,7 +302,18 @@ func handleProjectProcessTerminal(
 	ctx context.Context, reconciler *ProjectProcessReconciler, resource *apiv2.ProjectProcess,
 	_ projectState, data *projectProcessData, log logr.Logger,
 ) objectChange {
-	return reconciler.syncProjectEndpoints(ctx, resource, data, log)
+	change := reconciler.syncProjectEndpoints(ctx, resource, data, log)
+	// A run that ended keeps its idle debug adapters until stop is requested, and keeps its outcome while they stop;
+	// unconfirmed adapter cleanup is appended to the outcome message.
+	sessionsActive := projectDebugSessionsActive(&resource.Status.ProjectCommonStatus)
+	if _, _, trackErr := reconciler.trackProjectAdapters(ctx, resource, data, resource.Spec.Stop && !sessionsActive, log); trackErr != nil {
+		log.Error(trackErr, "Failed to track debug adapter processes")
+		change |= additionalReconciliationNeeded
+	}
+	if resource.Spec.Stop && sessionsActive {
+		change |= additionalReconciliationNeeded
+	}
+	return change
 }
 
 func handleInvalidProjectProcessState(
@@ -315,11 +348,16 @@ func (r *ProjectProcessReconciler) handleDeletionRequest(
 	if endpointDeleteErr != nil {
 		log.Error(endpointDeleteErr, "Failed to delete ProjectProcess endpoints")
 	}
-	if projectDebugSessionsActive(&resource.Status.ProjectCommonStatus) {
+	sessionsActive := projectDebugSessionsActive(&resource.Status.ProjectCommonStatus)
+	adaptersStopped, _, trackErr := r.trackProjectAdapters(ctx, resource, data, !sessionsActive, log)
+	if trackErr != nil {
+		log.Error(trackErr, "Failed to stop debug adapter processes")
+	}
+	if sessionsActive {
 		return additionalReconciliationNeeded, delay
 	}
 	_ = observeProjectProcesses(r.processExecutor, &resource.Status.ProjectCommonStatus, data, log)
-	if !endpointsDeleted || endpointDeleteErr != nil {
+	if !adaptersStopped || trackErr != nil || !endpointsDeleted || endpointDeleteErr != nil {
 		return additionalReconciliationNeeded, delay
 	}
 	r.discardProjectData(resource.NamespacedName())
@@ -340,12 +378,15 @@ func (r *ProjectProcessReconciler) discardProjectData(name types.NamespacedName)
 type projectProcessData struct {
 	projectData
 	processes map[process.ProcessHandle]apiv2.ProjectDebugProcessObservation
+	// adapters records, by debug execution ID, the PhysicalProcesses that track registered host debug adapters.
+	adapters map[string]projectAdapterTracker
 }
 
 func (data *projectProcessData) Clone() *projectProcessData {
 	cloned := *data
 	cloned.projectData = data.cloneProjectData()
 	cloned.processes = maps.Clone(data.processes)
+	cloned.adapters = maps.Clone(data.adapters)
 	return &cloned
 }
 
@@ -363,6 +404,8 @@ func (data *projectProcessData) portData(resource *apiv2.ProjectProcess) []logic
 
 func (data *projectProcessData) applyTo(resource *apiv2.ProjectProcess) (objectChange, AdditionalReconciliationDelay, bool) {
 	change := projectProcessObservations(&resource.Status.ProjectCommonStatus, data.processes)
-	commonChange, delay, valid := data.applyCommonTo(resource, projectProcessPortRequests(resource))
+	projected := data.projectData
+	projected.message = data.withAdapterWarnings(data.message)
+	commonChange, delay, valid := projected.applyCommonTo(resource, projectProcessPortRequests(resource))
 	return change | commonChange, delay, valid
 }
