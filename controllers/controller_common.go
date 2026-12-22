@@ -21,6 +21,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	apiruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	apivalidation "k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -31,6 +32,7 @@ import (
 	apiv1 "github.com/microsoft/dcp/api/v1"
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/pkg/commonapi"
+	"github.com/microsoft/dcp/pkg/logger"
 	"github.com/microsoft/dcp/pkg/maps"
 	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
@@ -39,6 +41,32 @@ import (
 
 type objectChange int
 
+func withOwnerResourceLog(log logr.Logger, child ctrl_client.Object, scheme *apiruntime.Scheme) logr.Logger {
+	owner := metav1.GetControllerOf(child)
+	if owner == nil || owner.UID == "" {
+		return log
+	}
+	object, creationErr := scheme.New(schema.FromAPIVersionAndKind(owner.APIVersion, owner.Kind))
+	if creationErr != nil {
+		log.Error(creationErr, "Failed to resolve controller owner type for system diagnostics")
+		return log
+	}
+	resource, supportsLogs := object.(interface {
+		metav1.Object
+		GetResourceId() string
+	})
+	if !supportsLogs {
+		return log
+	}
+	resource.SetUID(owner.UID)
+	forwarded, forwardErr := logger.WithAdditionalResourceStream(log, resource.GetResourceId())
+	if forwardErr != nil {
+		log.Error(forwardErr, "Failed to attach logical owner system log stream")
+		return log
+	}
+	return forwarded
+}
+
 const (
 	noChange                       objectChange = 0
 	statusChanged                  objectChange = 0x1
@@ -46,10 +74,11 @@ const (
 	specChanged                    objectChange = 0x4
 	additionalReconciliationNeeded objectChange = 0x8
 
-	conflictRequeueDelay              = 100 * time.Millisecond
-	reconciliationDebounceDelay       = 500 * time.Millisecond
-	reconciliationMaxDelay            = 5 * time.Second
-	resourceLeaseRevalidationInterval = 30 * time.Second
+	conflictRequeueDelay                  = 100 * time.Millisecond
+	reconciliationDebounceDelay           = 500 * time.Millisecond
+	reconciliationMaxDelay                = 5 * time.Second
+	resourceLeaseRevalidationInterval     = 30 * time.Second
+	defaultManagerGracefulShutdownTimeout = 45 * time.Second
 
 	PersistentLabel              = "com.microsoft.developer.usvc-dev.persistent"
 	CreatorProcessIdLabel        = "com.microsoft.developer.usvc-dev.creatorProcessId"
@@ -114,6 +143,16 @@ const (
 type durationAndJitter struct {
 	time.Duration
 	Jitter time.Duration
+}
+
+// ReconciliationTiming specifies fixed scheduling intervals without jitter.
+// Configure it before starting a reconciler; omitted configuration preserves production timing.
+type ReconciliationTiming struct {
+	StandardDelay    time.Duration
+	RetryDelay       time.Duration
+	MonitoringDelay  time.Duration
+	DebounceDelay    time.Duration
+	MaxDebounceDelay time.Duration
 }
 
 var (
@@ -309,14 +348,18 @@ func GetShortId(id string) string {
 type ControllerContextOption string
 
 func NewControllerManagerOptions(lifetimeCtx context.Context, scheme *apiruntime.Scheme, log logr.Logger) ctrl.Options {
+	gracefulShutdownTimeout := defaultManagerGracefulShutdownTimeout
 	return ctrl.Options{
-		Scheme:         scheme,
-		LeaderElection: false,
+		Scheme:                  scheme,
+		LeaderElection:          false,
+		GracefulShutdownTimeout: &gracefulShutdownTimeout,
 		Metrics: metricsserver.Options{
 			BindAddress: "0",
 		},
-		Logger:      log.WithName("ControllerManager"),
-		BaseContext: func() context.Context { return lifetimeCtx },
+		Logger: log.WithName("ControllerManager"),
+		// Runnable cancellation belongs to the manager; inheriting parent cancellation
+		// here would bypass StartControllerManager's cache-startup barrier.
+		BaseContext: func() context.Context { return context.WithoutCancel(lifetimeCtx) },
 		Controller: ctrl_config.Controller{
 			MaxConcurrentReconciles: MaxConcurrentReconciles,
 		},
@@ -423,6 +466,14 @@ func setValue[T comparable](target *T, value T) objectChange {
 		return noChange
 	}
 	*target = value
+	return statusChanged
+}
+
+func setExitCode(target **int32, value *int32) objectChange {
+	if int32PointersEqual(*target, value) {
+		return noChange
+	}
+	*target = cloneInt32Pointer(value)
 	return statusChanged
 }
 

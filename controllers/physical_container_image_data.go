@@ -7,6 +7,7 @@ package controllers
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"time"
 
@@ -21,7 +22,8 @@ type physicalContainerImageDataStateKey string
 type physicalContainerImageState int
 
 const (
-	physicalContainerImageStateBuild physicalContainerImageState = iota + 1
+	physicalContainerImageStateAcquisitionCancelled physicalContainerImageState = iota + 1
+	physicalContainerImageStateBuild
 	physicalContainerImageStateBuildFailed
 	physicalContainerImageStateBuildResultMissing
 	physicalContainerImageStateBuilt
@@ -37,6 +39,45 @@ const (
 	physicalContainerImageStateUnavailable
 )
 
+func (state physicalContainerImageState) String() string {
+	switch state {
+	case 0:
+		return "Unset"
+	case physicalContainerImageStateAcquisitionCancelled:
+		return "AcquisitionCancelled"
+	case physicalContainerImageStateBuild:
+		return "Build"
+	case physicalContainerImageStateBuildFailed:
+		return "BuildFailed"
+	case physicalContainerImageStateBuildResultMissing:
+		return "BuildResultMissing"
+	case physicalContainerImageStateBuilt:
+		return "Built"
+	case physicalContainerImageStateInspectFailed:
+		return "InspectFailed"
+	case physicalContainerImageStateInvalid:
+		return "Invalid"
+	case physicalContainerImageStateMissing:
+		return "Missing"
+	case physicalContainerImageStatePull:
+		return "Pull"
+	case physicalContainerImageStatePullFailed:
+		return "PullFailed"
+	case physicalContainerImageStatePullRetry:
+		return "PullRetry"
+	case physicalContainerImageStatePulled:
+		return "Pulled"
+	case physicalContainerImageStateReady:
+		return "Ready"
+	case physicalContainerImageStateResolve:
+		return "Resolve"
+	case physicalContainerImageStateUnavailable:
+		return "Unavailable"
+	default:
+		return fmt.Sprintf("physicalContainerImageState(%d)", int(state))
+	}
+}
+
 type physicalContainerImageOperation struct {
 	cancel context.CancelFunc
 }
@@ -44,7 +85,6 @@ type physicalContainerImageOperation struct {
 type physicalContainerImageData struct {
 	state                   physicalContainerImageState
 	workInProgress          bool
-	image                   string
 	imageID                 string
 	imageIDVerified         bool
 	digest                  string
@@ -64,7 +104,6 @@ func (data *physicalContainerImageData) Clone() *physicalContainerImageData {
 	return &physicalContainerImageData{
 		state:                   data.state,
 		workInProgress:          data.workInProgress,
-		image:                   data.image,
 		imageID:                 data.imageID,
 		imageIDVerified:         data.imageIDVerified,
 		digest:                  data.digest,
@@ -117,10 +156,6 @@ func (data *physicalContainerImageData) UpdateFrom(other *physicalContainerImage
 		data.tags = slices.Clone(other.tags)
 		updated = true
 	}
-	if data.image != other.image {
-		data.image = other.image
-		updated = true
-	}
 	if data.failureMessage != other.failureMessage {
 		data.failureMessage = other.failureMessage
 		updated = true
@@ -135,6 +170,15 @@ func (data *physicalContainerImageData) UpdateFrom(other *physicalContainerImage
 	}
 
 	return updated
+}
+
+// cancelUnresolvedAcquisition records a terminal outcome for an image deleted before its runtime image ID was resolved,
+// preserving an earlier terminal failure.
+func (data *physicalContainerImageData) cancelUnresolvedAcquisition() {
+	if data.imageIDVerified || physicalContainerImageProjections.projections[data.state].phase == apiv2.PhysicalContainerImagePhaseFailed {
+		return
+	}
+	data.state, data.failureMessage, data.retryAfter = physicalContainerImageStateAcquisitionCancelled, "", time.Time{}
 }
 
 func (data *physicalContainerImageData) operationInProgress() bool {
@@ -177,8 +221,12 @@ func (data *physicalContainerImageData) applyTo(
 		change |= setValue(&image.Status.Digest, "")
 		change |= setPhysicalContainerImageTags(image, nil)
 	}
-	if data.image != "" {
-		change |= setValue(&image.Status.Image, data.image)
+	if data.imageID != "" || data.startupStdout != nil {
+		imageReference := image.Spec.ImageID
+		if image.Spec.Image != nil {
+			imageReference = physicalContainerImageOutputTag(image)
+		}
+		change |= setValue(&image.Status.Image, imageReference)
 	}
 
 	reason := apiv2.ConditionReason("")
@@ -259,6 +307,11 @@ var physicalContainerImageProjections = physicalResourceProjectionTable[physical
 		physicalContainerImageStateBuildResultMissing: {
 			phase: apiv2.PhysicalContainerImagePhaseFailed, conditionStatus: metav1.ConditionFalse,
 			conditionReason: apiv2.PhysicalContainerImageReasonBuildResultMissingImageID,
+		},
+		physicalContainerImageStateAcquisitionCancelled: {
+			phase: apiv2.PhysicalContainerImagePhaseFailed, conditionStatus: metav1.ConditionFalse,
+			conditionReason: apiv2.PhysicalContainerImageReasonAcquisitionCancelled,
+			message:         "Image was deleted before its runtime image ID was resolved.",
 		},
 		physicalContainerImageStateInvalid: {
 			phase: apiv2.PhysicalContainerImagePhaseUnknown, conditionStatus: metav1.ConditionFalse,

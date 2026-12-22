@@ -77,6 +77,13 @@ type ConnManager struct {
 	// ptpP stores PseudoTerminalProcess instance that ConnManager works with.
 	ptpP *concurrency.ValuePromise[*PseudoTerminalProcess]
 
+	// hmp1Server returns the Hmp1Server for the attached process, creating it on first use.
+	// The same server must serve every connection: its PTY reader may still have a read pending
+	// when a viewer disconnects, and only that server delivers the output the read returns.
+	// A new server per connection would leave the previous server's read in place,
+	// and the next PTY output it consumed would never reach any viewer.
+	hmp1Server func() *Hmp1Server
+
 	// Listener for the incoming HMP v1 connections.
 	// Only used when socketMode == SocketModeListen
 	listener *osutil.UnixSocketListener
@@ -190,6 +197,10 @@ func createConnManager(
 		done:        make(chan struct{}),
 	}
 	cm.shutdownOnce = sync.OnceFunc(cm.shutdown)
+	// Connections are served only after a process is attached, so the first call does not block.
+	cm.hmp1Server = sync.OnceValue(func() *Hmp1Server {
+		return NewHmp1Server(cm.ctx, cm.ptpP.Get().PTY)
+	})
 
 	if mode == SocketModeConnect {
 		cm.log.V(1).Info("Terminal connection manager will dial peer", "SocketPath", socketPath)
@@ -416,7 +427,7 @@ func createConnBackoff() backoff.BackOff {
 	)
 }
 
-// serveConnection runs an Hmp1Server Serve loop on the given connection, feeding the
+// serveConnection runs the attached process's Hmp1Server Serve loop on the given connection, feeding the
 // process exit code into the server as soon as it becomes available.
 func (cm *ConnManager) serveConnection(conn net.Conn) {
 	// Buffered so that the feeder goroutine can deposit the exit code
@@ -428,7 +439,7 @@ func (cm *ConnManager) serveConnection(conn net.Conn) {
 
 	// serveConnection will not be called before the PseudoTerminalProcess is available.
 	ptp := cm.ptpP.Get()
-	server := NewHmp1Server(cm.ctx, ptp.PTY)
+	server := cm.hmp1Server()
 
 	wg := sync.WaitGroup{}
 	wg.Add(1)

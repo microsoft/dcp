@@ -30,6 +30,9 @@ const (
 	// Set to true to enable tests that require a real container orchestrator (Docker, Podman, or WSLC).
 	DCP_TEST_ENABLE_TRUE_CONTAINER_ORCHESTRATOR = "DCP_TEST_ENABLE_TRUE_CONTAINER_ORCHESTRATOR"
 
+	// Set to true to enable end-to-end V2 Project debug-adapter tests using Delve.
+	DCP_TEST_ENABLE_DELVE = "DCP_TEST_ENABLE_DELVE"
+
 	// Used by VS Code to disable skipping tests when they are run with the debugger.
 	DCP_TEST_VS_CODE_DEBUGGER = "DCP_TEST_VS_CODE_DEBUGGER"
 )
@@ -62,6 +65,17 @@ func SkipIfTrueContainerOrchestratorNotEnabled(t *testing.T) {
 		return
 	}
 	t.Skipf("Skipping test because %s is not set to 'true'", DCP_TEST_ENABLE_TRUE_CONTAINER_ORCHESTRATOR)
+}
+
+// SkipIfDelveTestingNotEnabled skips the test unless DCP_TEST_ENABLE_DELVE is enabled or the test is running under the VS Code debugger.
+func SkipIfDelveTestingNotEnabled(t *testing.T) {
+	if osutil.EnvVarSwitchEnabled(DCP_TEST_VS_CODE_DEBUGGER) {
+		return
+	}
+	if osutil.EnvVarSwitchEnabled(DCP_TEST_ENABLE_DELVE) {
+		return
+	}
+	t.Skipf("Skipping test because %s is not set to 'true'", DCP_TEST_ENABLE_DELVE)
 }
 
 func GetTestContext(t *testing.T, testTimeout time.Duration) (context.Context, context.CancelFunc) {

@@ -39,6 +39,7 @@ import (
 	"github.com/microsoft/dcp/internal/logs/v2resourcelogs"
 	"github.com/microsoft/dcp/internal/networking"
 	"github.com/microsoft/dcp/internal/notifications"
+	"github.com/microsoft/dcp/internal/projectdebug"
 	"github.com/microsoft/dcp/internal/telemetry/startupspans"
 	"github.com/microsoft/dcp/internal/version"
 	"github.com/microsoft/dcp/pkg/generated/openapi"
@@ -116,7 +117,8 @@ func (s *ApiServer) Name() string {
 }
 
 // Runs the API server. Canceling runCtx starts graceful shutdown and cancels long-running requests.
-// The returned channel closes after finite requests finish or the server shutdown timeout elapses.
+// The returned channel closes after finite requests finish or the server shutdown timeout elapses, and API storage,
+// including debug sessions and their adapters, has been destroyed.
 func (s *ApiServer) Run(runCtx context.Context, runConfig ApiServerRunConfig) (<-chan struct{}, error) {
 	log := s.logger.WithName(s.name)
 
@@ -324,7 +326,7 @@ func configureForLogServing(config *tiltapiserver.Config, log logr.Logger) error
 
 	config.GenericConfig.LongRunningFunc = kubeserverfilters.BasicLongRunningRequestCheck(
 		sets.NewString("watch"),
-		sets.NewString(apiv1.LogSubresourceName),
+		sets.NewString(apiv1.LogSubresourceName, apiv2.DebugSubresourceName),
 	)
 
 	apiv1.ResourceLogStreamers.Store(
@@ -343,6 +345,15 @@ func configureForLogServing(config *tiltapiserver.Config, log logr.Logger) error
 	apiv2.ResourceLogStreamers.Store((&apiv2.LogicalContainer{}).GetGroupVersionResource(), v2ResourceStreamer)
 	apiv2.ResourceLogStreamers.Store((&apiv2.PhysicalContainer{}).GetGroupVersionResource(), v2ResourceStreamer)
 	apiv2.ResourceLogStreamers.Store((&apiv2.PhysicalContainerImage{}).GetGroupVersionResource(), v2ResourceStreamer)
+	apiv2.ResourceLogStreamers.Store((&apiv2.LogicalContainerNetwork{}).GetGroupVersionResource(), v2ResourceStreamer)
+	apiv2.ResourceLogStreamers.Store((&apiv2.LogicalContainerTunnelProxy{}).GetGroupVersionResource(), v2ResourceStreamer)
+	apiv2.ResourceLogStreamers.Store((&apiv2.PhysicalContainerNetwork{}).GetGroupVersionResource(), v2ResourceStreamer)
+	apiv2.ResourceLogStreamers.Store((&apiv2.PhysicalProcess{}).GetGroupVersionResource(), v2ResourceStreamer)
+	apiv2.ResourceLogStreamers.Store((&apiv2.LogicalProcess{}).GetGroupVersionResource(), v2ResourceStreamer)
+	apiv2.ResourceLogStreamers.Store((&apiv2.PhysicalContainerExec{}).GetGroupVersionResource(), v2ResourceStreamer)
+	apiv2.ResourceLogStreamers.Store((&apiv2.LogicalContainerExec{}).GetGroupVersionResource(), v2ResourceStreamer)
+	apiv2.ResourceLogStreamers.Store((&apiv2.ProjectProcess{}).GetGroupVersionResource(), v2ResourceStreamer)
+	apiv2.ResourceLogStreamers.Store((&apiv2.ProjectContainer{}).GetGroupVersionResource(), v2ResourceStreamer)
 
 	return nil
 }
@@ -384,6 +395,9 @@ func addDcpHttpHandlers(
 	namespaceLifecycleGate := newV2NamespaceLifecycleGate()
 	if storageErr := decorateV2NamespaceStorageProviders(config, namespaceLifecycleGate); storageErr != nil {
 		return storageErr
+	}
+	if debugServingErr := projectdebug.Configure(config, ctx, log.WithName("ProjectDebug")); debugServingErr != nil {
+		return debugServingErr
 	}
 	namespaceWatchSource, namespaceWatchSourceErr := newV2NamespaceWatchSource(namespaceWatchClientConfig)
 	if namespaceWatchSourceErr != nil {
@@ -446,7 +460,7 @@ func runServerFromCompletedConfig(
 	}
 
 	stopCh := ctx.Done()
-	stoppedCh, _, err := kubeapiserver.RunServer(&http.Server{
+	httpStoppedCh, _, err := kubeapiserver.RunServer(&http.Server{
 		Addr:           serving.Listener.Addr().String(),
 		Handler:        prepared.Handler,
 		MaxHeaderBytes: 1 << 20,
@@ -458,6 +472,14 @@ func runServerFromCompletedConfig(
 
 	server.GenericAPIServer.RunPostStartHooks(ctx)
 
+	stoppedCh := make(chan struct{})
+	go func() {
+		<-httpStoppedCh
+		// Like GenericAPIServer.RunWithContext, destroy storage after serving stops; hijacked connections such as
+		// debug sessions outlive HTTP shutdown and release their resources only when their storage is destroyed.
+		server.GenericAPIServer.Destroy()
+		close(stoppedCh)
+	}()
 	return stoppedCh, nil
 }
 

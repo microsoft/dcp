@@ -6,12 +6,15 @@
 package controllers
 
 import (
+	"context"
+	"fmt"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
+	"github.com/microsoft/dcp/internal/logs"
 	"github.com/microsoft/dcp/pkg/process"
 )
 
@@ -21,7 +24,6 @@ type physicalProcessState int
 
 const (
 	physicalProcessStateExited physicalProcessState = iota + 1
-	physicalProcessStateInspectFailed
 	physicalProcessStateInvalid
 	physicalProcessStateLaunch
 	physicalProcessStateLaunchFailed
@@ -36,6 +38,45 @@ const (
 	physicalProcessStateStopRetry
 )
 
+func (state physicalProcessState) String() string {
+	switch state {
+	case 0:
+		return "Unset"
+	case physicalProcessStateExited:
+		return "Exited"
+	case physicalProcessStateInvalid:
+		return "Invalid"
+	case physicalProcessStateLaunch:
+		return "Launch"
+	case physicalProcessStateLaunchFailed:
+		return "LaunchFailed"
+	case physicalProcessStateLaunchRetry:
+		return "LaunchRetry"
+	case physicalProcessStateLaunchSkipped:
+		return "LaunchSkipped"
+	case physicalProcessStateMissing:
+		return "Missing"
+	case physicalProcessStateResolve:
+		return "Resolve"
+	case physicalProcessStateResolveFailed:
+		return "ResolveFailed"
+	case physicalProcessStateResolveRetry:
+		return "ResolveRetry"
+	case physicalProcessStateRunning:
+		return "Running"
+	case physicalProcessStateStop:
+		return "Stop"
+	case physicalProcessStateStopRetry:
+		return "StopRetry"
+	default:
+		return fmt.Sprintf("physicalProcessState(%d)", int(state))
+	}
+}
+
+type physicalProcessExitWatch struct {
+	cancel context.CancelFunc
+}
+
 type physicalProcessData struct {
 	resourceUID        types.UID
 	state              physicalProcessState
@@ -47,6 +88,10 @@ type physicalProcessData struct {
 	failureMessage     string
 	cleanupUnconfirmed bool
 	retryAfter         time.Time
+	stdout             *logs.CaptureFile
+	stderr             *logs.CaptureFile
+	outputComplete     bool
+	exitWatch          *physicalProcessExitWatch
 }
 
 func (data *physicalProcessData) Clone() *physicalProcessData {
@@ -61,6 +106,10 @@ func (data *physicalProcessData) Clone() *physicalProcessData {
 		failureMessage:     data.failureMessage,
 		cleanupUnconfirmed: data.cleanupUnconfirmed,
 		retryAfter:         data.retryAfter,
+		stdout:             data.stdout,
+		stderr:             data.stderr,
+		outputComplete:     data.outputComplete,
+		exitWatch:          data.exitWatch,
 	}
 }
 
@@ -78,11 +127,21 @@ func (data *physicalProcessData) UpdateFrom(other *physicalProcessData) bool {
 		data.failureReason != other.failureReason ||
 		data.failureMessage != other.failureMessage ||
 		data.cleanupUnconfirmed != other.cleanupUnconfirmed ||
-		!data.retryAfter.Equal(other.retryAfter)
+		data.stdout != other.stdout || data.stderr != other.stderr ||
+		data.outputComplete != other.outputComplete ||
+		!data.retryAfter.Equal(other.retryAfter) || data.exitWatch != other.exitWatch
 	if updated {
 		*data = *other.Clone()
 	}
 	return updated
+}
+
+func (data *physicalProcessData) logsComplete(physicalProcess *apiv2.PhysicalProcess) bool {
+	return data.outputComplete || data.state == physicalProcessStateLaunchFailed ||
+		data.state == physicalProcessStateResolveFailed || data.state == physicalProcessStateLaunchSkipped ||
+		(data.stdout == nil && ((data.state == physicalProcessStateRunning &&
+			physicalProcess.Spec.StdoutFile == "" && physicalProcess.Spec.StderrFile == "") ||
+			data.state == physicalProcessStateExited || data.state == physicalProcessStateMissing))
 }
 
 func (data *physicalProcessData) operationInProgress() bool {
@@ -93,6 +152,14 @@ func (data *physicalProcessData) applyTo(
 	physicalProcess *apiv2.PhysicalProcess,
 ) (objectChange, AdditionalReconciliationDelay, bool) {
 	change := noChange
+	if data.stdout != nil {
+		change |= setValue(&physicalProcess.Status.StdoutFile, data.stdout.Path)
+		change |= setValue(&physicalProcess.Status.StderrFile, data.stderr.Path)
+	} else {
+		change |= setValue(&physicalProcess.Status.StdoutFile, physicalProcess.Spec.StdoutFile)
+		change |= setValue(&physicalProcess.Status.StderrFile, physicalProcess.Spec.StderrFile)
+	}
+	change |= setValue(&physicalProcess.Status.LogsComplete, data.logsComplete(physicalProcess))
 	if data.handle.Pid > 0 {
 		change |= setPhysicalProcessPID(&physicalProcess.Status.PID, int64(data.handle.Pid))
 		change |= setTimestamp(&physicalProcess.Status.IdentityTimestamp, metav1.NewMicroTime(data.handle.IdentityTime))
@@ -100,7 +167,7 @@ func (data *physicalProcessData) applyTo(
 	if !data.finishedAt.IsZero() {
 		change |= setTimestamp(&physicalProcess.Status.FinishedAt, metav1.NewMicroTime(data.finishedAt))
 	}
-	change |= setPhysicalProcessExitCode(&physicalProcess.Status.ExitCode, data.exitCode)
+	change |= setExitCode(&physicalProcess.Status.ExitCode, data.exitCode)
 
 	stateChange, delay, valid := physicalProcessProjections.applyWithReason(
 		data.state,
@@ -146,11 +213,6 @@ var physicalProcessProjections = physicalResourceProjectionTable[physicalProcess
 			phase: apiv2.PhysicalProcessPhaseExited, conditionStatus: metav1.ConditionFalse,
 			conditionReason: apiv2.PhysicalProcessReasonRuntimeProcessMissing,
 			message:         "Runtime process was not found.",
-		},
-		physicalProcessStateInspectFailed: {
-			phase: apiv2.PhysicalProcessPhaseUnknown, conditionStatus: metav1.ConditionFalse,
-			conditionReason: apiv2.PhysicalProcessReasonRuntimeProcessInspectFailed,
-			requeue:         true, requeueDelay: LongDelay,
 		},
 		physicalProcessStateResolveRetry: {
 			phase: apiv2.PhysicalProcessPhasePending, conditionStatus: metav1.ConditionFalse,
@@ -214,13 +276,5 @@ func setPhysicalProcessPID(target **int64, value int64) objectChange {
 		return noChange
 	}
 	*target = &value
-	return statusChanged
-}
-
-func setPhysicalProcessExitCode(target **int32, value *int32) objectChange {
-	if int32PointersEqual(*target, value) {
-		return noChange
-	}
-	*target = cloneInt32Pointer(value)
 	return statusChanged
 }

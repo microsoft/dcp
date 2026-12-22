@@ -19,7 +19,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +35,7 @@ import (
 	apiv1 "github.com/microsoft/dcp/api/v1"
 	"github.com/microsoft/dcp/internal/apiserver"
 	"github.com/microsoft/dcp/internal/containers"
+	container_flags "github.com/microsoft/dcp/internal/containers/flags"
 	"github.com/microsoft/dcp/internal/containers/runtimes"
 	"github.com/microsoft/dcp/internal/dcpclient"
 	"github.com/microsoft/dcp/internal/dcppaths"
@@ -44,7 +44,6 @@ import (
 	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/kubeconfig"
 	"github.com/microsoft/dcp/pkg/logger"
-	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/randdata"
 	"github.com/microsoft/dcp/pkg/resiliency"
@@ -73,7 +72,8 @@ type ApiServerInfo struct {
 	// Configuration for the client used to connect to the API server.
 	ClientConfig *clientgorest.Config
 
-	// Container orchestrator used by the API server.
+	// Container orchestrator used by the API server. Tests may replace it with a decorator;
+	// Dispose still closes the test container orchestrator created for this API server.
 	ContainerOrchestrator containers.ContainerOrchestrator
 
 	// The process ID for the API server process.
@@ -84,8 +84,8 @@ type ApiServerInfo struct {
 	// Path to the kubeconfig file used to connect to the API server.
 	kubeconfigPath string
 
-	// The execution context and the execution context cancel function for the API server process.
-	dcpCtx context.Context
+	// Test container orchestrator created for this API server, if any.
+	testContainerOrchestrator *TestContainerOrchestrator
 
 	// Lock allowing safe access from multiple goroutines.
 	lock *sync.Mutex
@@ -100,7 +100,8 @@ const (
 
 // ApiServerOptions controls API server test startup and in-process container orchestration.
 type ApiServerOptions struct {
-	Flags                 ApiServerFlag
+	Flags ApiServerFlag
+	// Container orchestrator for in-process controllers. The caller owns it and is responsible for closing it.
 	ContainerOrchestrator containers.ContainerOrchestrator
 }
 
@@ -128,19 +129,22 @@ func StartApiServerWithOptions(
 		ApiServerDisposalComplete: concurrency.NewAutoResetEvent(false),
 	}
 
+	// Detach the API server process and test container orchestrator from testRunCtx cancellation so
+	// controller managers can finish graceful shutdown draining before Dispose stops the API server.
+	detachedCtx := context.WithoutCancel(testRunCtx)
+	pe := process.NewOSExecutor(log)
+
 	cleanup := func() {
 		info.lock.Lock()
 		defer info.lock.Unlock()
 		defer info.ApiServerDisposalComplete.SetAndFreeze()
 
-		if info.ContainerOrchestrator != nil {
-			tco, isTCO := info.ContainerOrchestrator.(*TestContainerOrchestrator)
-			info.ContainerOrchestrator = nil
-			if isTCO {
-				if coCloseErr := tco.Close(); coCloseErr != nil {
-					log.Error(coCloseErr, "Failed to close the test container orchestrator")
-				}
+		info.ContainerOrchestrator = nil
+		if info.testContainerOrchestrator != nil {
+			if coCloseErr := info.testContainerOrchestrator.Close(); coCloseErr != nil {
+				log.Error(coCloseErr, "Failed to close the test container orchestrator")
 			}
+			info.testContainerOrchestrator = nil
 		}
 
 		if info.RestClient != nil {
@@ -156,10 +160,22 @@ func StartApiServerWithOptions(
 				if shutdownRequestErr != nil {
 					log.Error(shutdownRequestErr, "Failed to request API server shutdown")
 				} else {
-					<-info.ApiServerExited.Wait()
+					gracefulExitTimer := time.NewTimer(10 * time.Second)
+					select {
+					case <-info.ApiServerExited.Wait():
+					case <-gracefulExitTimer.C:
+						log.Error(context.DeadlineExceeded, "Timed out waiting for API server process exit after shutdown request; forcing termination")
+					}
+					gracefulExitTimer.Stop()
 				}
 			}
 		}
+
+		// Still dispose pe even after the REST shutdown step above: startup may have failed
+		// after pe.StartProcess but before info.RestClient was initialized, the REST shutdown
+		// request or graceful-exit wait may have failed, and pe may also own container-runtime
+		// CLI subprocesses or executor OS handles that must be released.
+		pe.Dispose()
 
 		logger.ReleaseResourceLogsInFolder(sessionFolder)
 
@@ -172,7 +188,10 @@ func StartApiServerWithOptions(
 		}
 	}
 
-	dcpPath, dcpPathErr := getDcpExecutablePath()
+	info.Dispose = cleanup
+
+	dcppaths.EnableTestPathProbing()
+	dcpPath, dcpPathErr := dcppaths.GetDcpExePath()
 	if dcpPathErr != nil {
 		cleanup()
 		return nil, fmt.Errorf("failed to find the DCP executable: %w", dcpPathErr)
@@ -185,21 +204,12 @@ func StartApiServerWithOptions(
 	}
 	info.kubeconfigPath = filepath.Join(testutil.TestTempDir(), fmt.Sprintf("kubeconfig-test-%s", suffix))
 
-	var dcpCtxCancel context.CancelFunc
-	info.dcpCtx, dcpCtxCancel = context.WithCancel(testRunCtx)
-	info.Dispose = func() {
-		cleanup()
-		dcpCtxCancel()
-	}
-
 	dcpArgs := []string{
 		"start-apiserver",
 		"--server-only",
 		"--kubeconfig", info.kubeconfigPath,
 		"--monitor", strconv.Itoa(os.Getpid()),
 	}
-
-	pe := process.NewOSExecutor(log)
 
 	// From here on we need to do cleanup if something goes wrong.
 
@@ -217,7 +227,7 @@ func StartApiServerWithOptions(
 		co.EnsureBackgroundStatusUpdates(testRunCtx)
 	} else {
 		tco, tcoErr := NewTestContainerOrchestrator(
-			info.dcpCtx,
+			detachedCtx,
 			log.WithName("TestContainerOrchestrator"),
 			TcoOptionEnableSocketListener,
 		)
@@ -226,7 +236,11 @@ func StartApiServerWithOptions(
 			return nil, fmt.Errorf("failed to create test container orchestrator: %w", tcoErr)
 		}
 		info.ContainerOrchestrator = tco
+		info.testContainerOrchestrator = tco
 		dcpArgs = append(dcpArgs, "--test-container-orchestrator-socket", tco.GetSocketFilePath())
+	}
+	if (options.Flags & ApiServerUseTrueContainerOrchestrator) != 0 {
+		dcpArgs = append(dcpArgs, container_flags.GetRuntimeFlag(), info.ContainerOrchestrator.Name())
 	}
 
 	// Do not use exec.CommandContext() because on Unix-like OSes it will kill the process DEAD
@@ -262,7 +276,8 @@ func StartApiServerWithOptions(
 		info.ApiServerExited.SetAndFreeze()
 	})
 
-	apiServerHandle, startWaitForProcessExit, dcpStartErr := pe.StartProcess(testRunCtx, cmd, apiserverExitHandler, process.CreationFlagsNone, nil)
+	// Dispose stops the process if graceful shutdown is not possible or does not complete in time.
+	apiServerHandle, startWaitForProcessExit, dcpStartErr := pe.StartProcess(detachedCtx, cmd, apiserverExitHandler, process.CreationFlagEnsureKillOnDispose, nil)
 	if dcpStartErr != nil {
 		info.ApiServerExited.SetAndFreeze()
 		cleanup()
@@ -274,7 +289,7 @@ func StartApiServerWithOptions(
 	// Using generous timeout because AzDO pipeline machines can be very slow at times.
 	const configCreationTimeout = 70 * time.Second
 	const clientCreationTimeout = 20 * time.Second
-	configCreationCtx, configCreationCancel := context.WithTimeout(info.dcpCtx, configCreationTimeout)
+	configCreationCtx, configCreationCancel := context.WithTimeout(testRunCtx, configCreationTimeout)
 	defer configCreationCancel()
 
 	clientConfig, clientConfigErr := dcpclient.NewConfigFromKubeconfigFile(configCreationCtx, info.kubeconfigPath)
@@ -285,7 +300,7 @@ func StartApiServerWithOptions(
 
 	info.ClientConfig = clientConfig
 
-	clientCreationCtx, clientCreationCancel := context.WithTimeout(info.dcpCtx, clientCreationTimeout)
+	clientCreationCtx, clientCreationCancel := context.WithTimeout(testRunCtx, clientCreationTimeout)
 	defer clientCreationCancel()
 	client, clientErr := dcpclient.NewClientFromConfig(clientCreationCtx, info.ClientConfig)
 	if clientErr != nil {
@@ -306,34 +321,6 @@ func StartApiServerWithOptions(
 	info.RestClient = restClient
 
 	return &info, nil
-}
-
-func getDcpExecutablePath() (string, error) {
-	dcpExeName := "dcp"
-	if runtime.GOOS == "windows" {
-		dcpExeName += ".exe"
-	}
-
-	outputBin, found := os.LookupEnv("OUTPUT_BIN")
-	if found {
-		dcpPath := filepath.Join(outputBin, dcpExeName)
-		file, err := os.Stat(dcpPath)
-		if err != nil {
-			return "", fmt.Errorf("failed to find the DCP executable: %w", err)
-		}
-		if file.IsDir() {
-			return "", fmt.Errorf("the expected path to DCP executable is a directory: %s", dcpPath)
-		}
-		return dcpPath, nil
-	}
-
-	tail := []string{dcppaths.BuildOutputDir, dcpExeName}
-	rootFolder, err := osutil.FindRootFor(osutil.FileTarget, tail...)
-	if err != nil {
-		return "", err
-	}
-
-	return filepath.Join(append([]string{rootFolder}, tail...)...), nil
 }
 
 func addToEnvIfPresent(env []string, vars ...string) []string {
