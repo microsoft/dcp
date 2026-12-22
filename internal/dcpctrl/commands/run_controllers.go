@@ -60,9 +60,11 @@ If --workload-id is set, newly-created persistent Containers, Executables, Conta
 	kubeconfig.EnsureKubeconfigPortFlag(runControllersCmd.Flags())
 
 	container_flags.EnsureRuntimeFlag(runControllersCmd.Flags())
+	container_flags.EnsureTestContainerOrchestratorSocketFlag(runControllersCmd.Flags())
 	cmds.AddWorkloadIDFlag(runControllersCmd)
 
 	cmds.AddMonitorFlags(runControllersCmd)
+	cmds.HandleSigpipeSignals(runControllersCmd)
 	notifications.AddNotificationSocketFlag(runControllersCmd.Flags())
 
 	return runControllersCmd
@@ -152,9 +154,15 @@ func runControllers(log logr.Logger) func(cmd *cobra.Command, _ []string) error 
 
 		processExecutor := process.NewOSExecutor(log)
 		defer processExecutor.Dispose()
-		containerOrchestrator, orchestratorErr := runtimes.FindAvailableContainerRuntime(ctrlCtx, log.WithName("ContainerOrchestrator").WithValues("ContainerRuntime", container_flags.GetRuntimeFlagValue()), processExecutor)
-		if orchestratorErr != nil {
-			return orchestratorErr
+		containerOrchestrator := container_flags.TryGetRemoteContainerOrchestrator(ctrlCtx, log.WithName("RemoteContainerOrchestrator"))
+		if containerOrchestrator != nil {
+			log.V(1).Info("Using the test container orchestrator instead of a container runtime")
+		} else {
+			runtimeOrchestrator, orchestratorErr := runtimes.FindAvailableContainerRuntime(ctrlCtx, log.WithName("ContainerOrchestrator").WithValues("ContainerRuntime", container_flags.GetRuntimeFlagValue()), processExecutor)
+			if orchestratorErr != nil {
+				return orchestratorErr
+			}
+			containerOrchestrator = runtimeOrchestrator
 		}
 		// Start watching the status of the container orchestrator in the background
 		containerOrchestrator.EnsureBackgroundStatusUpdates(ctrlCtx)
@@ -206,6 +214,11 @@ func runControllers(log logr.Logger) func(cmd *cobra.Command, _ []string) error 
 		if err = serviceCtrl.SetupWithManager(mgr, defaultControllerName); err != nil {
 			log.Error(err, "Unable to set up Service controller")
 			return err
+		}
+		logicalServiceCtrl := controllers.NewLogicalServiceReconciler(ctrlCtx, mgr.GetClient(), mgr.GetAPIReader(), log.WithName("LogicalServiceReconciler"), nil)
+		if logicalServiceSetupErr := logicalServiceCtrl.SetupWithManager(mgr, defaultControllerName); logicalServiceSetupErr != nil {
+			log.Error(logicalServiceSetupErr, "Unable to set up LogicalService controller")
+			return logicalServiceSetupErr
 		}
 
 		if err = controllers.SetupEndpointIndexWithManager(mgr); err != nil {
@@ -300,6 +313,22 @@ func runControllers(log logr.Logger) func(cmd *cobra.Command, _ []string) error 
 		if logicalProcessSetupErr := logicalProcessCtrl.SetupWithManager(mgr, defaultControllerName); logicalProcessSetupErr != nil {
 			log.Error(logicalProcessSetupErr, "Unable to set up LogicalProcess controller")
 			return logicalProcessSetupErr
+		}
+
+		projectProcessCtrl := controllers.NewProjectProcessReconciler(
+			ctrlCtx, mgr.GetClient(), mgr.GetAPIReader(), log.WithName("ProjectProcessReconciler"), processExecutor,
+		)
+		if projectProcessSetupErr := projectProcessCtrl.SetupWithManager(mgr, defaultControllerName); projectProcessSetupErr != nil {
+			log.Error(projectProcessSetupErr, "Unable to set up ProjectProcess controller")
+			return projectProcessSetupErr
+		}
+
+		projectContainerCtrl := controllers.NewProjectContainerReconciler(
+			ctrlCtx, mgr.GetClient(), mgr.GetAPIReader(), log.WithName("ProjectContainerReconciler"), containerOrchestrator.Name(),
+		)
+		if projectContainerSetupErr := projectContainerCtrl.SetupWithManager(mgr, defaultControllerName); projectContainerSetupErr != nil {
+			log.Error(projectContainerSetupErr, "Unable to set up ProjectContainer controller")
+			return projectContainerSetupErr
 		}
 
 		physicalContainerImageCtrl := controllers.NewPhysicalContainerImageReconciler(
@@ -444,6 +473,14 @@ func runControllers(log logr.Logger) func(cmd *cobra.Command, _ []string) error 
 			return err
 		}
 
+		logicalTunnelProxyCtrl := controllers.NewLogicalContainerTunnelProxyReconciler(
+			ctrlCtx, mgr.GetClient(), mgr.GetAPIReader(), log.WithName("LogicalContainerTunnelProxyReconciler"),
+			controllers.LogicalContainerTunnelProxyReconcilerConfig{ProcessExecutor: processExecutor},
+		)
+		if logicalTunnelSetupErr := logicalTunnelProxyCtrl.SetupWithManager(mgr, defaultControllerName); logicalTunnelSetupErr != nil {
+			return fmt.Errorf("set up LogicalContainerTunnelProxy controller: %w", logicalTunnelSetupErr)
+		}
+
 		mgrRunResultCh := make(chan error, 1)
 
 		// Run the controller manager in a separate goroutine to ensure that the process running controllers
@@ -468,7 +505,7 @@ func runControllers(log logr.Logger) func(cmd *cobra.Command, _ []string) error 
 				close(mgrRunResultCh)
 			}()
 
-			mgrRunErr = mgr.Start(ctrlCtx)
+			mgrRunErr = controllers.StartControllerManager(ctrlCtx, mgr)
 		}()
 
 		<-ctrlCtx.Done()

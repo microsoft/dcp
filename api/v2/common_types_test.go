@@ -7,15 +7,114 @@ package v2
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	apiserver_resource "github.com/tilt-dev/tilt-apiserver/pkg/server/builder/resource"
+	apiserver_resourcestrategy "github.com/tilt-dev/tilt-apiserver/pkg/server/builder/resource/resourcestrategy"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	"github.com/microsoft/dcp/pkg/commonapi"
 )
+
+// Verifies that every persisted V2 resource provides both creation and update validation hooks.
+func TestPersistentResourcesValidateCreationAndUpdates(t *testing.T) {
+	t.Parallel()
+	for _, resource := range PersistentTypes {
+		t.Run(resource.GetGroupVersionResource().Resource, func(t *testing.T) {
+			t.Parallel()
+			require.Implements(t, (*apiserver_resourcestrategy.Validater)(nil), resource)
+			require.Implements(t, (*apiserver_resourcestrategy.ValidateUpdater)(nil), resource)
+		})
+	}
+}
+
+// Verifies that every persisted V2 resource starts at generation 1 on create, ignoring client-supplied
+// values, and that resources with a spec keep the stored generation when an update leaves the spec unchanged.
+func TestPersistentResourcesMaintainGeneration(t *testing.T) {
+	t.Parallel()
+	for _, resource := range PersistentTypes {
+		t.Run(resource.GetGroupVersionResource().Resource, func(t *testing.T) {
+			t.Parallel()
+			require.Implements(t, (*apiserver_resourcestrategy.PrepareForCreater)(nil), resource)
+			created := resource.New().(apiserver_resource.Object)
+			created.GetObjectMeta().Generation = 7
+			created.(apiserver_resourcestrategy.PrepareForCreater).PrepareForCreate(context.Background())
+			require.Equal(t, int64(1), created.GetObjectMeta().Generation)
+
+			if !reflect.ValueOf(resource).Elem().FieldByName("Spec").IsValid() {
+				return
+			}
+			require.Implements(t, (*apiserver_resourcestrategy.PrepareForUpdater)(nil), resource)
+			old := resource.New().(apiserver_resource.Object)
+			old.GetObjectMeta().Generation = 3
+			updated := resource.New().(apiserver_resource.Object)
+			updated.GetObjectMeta().Generation = 7
+			updated.(apiserver_resourcestrategy.PrepareForUpdater).PrepareForUpdate(context.Background(), old)
+			require.Equal(t, int64(3), updated.GetObjectMeta().Generation)
+		})
+	}
+}
+
+// Verifies that prepareGenerationForUpdate keeps the stored generation for semantically equal specs,
+// increments it for spec changes, and ignores the generation supplied with the update.
+func TestPrepareGenerationForUpdate(t *testing.T) {
+	t.Parallel()
+	type testSpec struct {
+		Stop bool
+		Args []string
+	}
+	testCases := []struct {
+		name               string
+		spec               testSpec
+		oldSpec            testSpec
+		expectedGeneration int64
+	}{
+		{name: "unchanged spec", spec: testSpec{Args: []string{"a"}}, oldSpec: testSpec{Args: []string{"a"}}, expectedGeneration: 4},
+		{name: "nil and empty slices are equal", spec: testSpec{Args: []string{}}, oldSpec: testSpec{}, expectedGeneration: 4},
+		{name: "changed spec", spec: testSpec{Stop: true}, oldSpec: testSpec{}, expectedGeneration: 5},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			objectMeta := metav1.ObjectMeta{Generation: 42}
+			oldObjectMeta := metav1.ObjectMeta{Generation: 4}
+			prepareGenerationForUpdate(&objectMeta, &oldObjectMeta, &testCase.spec, &testCase.oldSpec)
+			require.Equal(t, testCase.expectedGeneration, objectMeta.Generation)
+		})
+	}
+}
+
+// Verifies that typed condition reasons preserve the status strings consumed by API clients.
+func TestConditionReasonsPreserveStatusValues(t *testing.T) {
+	t.Parallel()
+	for _, testCase := range []struct {
+		reason ConditionReason
+		value  string
+	}{
+		{LogicalContainerReasonStarting, "Starting"},
+		{LogicalContainerReasonStopping, "Stopping"},
+		{LogicalProcessReasonStopped, "Stopped"},
+		{LogicalContainerNetworkReasonReady, "Ready"},
+		{LogicalServiceReasonAllocated, "Allocated"},
+		{LogicalServiceReasonReady, "Ready"},
+		{ContainerExecReasonContainerUnavailable, "ContainerUnavailable"},
+		{ContainerExecReasonStopping, "Stopping"},
+		{LogicalContainerExecReasonMissing, "Missing"},
+		{LogicalContainerExecReasonCompleted, "Completed"},
+		{LogicalProcessReasonFailedToStart, "FailedToStart"},
+		{LogicalContainerNetworkReasonLookupFailed, "LookupFailed"},
+		{PhysicalContainerReasonResolvingRuntimeContainer, "ResolvingRuntimeContainer"},
+	} {
+		t.Run(testCase.value, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, testCase.value, string(testCase.reason))
+		})
+	}
+}
 
 // Verifies that both process APIs accept supported ambient environment behaviors, default to inheritance,
 // and reject unsupported values at the nested behavior field.
@@ -114,6 +213,8 @@ func TestValidateNamespacedResourceMetadata(t *testing.T) {
 	}
 }
 
+// Verifies that ValidateSameNamespaceResourceReference rejects invalid names and namespaces
+// while accepting unqualified names and explicitly qualified same-namespace references.
 func TestValidateSameNamespaceResourceReference(t *testing.T) {
 	testCases := []struct {
 		name          string
@@ -166,7 +267,7 @@ func TestValidateSameNamespaceResourceReference(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			errorList := validateSameNamespaceResourceReference(
+			errorList := ValidateSameNamespaceResourceReference(
 				tc.reference,
 				"test-namespace",
 				field.NewPath("spec", "reference"),

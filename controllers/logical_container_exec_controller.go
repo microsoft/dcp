@@ -7,7 +7,6 @@ package controllers
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"reflect"
 
@@ -40,15 +39,16 @@ type logicalContainerExecDataHandlerFunc = stateInitializerFunc[
 ]
 
 var logicalContainerExecDataHandlers = map[logicalContainerExecState]logicalContainerExecDataHandlerFunc{
-	logicalContainerExecStatePending:       handleLogicalContainerExecPending,
-	logicalContainerExecStateCreating:      handleLogicalContainerExecRuntime,
-	logicalContainerExecStateRunning:       handleLogicalContainerExecRuntime,
-	logicalContainerExecStateExited:        handleLogicalContainerExecRuntime,
-	logicalContainerExecStateRuntimeFailed: handleLogicalContainerExecRuntime,
-	logicalContainerExecStateMissing:       handleLogicalContainerExecTerminal,
-	logicalContainerExecStateFailed:        handleLogicalContainerExecTerminal,
-	logicalContainerExecStateInvalid:       handleLogicalContainerExecTerminal,
-	0:                                      handleInvalidLogicalContainerExecState,
+	logicalContainerExecStatePending:  handleLogicalContainerExecPending,
+	logicalContainerExecStateCreating: handleLogicalContainerExecCreating,
+	logicalContainerExecStateRunning:  handleLogicalContainerExecRunning,
+	logicalContainerExecStateStopping: handleLogicalContainerExecRunning,
+	logicalContainerExecStateUnknown:  handleLogicalContainerExecCreating,
+	logicalContainerExecStateExited:   handleLogicalContainerExecTerminal,
+	logicalContainerExecStateMissing:  handleLogicalContainerExecTerminal,
+	logicalContainerExecStateFailed:   handleLogicalContainerExecTerminal,
+	logicalContainerExecStateInvalid:  handleLogicalContainerExecTerminal,
+	0:                                 handleInvalidLogicalContainerExecState,
 }
 
 // LogicalContainerExecReconciler translates logical target readiness into one physical execution.
@@ -138,6 +138,7 @@ func (r *LogicalContainerExecReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 	patch := ctrl_client.MergeFromWithOptions(resource.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
 	var change objectChange
+
 	delay := StandardDelay
 	if !resource.DeletionTimestamp.IsZero() {
 		change, delay = r.handleLogicalContainerExecDeletion(ctx, &resource, data, log)
@@ -162,13 +163,15 @@ func (r *LogicalContainerExecReconciler) manageLogicalContainerExec(
 		if !ready {
 			change := noChange
 			message := namespaceReadinessMessage(resource.Namespace, reason)
+			phase, publicReason := apiv2.LogicalContainerExecPhasePending, apiv2.LogicalContainerExecReasonStarting
 			if namespaceErr != nil {
+
 				log.Error(namespaceErr, "Failed to get logical execution namespace")
 				message = namespaceErr.Error()
 				change |= additionalReconciliationNeeded
 			}
-			change |= setValue(&resource.Status.Phase, apiv2.ContainerExecPhasePending)
-			change |= setCondition(&resource.Status.Conditions, apiv2.ConditionReady, resource.Generation, metav1.ConditionFalse, reason, message)
+			change |= setValue(&resource.Status.Phase, phase)
+			change |= setCondition(&resource.Status.Conditions, apiv2.ConditionReady, resource.Generation, metav1.ConditionFalse, publicReason, message)
 			return change, StandardDelay
 		}
 		data = &logicalContainerExecData{state: logicalContainerExecStatePending}
@@ -188,9 +191,12 @@ func handleLogicalContainerExecPending(
 	ctx context.Context, reconciler *LogicalContainerExecReconciler, resource *apiv2.LogicalContainerExec,
 	_ logicalContainerExecState, data *logicalContainerExecData, log logr.Logger,
 ) objectChange {
-	data.reconcileErr, data.reason, data.message = nil, "", ""
+	data.reason, data.message = "", ""
 	if data.pendingPhysicalRef == "" {
-		target := reconciler.resolveExecutionTarget(ctx, resource, data, log)
+		target, targetErr := reconciler.resolveExecutionTarget(ctx, resource, data, log)
+		if targetErr != nil {
+			return additionalReconciliationNeeded
+		}
 		if target == nil {
 			return noChange
 		}
@@ -201,43 +207,43 @@ func handleLogicalContainerExecPending(
 
 func (r *LogicalContainerExecReconciler) resolveExecutionTarget(
 	ctx context.Context, resource *apiv2.LogicalContainerExec, data *logicalContainerExecData, log logr.Logger,
-) *apiv2.LogicalContainer {
+) (*apiv2.LogicalContainer, error) {
 	ready, reason, namespaceErr := checkNamespaceReadiness(ctx, r.Client, resource.Namespace)
 	if !ready {
-		data.reason, data.message = reason, namespaceReadinessMessage(resource.Namespace, reason)
+		data.reason, data.message = apiv2.LogicalContainerExecReasonStarting, namespaceReadinessMessage(resource.Namespace, reason)
 		if namespaceErr != nil {
 			log.Error(namespaceErr, "Failed to get logical execution namespace")
-			data.reconcileErr, data.message = namespaceErr, namespaceErr.Error()
+			data.message = namespaceErr.Error()
 		}
-		return nil
+		return nil, namespaceErr
 	}
 	var target apiv2.LogicalContainer
 	getErr := r.Get(ctx, commonapi.AsNamespacedName(resource.Spec.ContainerRef, resource.Namespace), &target)
 	if getErr != nil {
-		data.reason, data.message = "ContainerNotFound", "Waiting for the target LogicalContainer."
+		data.reason, data.message = apiv2.LogicalContainerExecReasonStarting, "Waiting for the target LogicalContainer."
 		if !apierrors.IsNotFound(getErr) {
 			log.Error(getErr, "Failed to get logical execution target")
-			data.reconcileErr, data.reason, data.message = getErr, "ContainerLookupFailed", getErr.Error()
+			data.reason, data.message = apiv2.LogicalContainerExecReasonStarting, getErr.Error()
+			return nil, getErr
 		}
-		return nil
+		return nil, nil
 	}
 	condition := apimeta.FindStatusCondition(target.Status.Conditions, string(apiv2.ConditionReady))
 	if !target.DeletionTimestamp.IsZero() ||
-		(condition != nil && condition.ObservedGeneration == target.Generation &&
-			(target.Status.Phase == apiv2.LogicalContainerPhaseExited || target.Status.Phase == apiv2.LogicalContainerPhaseFailed)) {
-		data.fail("ContainerUnavailable", "The target LogicalContainer has exited, failed, or is being deleted.")
-		return nil
+		target.Status.Phase == apiv2.LogicalContainerPhaseExited || target.Status.Phase == apiv2.LogicalContainerPhaseFailed {
+		data.fail(apiv2.LogicalContainerExecReasonFailedToStart, "The target LogicalContainer has exited, failed, or is being deleted.")
+		return nil, nil
 	}
-	if condition == nil || condition.ObservedGeneration != target.Generation || condition.Status != metav1.ConditionTrue ||
+	if condition == nil || condition.Status != metav1.ConditionTrue ||
 		target.Status.Phase != apiv2.LogicalContainerPhaseRunning || target.Status.PhysicalContainerRef == "" {
-		data.reason, data.message = "ContainerNotReady", "Waiting for current-generation logical container readiness."
-		return nil
+		data.reason, data.message = apiv2.LogicalContainerExecReasonStarting, "Waiting for logical container readiness."
+		return nil, nil
 	}
 	if data.pendingPhysicalRef != "" && data.pendingPhysicalRef != target.Status.PhysicalContainerRef {
-		data.fail("ContainerUnavailable", "The selected logical container backing changed before physical realization.")
-		return nil
+		data.fail(apiv2.LogicalContainerExecReasonFailedToStart, "The logical container's physical container changed before physical realization.")
+		return nil, nil
 	}
-	return &target
+	return &target, nil
 }
 
 func (reconciler *LogicalContainerExecReconciler) ensureLogicalPhysicalContainerExec(
@@ -248,39 +254,60 @@ func (reconciler *LogicalContainerExecReconciler) ensureLogicalPhysicalContainer
 		Spec:       apiv2.PhysicalContainerExecSpec{ContainerRef: data.pendingPhysicalRef, Execution: *resource.Spec.Execution.DeepCopy()},
 	}
 	desiredSpec := physical.Spec
-	observed, getErr := reconciler.getLogicalPhysicalContainerExec(ctx, resource)
+	observed, getErr := reconciler.findPhysicalContainerExec(ctx, resource, data)
 	if apierrors.IsNotFound(getErr) {
-		if reconciler.resolveExecutionTarget(ctx, resource, data, log) == nil {
+		target, targetErr := reconciler.resolveExecutionTarget(ctx, resource, data, log)
+		if targetErr != nil {
+			return additionalReconciliationNeeded
+		}
+		if target == nil {
 			return noChange
 		}
 		physical.Spec = desiredSpec
 		ownerErr := ctrl.SetControllerReference(resource, physical, reconciler.Scheme())
 		if ownerErr != nil {
+
 			log.Error(ownerErr, "Failed to set physical execution owner")
-			data.fail("PhysicalExecutionPreparationFailed", ownerErr.Error())
+			data.fail(apiv2.LogicalContainerExecReasonFailedToStart, ownerErr.Error())
 			return noChange
 		}
-		InitializeLogicalBackingFinalizers(physical, physicalContainerExecFinalizer)
+		AddLogicalPhysicalHoldFinalizer(physical)
+		data.unobservedChildren.recordCreateAttempt(physical)
 		createErr := reconciler.Create(ctx, physical)
+		if physical.UID != "" {
+			data.physicalUID = physical.UID
+		}
 		if createErr != nil {
+			if !apierrors.IsAlreadyExists(createErr) {
+
+				data.message = fmt.Sprintf("Failed to create physical execution: %v", createErr)
+				log.Error(createErr, "Failed to prepare physical container execution")
+				return additionalReconciliationNeeded
+			}
 			confirmErr := reconciler.NoCacheClient.Get(ctx, physical.NamespacedName(), physical)
 			if confirmErr != nil {
-				data.reconcileErr = fmt.Errorf("create physical execution and verify backing: %w", errors.Join(createErr, confirmErr))
-				data.message = data.reconcileErr.Error()
-				log.Error(data.reconcileErr, "Failed to prepare physical container execution")
-				return noChange
+
+				log.Error(confirmErr, "Failed to prepare physical container execution")
+				return additionalReconciliationNeeded
 			}
 		}
 	} else if getErr != nil {
+
 		log.Error(getErr, "Failed to resolve physical execution creation outcome")
-		data.reconcileErr, data.message = getErr, getErr.Error()
-		return noChange
+		if !data.terminal() {
+			data.message = getErr.Error()
+		}
+		return additionalReconciliationNeeded
 	} else {
 		physical = observed
 	}
-	if !metav1.IsControlledBy(physical, resource) || !reflect.DeepEqual(physical.Spec, desiredSpec) ||
-		!hasFinalizer(physical, LogicalBackingFinalizer) {
-		data.fail("PhysicalExecutionChanged", "The backing physical execution has a different owner or configuration.")
+	if identityErr := validatePhysicalResourceIdentity(resource, physical, data.physicalUID); identityErr != nil {
+
+		data.failMissing(identityErr.Error())
+		return noChange
+	}
+	if !reflect.DeepEqual(physical.Spec, desiredSpec) {
+		data.failMissing("The physical execution has a different configuration.")
 		return noChange
 	}
 	data.physicalUID, data.pendingPhysicalRef = physical.UID, ""
@@ -289,60 +316,52 @@ func (reconciler *LogicalContainerExecReconciler) ensureLogicalPhysicalContainer
 	return additionalReconciliationNeeded
 }
 
-func handleLogicalContainerExecRuntime(
+func handleLogicalContainerExecCreating(
 	ctx context.Context, reconciler *LogicalContainerExecReconciler, resource *apiv2.LogicalContainerExec,
 	_ logicalContainerExecState, data *logicalContainerExecData, log logr.Logger,
 ) objectChange {
-	data.reconcileErr = nil
-	physical, getErr := reconciler.getLogicalPhysicalContainerExec(ctx, resource)
-	if getErr != nil && !apierrors.IsNotFound(getErr) {
+
+	physical, getErr := reconciler.findPhysicalContainerExec(ctx, resource, data)
+	if getErr != nil {
+
 		log.Error(getErr, "Failed to observe physical execution")
-		data.reconcileErr, data.reason, data.message = getErr, "PhysicalExecutionLookupFailed", getErr.Error()
-		return noChange
+		return additionalReconciliationNeeded
 	}
-	if getErr != nil || physical.UID != data.physicalUID || !metav1.IsControlledBy(physical, resource) ||
-		!hasFinalizer(physical, LogicalBackingFinalizer) {
-		data.state, data.reason = logicalContainerExecStateMissing, "PhysicalExecutionChanged"
-		data.message = "The backing physical execution is missing or its identity changed."
-		return noChange
+	change, observedState := applyLogicalContainerExecPhysicalStatus(resource, physical)
+	if observedState == logicalContainerExecStateInvalid {
+		return change | handleInvalidLogicalContainerExecState(ctx, reconciler, resource, observedState, data, log)
 	}
-	change := setValue(&resource.Status.ContainerID, physical.Status.ContainerID)
-	change |= setTimestamp(&resource.Status.StartedAt, physical.Status.StartedAt)
-	change |= setTimestamp(&resource.Status.FinishedAt, physical.Status.FinishedAt)
-	change |= setExitCode(&resource.Status.ExitCode, physical.Status.ExitCode)
-	source := physical.GetLogSource()
-	if !reflect.DeepEqual(resource.Status.RuntimeLogs, source) {
-		resource.Status.RuntimeLogs = source
-		change |= statusChanged
-	}
-	condition := apimeta.FindStatusCondition(physical.Status.Conditions, string(apiv2.ConditionReady))
-	data.state, data.reason, data.message = logicalContainerExecStateCreating, "PhysicalExecutionNotReady", "Waiting for current physical execution state."
-	if condition == nil || condition.ObservedGeneration != physical.Generation ||
-		(!physical.DeletionTimestamp.IsZero() && hasFinalizer(physical, physicalContainerExecFinalizer)) {
-		if !physical.DeletionTimestamp.IsZero() {
-			return change | additionalReconciliationNeeded
-		}
-		return change
-	}
-	data.reason, data.message = apiv2.ConditionReason(condition.Reason), condition.Message
-	switch physical.Status.Phase {
-	case apiv2.ContainerExecPhaseRunning:
-		if condition.Status == metav1.ConditionTrue {
-			data.state = logicalContainerExecStateRunning
-		}
-	case apiv2.ContainerExecPhaseExited:
-		data.state = logicalContainerExecStateExited
-	case apiv2.ContainerExecPhaseFailed:
-		data.state = logicalContainerExecStateRuntimeFailed
-	case apiv2.ContainerExecPhasePending, "":
-	default:
-		return change | handleInvalidLogicalContainerExecState(ctx, reconciler, resource, data.state, data, log)
+	data.updateLifecycleFromPhysicalContainerExec(physical, observedState)
+	if data.state != logicalContainerExecStateCreating {
+		change |= additionalReconciliationNeeded
 	}
 	return change
 }
 
-func (r *LogicalContainerExecReconciler) getLogicalPhysicalContainerExec(
-	ctx context.Context, resource *apiv2.LogicalContainerExec,
+func handleLogicalContainerExecRunning(
+	ctx context.Context, reconciler *LogicalContainerExecReconciler, resource *apiv2.LogicalContainerExec,
+	_ logicalContainerExecState, data *logicalContainerExecData, log logr.Logger,
+) objectChange {
+
+	physical, getErr := reconciler.findPhysicalContainerExec(ctx, resource, data)
+	if getErr != nil {
+
+		log.Error(getErr, "Failed to get running physical execution")
+		return additionalReconciliationNeeded
+	}
+	change, observedState := applyLogicalContainerExecPhysicalStatus(resource, physical)
+	if observedState == logicalContainerExecStateInvalid {
+		return change | handleInvalidLogicalContainerExecState(ctx, reconciler, resource, observedState, data, log)
+	}
+	if observedState != logicalContainerExecStateRunning {
+		data.updateLifecycleFromPhysicalContainerExec(physical, observedState)
+		change |= additionalReconciliationNeeded
+	}
+	return change
+}
+
+func (r *LogicalContainerExecReconciler) findPhysicalContainerExec(
+	ctx context.Context, resource *apiv2.LogicalContainerExec, data *logicalContainerExecData,
 ) (*apiv2.PhysicalContainerExec, error) {
 	var children apiv2.PhysicalContainerExecList
 	listErr := r.List(ctx, &children, ctrl_client.InNamespace(resource.Namespace),
@@ -354,13 +373,31 @@ func (r *LogicalContainerExecReconciler) getLogicalPhysicalContainerExec(
 	for i := range children.Items {
 		child := &children.Items[i]
 		if child.Name == name && metav1.IsControlledBy(child, resource) {
+			data.unobservedChildren.observeCached(child)
+			if (data.physicalUID != "" && child.UID != data.physicalUID) || !hasFinalizer(child, LogicalPhysicalHoldFinalizer) {
+				identityErr := fmt.Errorf("physical execution %q UID or logical hold changed", child.NamespacedName())
+				data.failMissing(identityErr.Error())
+				data.state = logicalContainerExecStateMissing
+				return nil, identityErr
+			}
 			return child, nil
 		}
 	}
 	physical := &apiv2.PhysicalContainerExec{}
 	getErr := r.NoCacheClient.Get(ctx, types.NamespacedName{Namespace: resource.Namespace, Name: name}, physical)
 	if getErr != nil {
+		if apierrors.IsNotFound(getErr) && data.physicalUID != "" {
+			data.failMissing("The physical execution no longer exists.")
+			data.state = logicalContainerExecStateMissing
+		}
 		return nil, getErr
+	}
+	if !metav1.IsControlledBy(physical, resource) || (data.physicalUID != "" && physical.UID != data.physicalUID) ||
+		!hasFinalizer(physical, LogicalPhysicalHoldFinalizer) {
+		identityErr := fmt.Errorf("physical execution %q has a different identity, owner, or logical hold", physical.NamespacedName())
+		data.failMissing(identityErr.Error())
+		data.state = logicalContainerExecStateMissing
+		return nil, identityErr
 	}
 	return physical, nil
 }
@@ -370,9 +407,11 @@ func (r *LogicalContainerExecReconciler) handleLogicalContainerExecDeletion(
 ) (change objectChange, delay AdditionalReconciliationDelay) {
 	delay = StandardDelay
 	if data == nil {
-		data = &logicalContainerExecData{state: logicalContainerExecStateDelete}
+		data = &logicalContainerExecData{state: logicalContainerExecStatePending}
+		data.unobservedChildren.recordCreateAttempt(&apiv2.PhysicalContainerExec{ObjectMeta: metav1.ObjectMeta{Name: "logical-" + string(resource.UID)}})
 		r.executions.Store(resource.NamespacedName(), resource.UID, data.Clone())
 	}
+
 	defer func() {
 		if data != nil {
 			_ = r.executions.Update(resource.NamespacedName(), resource.UID, data)
@@ -384,16 +423,16 @@ func (r *LogicalContainerExecReconciler) handleLogicalContainerExecDeletion(
 			}
 		}
 	}()
-	data.state, data.reason, data.message, data.reconcileErr = logicalContainerExecStateDelete, "", "", nil
 	var children apiv2.PhysicalContainerExecList
 	listErr := r.List(ctx, &children, ctrl_client.InNamespace(resource.Namespace),
 		ctrl_client.MatchingFields{logicalContainerExecOwnerUIDField: string(resource.UID)})
-	if listErr == nil && len(children.Items) == 0 {
-		listErr = r.NoCacheClient.List(ctx, &children, ctrl_client.InNamespace(resource.Namespace))
+	if listErr == nil {
+		listErr = resolveUnobservedLogicalChildren(ctx, r.NoCacheClient, resource, data.unobservedChildren, &children.Items)
 	}
 	if listErr != nil {
+
 		log.Error(listErr, "Failed to list physical executions before deletion")
-		data.reconcileErr, data.message = listErr, listErr.Error()
+
 		return additionalReconciliationNeeded, delay
 	}
 	waiting := false
@@ -405,23 +444,36 @@ func (r *LogicalContainerExecReconciler) handleLogicalContainerExecDeletion(
 		if data.physicalUID == "" && physical.Name == "logical-"+string(resource.UID) {
 			data.physicalUID = physical.UID
 		}
+		if physical.UID == data.physicalUID {
+			if !data.failureTime.IsZero() {
+				physical.Status.FinishedAt = data.failureTime
+			}
+			physicalChange, observedState := applyLogicalContainerExecPhysicalStatus(resource, physical)
+			change |= physicalChange
+			if !data.terminal() {
+				data.updateLifecycleFromPhysicalContainerExec(physical, observedState)
+				if !physical.DeletionTimestamp.IsZero() && observedState == logicalContainerExecStateExited {
+					data.reason = apiv2.LogicalContainerExecReasonStopped
+				}
+			}
+		}
 		waiting = true
 		if physical.DeletionTimestamp.IsZero() {
 			uid := physical.UID
 			deleteErr := r.Delete(ctx, physical, ctrl_client.Preconditions{UID: &uid})
 			if deleteErr != nil && !apierrors.IsNotFound(deleteErr) {
 				log.Error(deleteErr, "Failed to delete physical execution")
-				data.reconcileErr, data.message = deleteErr, deleteErr.Error()
+
 			}
 			continue
 		}
 		if hasFinalizer(physical, physicalContainerExecFinalizer) {
 			continue
 		}
-		releaseErr := ReleaseLogicalBackingFinalizer(ctx, r.Client, physical)
+		releaseErr := ReleaseLogicalPhysicalHoldFinalizer(ctx, r.Client, physical)
 		if releaseErr != nil && !apierrors.IsNotFound(releaseErr) {
-			log.Error(releaseErr, "Failed to release logical execution backing")
-			data.reconcileErr, data.message = releaseErr, releaseErr.Error()
+			log.Error(releaseErr, "Failed to release logical hold on physical execution")
+
 		}
 	}
 	if waiting {
@@ -437,15 +489,32 @@ func (data *logicalContainerExecData) fail(reason apiv2.ConditionReason, message
 		return
 	}
 	data.state, data.reason, data.message = logicalContainerExecStateFailed, reason, message
-	data.reconcileErr = nil
+
 	data.failureTime = metav1.NowMicro()
 }
 
 func handleLogicalContainerExecTerminal(
-	_ context.Context, _ *LogicalContainerExecReconciler, _ *apiv2.LogicalContainerExec,
-	_ logicalContainerExecState, _ *logicalContainerExecData, _ logr.Logger,
+	ctx context.Context, reconciler *LogicalContainerExecReconciler, resource *apiv2.LogicalContainerExec,
+	_ logicalContainerExecState, data *logicalContainerExecData, log logr.Logger,
 ) objectChange {
-	return noChange
+
+	if data.physicalUID == "" || data.state == logicalContainerExecStateMissing {
+		return noChange
+	}
+	lookupData := data.Clone()
+	physical, getErr := reconciler.findPhysicalContainerExec(ctx, resource, lookupData)
+	if getErr != nil {
+		log.Error(getErr, "Failed to refresh terminal physical execution")
+		if lookupData.state == logicalContainerExecStateMissing {
+			return data.applyMissingLogSource(resource)
+		}
+		return noChange
+	}
+	if !data.failureTime.IsZero() {
+		physical.Status.FinishedAt = data.failureTime
+	}
+	change, _ := applyLogicalContainerExecPhysicalStatus(resource, physical)
+	return change
 }
 
 func handleInvalidLogicalContainerExecState(
@@ -454,7 +523,7 @@ func handleInvalidLogicalContainerExecState(
 ) objectChange {
 	stateErr := fmt.Errorf("invalid logical container execution state %v", data.state)
 	log.Error(stateErr, "LogicalContainerExec reached invalid reconciliation state")
-	data.fail(apiv2.PhysicalResourceReasonOperationStateInvalid, stateErr.Error())
+	data.failMissing(stateErr.Error())
 	data.state = logicalContainerExecStateInvalid
 	return noChange
 }

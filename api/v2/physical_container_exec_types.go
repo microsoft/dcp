@@ -93,15 +93,28 @@ func (resource *PhysicalContainerExec) GetLogSource() *LogSource {
 		Available: resource.Status.StdoutFile != "" && resource.Status.StderrFile != "", Complete: resource.Status.LogsComplete}
 }
 
+func (resource *PhysicalContainerExec) GetLogStreams() LogStreams {
+	return capturedLogStreams(resource.GetLogSource())
+}
+
 func (resource *PhysicalContainerExec) Validate(context.Context) field.ErrorList {
 	errorList := ValidateNamespacedResourceMetadata(resource)
 	if commonapi.ResourceCreationProhibited.Load() && resource.DeletionTimestamp.IsZero() {
 		errorList = append(errorList, field.Forbidden(nil, commonapi.ErrResourceCreationProhibited.Error()))
 	}
 	errorList = append(errorList, commonapi.ValidateAnnotationsSize(resource.Annotations, field.NewPath("metadata", "annotations"))...)
-	errorList = append(errorList, validateSameNamespaceResourceReference(resource.Spec.ContainerRef, resource.Namespace, field.NewPath("spec", "containerRef"))...)
+	errorList = append(errorList, ValidateSameNamespaceResourceReference(resource.Spec.ContainerRef, resource.Namespace, field.NewPath("spec", "containerRef"))...)
 	return append(errorList, resource.Spec.Execution.validate(field.NewPath("spec", "execution"))...)
 }
+func (resource *PhysicalContainerExec) PrepareForCreate(_ context.Context) {
+	resource.Generation = 1
+}
+
+func (resource *PhysicalContainerExec) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*PhysicalContainerExec)
+	prepareGenerationForUpdate(&resource.ObjectMeta, &oldResource.ObjectMeta, &resource.Spec, &oldResource.Spec)
+}
+
 func (resource *PhysicalContainerExec) ValidateUpdate(_ context.Context, old runtime.Object) field.ErrorList {
 	if !reflect.DeepEqual(resource.Spec, old.(*PhysicalContainerExec).Spec) {
 		return field.ErrorList{field.Forbidden(field.NewPath("spec"), "spec is immutable")}
@@ -143,6 +156,7 @@ func (list *PhysicalContainerExecList) GetItems() []*PhysicalContainerExec {
 func init() { SchemeBuilder.Register(&PhysicalContainerExec{}, &PhysicalContainerExecList{}) }
 
 var _ apiserver_resource.Object = (*PhysicalContainerExec)(nil)
+var _ LogStreamingResource = (*PhysicalContainerExec)(nil)
 var _ apiserver_resource.ObjectWithStatusSubResource = (*PhysicalContainerExec)(nil)
 var _ apiserver_resource.StatusSubResource = (*PhysicalContainerExecStatus)(nil)
 var _ apiserver_resource.ObjectList = (*PhysicalContainerExecList)(nil)
@@ -150,3 +164,5 @@ var _ commonapi.ListWithObjectItems[PhysicalContainerExec, *PhysicalContainerExe
 var _ apiserver_resourcerest.ShortNamesProvider = (*PhysicalContainerExec)(nil)
 var _ apiserver_resourcestrategy.Validater = (*PhysicalContainerExec)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*PhysicalContainerExec)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*PhysicalContainerExec)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*PhysicalContainerExec)(nil)

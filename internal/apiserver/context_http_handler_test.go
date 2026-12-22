@@ -7,15 +7,18 @@ package apiserver
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/util/sets"
 	apirequest "k8s.io/apiserver/pkg/endpoints/request"
@@ -297,4 +300,83 @@ func newRequestWithApiInfo(t *testing.T, ctx context.Context, method, path strin
 	requestInfo, requestInfoErr := resolver.NewRequestInfo(request)
 	require.NoError(t, requestInfoErr)
 	return request.WithContext(apirequest.WithRequestInfo(request.Context(), requestInfo))
+}
+
+// closedConnectionResponseWriter reports net.ErrClosed for write deadline changes once its connection is closed,
+// as a hijacked connection does after its handler closes it.
+type closedConnectionResponseWriter struct {
+	header      http.Header
+	closed      atomic.Bool
+	deadlineSet chan struct{}
+	setOnce     sync.Once
+}
+
+func (w *closedConnectionResponseWriter) Header() http.Header {
+	return w.header
+}
+
+func (*closedConnectionResponseWriter) Write(payload []byte) (int, error) {
+	return len(payload), nil
+}
+
+func (*closedConnectionResponseWriter) WriteHeader(int) {}
+
+func (w *closedConnectionResponseWriter) SetWriteDeadline(deadline time.Time) error {
+	if w.closed.Load() {
+		return &net.OpError{Op: "set", Net: "tcp", Err: net.ErrClosed}
+	}
+	if !deadline.IsZero() {
+		w.setOnce.Do(func() { close(w.deadlineSet) })
+	}
+	return nil
+}
+
+// Verifies that withLongRunningRequestCancellation does not report an error when a long-running request's connection
+// is already closed while its shutdown write deadline is set or cleared.
+func TestLongRunningRequestShutdownIgnoresClosedConnection(t *testing.T) {
+	t.Parallel()
+	for _, scenario := range []string{"closed-before-shutdown", "closed-before-clear"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := testutil.GetTestContext(t, 0)
+			defer cancel()
+			lifetimeCtx, cancelLifetime := context.WithCancel(ctx)
+			defer cancelLifetime()
+			var errorLogs atomic.Int32
+			log := funcr.New(func(_, args string) {
+				if strings.Contains(args, `"error"=`) {
+					errorLogs.Add(1)
+				}
+			}, funcr.Options{})
+			request := newRequestWithApiInfo(t, ctx, http.MethodGet, "/custom-stream")
+			response := &closedConnectionResponseWriter{header: make(http.Header), deadlineSet: make(chan struct{})}
+			handler := withLongRunningRequestCancellation(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				if scenario == "closed-before-shutdown" {
+					response.closed.Store(true)
+				}
+				<-r.Context().Done()
+				response.closed.Store(true)
+			}), lifetimeCtx, func(*http.Request, *apirequest.RequestInfo) bool { return true }, log)
+
+			handlerDone := make(chan struct{})
+			go func() {
+				defer close(handlerDone)
+				handler.ServeHTTP(response, request)
+			}()
+			cancelLifetime()
+			select {
+			case <-handlerDone:
+			case <-ctx.Done():
+				t.Fatal("long-running request handler did not return after shutdown")
+			}
+			if scenario == "closed-before-clear" {
+				select {
+				case <-response.deadlineSet:
+				default:
+					t.Fatal("shutdown did not bound the open connection's writes")
+				}
+			}
+			require.Zero(t, errorLogs.Load())
+		})
+	}
 }

@@ -18,9 +18,9 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
-	"github.com/microsoft/dcp/controllers"
 	"github.com/microsoft/dcp/internal/dcppaths"
 	internal_testutil "github.com/microsoft/dcp/internal/testutil"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
@@ -53,6 +53,8 @@ func TestV2PhysicalProcessControllerChecksExpectedIdentity(t *testing.T) {
 	require.NoError(t, testProcessExecutor.CheckProcessRunning(handle))
 }
 
+// Verifies that PhysicalProcess launches with the supplied arguments and working directory,
+// preserves ordinary environment values, and excludes internal-prefixed variables.
 func TestV2PhysicalProcessControllerLaunchesProcess(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -68,7 +70,11 @@ func TestV2PhysicalProcessControllerLaunchesProcess(t *testing.T) {
 				Args:               []string{"one", "two"},
 				WorkingDirectory:   "/tmp",
 				AmbientEnvironment: apiv2.AmbientEnvironment{Behavior: apiv2.EnvironmentBehaviorDoNotInherit},
-				Env:                []commonapi.EnvVar{{Name: "TEST_VALUE", Value: "expected"}},
+				Env: []commonapi.EnvVar{
+					{Name: "TEST_VALUE", Value: "expected"},
+					{Name: "DCP_PHYSICAL_PROCESS_INTERNAL", Value: "not for child"},
+					{Name: "DEBUG_SESSION_PHYSICAL_PROCESS_INTERNAL", Value: "not for child"},
+				},
 			},
 		},
 	}
@@ -86,6 +92,7 @@ func TestV2PhysicalProcessControllerLaunchesProcess(t *testing.T) {
 	require.Equal(t, []string{"TEST_VALUE=expected"}, executions[0].Cmd.Env)
 }
 
+// Verifies that PhysicalProcess observes an existing process's identity and preserves the process on deletion.
 func TestV2PhysicalProcessControllerObservesAndPreservesExistingProcess(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -109,6 +116,8 @@ func TestV2PhysicalProcessControllerObservesAndPreservesExistingProcess(t *testi
 	require.NoError(t, testProcessExecutor.CheckProcessRunning(handle), "adopted process must survive deletion of the PhysicalProcess")
 }
 
+// Verifies that PhysicalProcess reports an adopted process's polled exit without an exit code,
+// and its LogicalProcess owner reports Exited/Completed.
 func TestV2PhysicalProcessControllerReportsAdoptedProcessExit(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -117,14 +126,17 @@ func TestV2PhysicalProcessControllerReportsAdoptedProcessExit(t *testing.T) {
 	namespace := createActiveV2Namespace(t, ctx, "v2-pproc-adopted-exit")
 	handle := seedAdoptablePhysicalProcess(t, ctx, "v2-pproc-adopted-exit-command")
 	pid := int64(handle.Pid)
-	physicalProcess := &apiv2.PhysicalProcess{
+	logicalProcess := &apiv2.LogicalProcess{
 		ObjectMeta: metav1.ObjectMeta{Name: "adopted-process", Namespace: namespace.Name},
-		Spec:       apiv2.PhysicalProcessSpec{PID: &pid},
+		Spec: apiv2.LogicalProcessSpec{Mode: apiv2.LogicalProcessModeExisting,
+			PID: &pid, IdentityTimestamp: metav1.NewMicroTime(handle.IdentityTime)},
 	}
-	require.NoError(t, client.Create(ctx, physicalProcess))
-	runningProcess := waitPhysicalProcessPhase(t, ctx, physicalProcess.NamespacedName(), apiv2.PhysicalProcessPhaseRunning)
+	require.NoError(t, client.Create(ctx, logicalProcess))
+	runningLogical := waitLogicalProcessPhase(t, ctx, logicalProcess.NamespacedName(), apiv2.LogicalProcessPhaseRunning)
+	physicalName := types.NamespacedName{Namespace: namespace.Name, Name: runningLogical.Status.PhysicalProcessRef}
+	runningProcess := waitPhysicalProcessPhase(t, ctx, physicalName, apiv2.PhysicalProcessPhaseRunning)
 
-	testProcessExecutor.SimulateProcessExit(t, handle.Pid, 0)
+	testProcessExecutor.SimulateProcessExit(t, handle.Pid, 17)
 	require.NoError(t, retryOnConflict[apiv2.PhysicalProcess](ctx, runningProcess.NamespacedName(), func(ctx context.Context, current *apiv2.PhysicalProcess) error {
 		if current.Annotations == nil {
 			current.Annotations = map[string]string{}
@@ -133,10 +145,18 @@ func TestV2PhysicalProcessControllerReportsAdoptedProcessExit(t *testing.T) {
 		return client.Update(ctx, current)
 	}))
 
-	exitedProcess := waitPhysicalProcessPhase(t, ctx, physicalProcess.NamespacedName(), apiv2.PhysicalProcessPhaseExited)
-	requireReadyCondition(t, exitedProcess.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalProcessReasonRuntimeProcessMissing)
+	exitedProcess := waitPhysicalProcessPhase(t, ctx, physicalName, apiv2.PhysicalProcessPhaseExited)
+	requireReadyCondition(t, exitedProcess.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalProcessReasonRuntimeProcessExited)
+	require.Nil(t, exitedProcess.Status.ExitCode)
+	require.False(t, exitedProcess.Status.FinishedAt.IsZero())
+	completed := waitLogicalProcessPhase(t, ctx, logicalProcess.NamespacedName(), apiv2.LogicalProcessPhaseExited)
+	requireReadyCondition(t, completed.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalProcessReasonCompleted)
+	require.Nil(t, completed.Status.ExitCode)
+	require.Equal(t, pid, *completed.Status.PID)
+	require.Equal(t, exitedProcess.Status.FinishedAt, completed.Status.FinishedAt)
 }
 
+// Verifies that PhysicalProcess reports a missing existing process and can be deleted without identifying it.
 func TestV2PhysicalProcessControllerReportsMissingExistingProcess(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -162,6 +182,7 @@ func TestV2PhysicalProcessControllerReportsMissingExistingProcess(t *testing.T) 
 	ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalProcess](t, ctx, client, exitedProcess)
 }
 
+// Verifies that PhysicalProcess rejects a process already tracked by another resource without disturbing it.
 func TestV2PhysicalProcessControllerRejectsAlreadyTrackedProcess(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -199,6 +220,7 @@ func TestV2PhysicalProcessControllerRejectsAlreadyTrackedProcess(t *testing.T) {
 	require.NoError(t, testProcessExecutor.CheckProcessRunning(handle))
 }
 
+// Verifies that PhysicalProcess stops an adopted process when requested and reports its exit.
 func TestV2PhysicalProcessControllerStopsExistingProcessOnRequest(t *testing.T) {
 	t.Parallel()
 	dcppaths.EnableTestPathProbing()
@@ -239,7 +261,7 @@ func TestV2PhysicalProcessControllerStopsExistingProcessOnRequest(t *testing.T) 
 }
 
 // Verifies that PhysicalProcess completes policy-specific cleanup and publishes its final
-// outcome while a logical hold retains the API object, including monitor-scoped retention.
+// outcome while a test-owned finalizer retains the API object, including monitor-scoped retention.
 func TestV2PhysicalProcessControllerDeletesOrRetainsCreatedProcess(t *testing.T) {
 	t.Parallel()
 	dcppaths.EnableTestPathProbing()
@@ -265,11 +287,12 @@ func TestV2PhysicalProcessControllerDeletesOrRetainsCreatedProcess(t *testing.T)
 			defer cancel()
 
 			namespace := createActiveV2Namespace(t, ctx, "v2-pproc-"+testCase.slug)
+			const observationFinalizer = "tests.dcp.microsoft.com/observe"
 			executablePath := "v2-pproc-" + testCase.slug + "-command"
 			monitorTimestamp := metav1.NewMicroTime(time.Now().Add(-time.Minute))
 			physicalProcess := &apiv2.PhysicalProcess{
 				ObjectMeta: metav1.ObjectMeta{Name: testCase.slug + "-process", Namespace: namespace.Name,
-					Finalizers: []string{controllers.LogicalBackingFinalizer}},
+					Finalizers: []string{observationFinalizer}},
 				Spec: apiv2.PhysicalProcessSpec{
 					Process: &apiv2.PhysicalProcessConfig{
 						ExecutablePath:       executablePath,
@@ -283,7 +306,7 @@ func TestV2PhysicalProcessControllerDeletesOrRetainsCreatedProcess(t *testing.T)
 				physicalProcess.Spec.Process.MonitorTimestamp = metav1.MicroTime{}
 			}
 			require.NoError(t, client.Create(ctx, physicalProcess))
-			removeDependencyHoldOnCleanup(t, ctx, physicalProcess, controllers.LogicalBackingFinalizer)
+			removeDependencyHoldOnCleanup(t, ctx, physicalProcess, observationFinalizer)
 			runningProcess := waitPhysicalProcessPhase(t, ctx, physicalProcess.NamespacedName(), apiv2.PhysicalProcessPhaseRunning)
 			if testCase.customMonitorPID != nil {
 				require.NotNil(t, runningProcess.Spec.Process.MonitorPID)
@@ -312,7 +335,7 @@ func TestV2PhysicalProcessControllerDeletesOrRetainsCreatedProcess(t *testing.T)
 
 			require.NoError(t, client.Delete(ctx, runningProcess))
 			cleaned := waitObjectAssumesState(t, ctx, physicalProcess.NamespacedName(), func(current *apiv2.PhysicalProcess) (bool, error) {
-				return len(current.Finalizers) == 1 && current.Finalizers[0] == controllers.LogicalBackingFinalizer, nil
+				return len(current.Finalizers) == 1 && current.Finalizers[0] == observationFinalizer, nil
 			})
 			if !testCase.retain {
 				require.Equal(t, apiv2.PhysicalProcessPhaseExited, cleaned.Status.Phase)
@@ -324,12 +347,16 @@ func TestV2PhysicalProcessControllerDeletesOrRetainsCreatedProcess(t *testing.T)
 			if testCase.retain {
 				testProcessExecutor.SimulateProcessExit(t, pid, 0)
 			}
-			require.NoError(t, controllers.ReleaseLogicalBackingFinalizer(ctx, client, cleaned))
+			require.NoError(t, retryOnConflict(ctx, cleaned.NamespacedName(), func(updateCtx context.Context, current *apiv2.PhysicalProcess) error {
+				controllerutil.RemoveFinalizer(current, observationFinalizer)
+				return client.Update(updateCtx, current)
+			}))
 			ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalProcess](t, ctx, client, physicalProcess)
 		})
 	}
 }
 
+// Verifies that PhysicalProcess reports a launched process's exit code and completion time.
 func TestV2PhysicalProcessControllerReportsExit(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -349,6 +376,7 @@ func TestV2PhysicalProcessControllerReportsExit(t *testing.T) {
 	requireReadyCondition(t, exitedProcess.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalProcessReasonRuntimeProcessExited)
 }
 
+// Verifies that PhysicalProcess records an immediate process exit without launching a duplicate.
 func TestV2PhysicalProcessControllerReportsExitBeforeRunningStatus(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -378,6 +406,7 @@ func TestV2PhysicalProcessControllerReportsExitBeforeRunningStatus(t *testing.T)
 	require.Len(t, testProcessExecutor.FindAll([]string{executablePath}, "", nil), 1)
 }
 
+// Verifies that PhysicalProcess stops a launched process when requested and reports completion.
 func TestV2PhysicalProcessControllerStopsProcessOnRequest(t *testing.T) {
 	t.Parallel()
 	dcppaths.EnableTestPathProbing()
@@ -411,6 +440,7 @@ func TestV2PhysicalProcessControllerStopsProcessOnRequest(t *testing.T) {
 	}
 }
 
+// Verifies that PhysicalProcess reports an unknown process state and stop-failure diagnostics when stopping fails.
 func TestV2PhysicalProcessControllerReportsStopFailure(t *testing.T) {
 	t.Parallel()
 	dcppaths.EnableTestPathProbing()
@@ -456,6 +486,7 @@ func TestV2PhysicalProcessControllerReportsStopFailure(t *testing.T) {
 	cleanup()
 }
 
+// Verifies that PhysicalProcess created with stop requested reports completion without launching a process.
 func TestV2PhysicalProcessControllerDoesNotLaunchStoppedProcess(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -523,6 +554,7 @@ func TestV2PhysicalProcessControllerPreservesLaunchFailureAfterStopRequest(t *te
 	require.Len(t, testProcessExecutor.FindAll([]string{executablePath}, "", nil), 1)
 }
 
+// Verifies that PhysicalProcess namespace deletion removes the resource and stops its launched process.
 func TestV2PhysicalProcessControllerCleansUpOnNamespaceDeletion(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -541,6 +573,7 @@ func TestV2PhysicalProcessControllerCleansUpOnNamespaceDeletion(t *testing.T) {
 	require.True(t, execution.Finished())
 }
 
+// Verifies that PhysicalProcess waits for namespace admission before launching its process.
 func TestV2PhysicalProcessControllerWaitsForNamespace(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -564,6 +597,7 @@ func TestV2PhysicalProcessControllerWaitsForNamespace(t *testing.T) {
 	require.Len(t, testProcessExecutor.FindAll([]string{executablePath}, "", nil), 1)
 }
 
+// Verifies that PhysicalProcess does not duplicate its launched process after a resource update.
 func TestV2PhysicalProcessControllerDoesNotDuplicateLaunch(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)

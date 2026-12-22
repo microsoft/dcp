@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"time"
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -37,17 +36,17 @@ import (
 const logicalNetworkOwnerUIDField = ".metadata.logicalNetworkOwnerUID"
 
 var (
-	errMultipleLogicalNetworkBackings   = errors.New("multiple owned physical networks")
-	logicalContainerNetworkFinalizer    = fmt.Sprintf("%s/logicalcontainernetwork-reconciler", apiv2.GroupVersion.Group)
-	logicalContainerNetworkDataHandlers = map[logicalContainerNetworkState]logicalContainerNetworkDataHandlerFunc{
-		logicalContainerNetworkStatePending:           handleLogicalContainerNetworkPending,
-		logicalContainerNetworkStatePreparationFailed: handleLogicalContainerNetworkPending,
-		logicalContainerNetworkStateCreating:          handleLogicalContainerNetworkRunning,
-		logicalContainerNetworkStateReady:             handleLogicalContainerNetworkRunning,
-		logicalContainerNetworkStateFailed:            handleLogicalContainerNetworkRunning,
-		logicalContainerNetworkStateUnknown:           handleLogicalContainerNetworkRunning,
-		logicalContainerNetworkStateInvalid:           handleUnknownLogicalContainerNetworkState,
-		0:                                             handleUnknownLogicalContainerNetworkState,
+	errMultipleLogicalNetworkPhysicalResources = errors.New("multiple owned physical networks")
+	logicalContainerNetworkFinalizer           = fmt.Sprintf("%s/logicalcontainernetwork-reconciler", apiv2.GroupVersion.Group)
+	logicalContainerNetworkDataHandlers        = map[logicalContainerNetworkState]logicalContainerNetworkDataHandlerFunc{
+		logicalContainerNetworkStatePending:            handleLogicalContainerNetworkPending,
+		logicalContainerNetworkStateWaitingForExisting: handleLogicalContainerNetworkPending,
+		logicalContainerNetworkStatePreparationFailed:  handleLogicalContainerNetworkTerminal,
+		logicalContainerNetworkStateCreating:           handleLogicalContainerNetworkCreating,
+		logicalContainerNetworkStateReady:              handleLogicalContainerNetworkReady,
+		logicalContainerNetworkStateFailed:             handleLogicalContainerNetworkTerminal,
+		logicalContainerNetworkStateUnknown:            handleLogicalContainerNetworkUnknown,
+		0:                                              handleLogicalContainerNetworkUnknown,
 	}
 )
 
@@ -136,6 +135,7 @@ func (r *LogicalContainerNetworkReconciler) Reconcile(ctx context.Context, req c
 
 	patch := ctrl_client.MergeFromWithOptions(network.DeepCopy(), ctrl_client.MergeFromWithOptimisticLock{})
 	var change objectChange
+
 	delay := StandardDelay
 
 	if !network.DeletionTimestamp.IsZero() {
@@ -158,15 +158,17 @@ func (r *LogicalContainerNetworkReconciler) manageLogicalContainerNetwork(
 		if !namespaceReady {
 			change := noChange
 			phase := apiv2.LogicalContainerNetworkPhasePending
+			reason := apiv2.LogicalContainerNetworkReasonStarting
 			message := namespaceReadinessMessage(network.Namespace, namespaceReason)
 			if namespaceErr != nil {
+
 				log.Error(namespaceErr, "Failed to get namespace", "Namespace", network.Namespace)
-				phase, message = apiv2.LogicalContainerNetworkPhaseUnknown, fmt.Sprintf("Failed to get namespace: %v", namespaceErr)
+				message = fmt.Sprintf("Failed to get namespace: %v", namespaceErr)
 				change |= additionalReconciliationNeeded
 			}
 			change |= setValue(&network.Status.Phase, phase)
 			change |= setCondition(&network.Status.Conditions, apiv2.ConditionReady, network.Generation,
-				metav1.ConditionFalse, namespaceReason, message)
+				metav1.ConditionFalse, reason, message)
 			return change, StandardDelay
 		}
 		data = &logicalContainerNetworkData{state: logicalContainerNetworkStatePending}
@@ -186,37 +188,16 @@ func handleLogicalContainerNetworkPending(
 	ctx context.Context, reconciler *LogicalContainerNetworkReconciler, network *apiv2.LogicalContainerNetwork,
 	_ logicalContainerNetworkState, data *logicalContainerNetworkData, log logr.Logger,
 ) objectChange {
-	if data.state == logicalContainerNetworkStatePreparationFailed {
-		if data.lease != nil {
-			return reconciler.settleLogicalNetworkLease(ctx, network, data, nil, log)
-		}
-		return noChange
-	}
-	if time.Now().Before(data.retryAfter) {
-		return additionalReconciliationNeeded
-	}
-	data.reconcileErr = nil
-	data.reason, data.message, data.retryAfter = "", "", time.Time{}
-	physical, lookupErr := reconciler.findLogicalNetworkBacking(ctx, network, reconciler.Client,
+	data.state = logicalContainerNetworkStatePending
+	data.reason, data.message = "", ""
+	physical, lookupErr := reconciler.findLogicalNetworkPhysical(ctx, network, data, reconciler.Client,
 		ctrl_client.MatchingFields{logicalNetworkOwnerUIDField: string(network.UID)})
 	if lookupErr != nil {
-		log.Error(lookupErr, "Failed to discover backing physical network")
-		data.reason, data.reconcileErr, data.message = "PhysicalNetworkPreparationFailed", lookupErr, lookupErr.Error()
-		if errors.Is(lookupErr, errMultipleLogicalNetworkBackings) {
-			data.state, data.reason, data.reconcileErr = logicalContainerNetworkStateInvalid, "MultiplePhysicalNetworks", nil
-			return noChange
-		}
+
+		log.Error(lookupErr, "Failed to discover physical network")
 		return additionalReconciliationNeeded
 	}
 	if physical != nil {
-		if (data.physicalNetworkUID != "" && physical.UID != data.physicalNetworkUID) ||
-			!hasFinalizer(physical, LogicalBackingFinalizer) {
-			data.state, data.reason = logicalContainerNetworkStateInvalid, "PhysicalNetworkChanged"
-			data.message = "The backing PhysicalContainerNetwork UID or logical hold changed."
-			log.Error(errors.New(data.message), "Logical network backing changed")
-			return noChange
-		}
-		data.physicalNetworkUID = physical.UID
 		if physical.Spec.Network != nil {
 			for _, label := range physical.Spec.Network.Labels {
 				if label.Key == lifecycleKeyLabel {
@@ -231,18 +212,20 @@ func handleLogicalContainerNetworkPending(
 		mode := network.Spec.EffectiveMode()
 		if mode == apiv2.LogicalContainerNetworkModePersistent && data.lease == nil {
 			if reconciler.config.StateStore == nil {
-				data.state, data.reason, data.message = logicalContainerNetworkStatePreparationFailed, "StateStoreNotConfigured", "State store is not configured."
+				data.state, data.reason, data.message = logicalContainerNetworkStatePreparationFailed, apiv2.LogicalContainerNetworkReasonFailedToStart, "State store is not configured."
 				log.Error(errors.New(data.message), "Cannot prepare persistent logical network")
 				return noChange
 			}
 			lease, leaseErr := reconciler.config.StateStore.AcquireResourceLease(ctx, network,
 				reconciler.config.ResourceLeaseOwner, resourceLeaseRevalidationInterval, statestore.ExclusiveResourceLease)
 			if leaseErr != nil {
-				data.reason, data.reconcileErr, data.message = "ResourceLeaseAcquisitionFailed", leaseErr, leaseErr.Error()
-				data.retryAfter = time.Now().Add(delayDurations[LongDelay].Duration)
+
+				data.reason, data.message = apiv2.LogicalContainerNetworkReasonStarting, leaseErr.Error()
 				if errors.Is(leaseErr, statestore.ErrResourceLeaseHeld) {
 					logResourceLeaseHeld(log, leaseErr, network.GetLeaseKey(), "Persistent network creation lease is held, retrying")
-					data.reason = "ResourceLeaseHeld"
+					data.reason = apiv2.LogicalContainerNetworkReasonStarting
+
+					return additionalReconciliationNeeded
 				} else {
 					log.Error(leaseErr, "Failed to acquire persistent logical network lease")
 				}
@@ -261,21 +244,20 @@ func handleLogicalContainerNetworkPending(
 			}
 			if inspectErr != nil && !errors.Is(inspectErr, containers.ErrNotFound) {
 				log.Error(inspectErr, "Failed to inspect logical network by name")
-				data.reason, data.reconcileErr, data.message = "NetworkLookupFailed", inspectErr, inspectErr.Error()
-				data.retryAfter = time.Now().Add(delayDurations[LongDelay].Duration)
+				data.reason, data.message = apiv2.LogicalContainerNetworkReasonStarting, inspectErr.Error()
 				return additionalReconciliationNeeded
 			}
 			if inspectErr == nil {
 				if !isNetworkSafeToReuse {
-					data.reason, data.message = "NetworkHarvestingInProgress", "Waiting for resource harvesting before reusing the container network."
+					data.reason, data.message = apiv2.LogicalContainerNetworkReasonStarting, "Waiting for resource harvesting before reusing the container network."
 					return additionalReconciliationNeeded
 				}
 				inspected = inspection
 			}
 		}
 		if mode == apiv2.LogicalContainerNetworkModeExisting && inspected == nil {
-			data.reason, data.message = "ExistingNetworkNotFound", fmt.Sprintf("Container network %q was not found.", network.Spec.NetworkName)
-			data.retryAfter = time.Now().Add(delayDurations[MonitoringDelay].Duration)
+			data.state = logicalContainerNetworkStateWaitingForExisting
+			data.reason, data.message = apiv2.LogicalContainerNetworkReasonStarting, fmt.Sprintf("Container network %q was not found.", network.Spec.NetworkName)
 			return additionalReconciliationNeeded
 		}
 		lifecycleKey, networkID, managed := "", "", false
@@ -287,8 +269,9 @@ func handleLogicalContainerNetworkPending(
 		if mode != apiv2.LogicalContainerNetworkModeExisting && (inspected == nil || managed) {
 			desiredKey, _, keyErr := network.Spec.GetLifecycleKey()
 			if keyErr != nil {
+
 				log.Error(keyErr, "Failed to calculate logical network lifecycle key")
-				data.state, data.reason, data.message = logicalContainerNetworkStatePreparationFailed, "LifecycleKeyCalculationFailed", keyErr.Error()
+				data.state, data.reason, data.message = logicalContainerNetworkStatePreparationFailed, apiv2.LogicalContainerNetworkReasonFailedToStart, keyErr.Error()
 				return noChange
 			}
 			replaceExisting = inspected != nil && lifecycleKey != desiredKey
@@ -303,8 +286,9 @@ func handleLogicalContainerNetworkPending(
 			if networkName == "" {
 				generatedName, _, nameErr := MakeUniqueName(network.Name)
 				if nameErr != nil {
+
 					log.Error(nameErr, "Failed to generate container network name")
-					data.reason, data.reconcileErr, data.message = "LifecyclePreparationFailed", nameErr, nameErr.Error()
+					data.reason, data.message = apiv2.LogicalContainerNetworkReasonStarting, nameErr.Error()
 					return additionalReconciliationNeeded
 				}
 				networkName = generatedName
@@ -324,23 +308,36 @@ func handleLogicalContainerNetworkPending(
 		if data.lease != nil {
 			verifyErr := reconciler.config.StateStore.VerifyResourceLeaseHeld(ctx, network, reconciler.config.ResourceLeaseOwner)
 			if verifyErr != nil {
+
 				log.Error(verifyErr, "Failed to verify persistent network creation lease")
-				data.state, data.reason, data.message = logicalContainerNetworkStatePreparationFailed, "ResourceLeaseLost", verifyErr.Error()
+				data.state, data.reason, data.message = logicalContainerNetworkStatePreparationFailed, apiv2.LogicalContainerNetworkReasonFailedToStart, verifyErr.Error()
 				return noChange
 			}
 		}
-		created, createErr := reconciler.createLogicalNetworkBacking(ctx, network, spec)
+		created, createErr := reconciler.createPhysicalContainerNetwork(ctx, network, data, spec)
 		if created != nil {
+			if created.Spec.Network != nil {
+				for _, label := range created.Spec.Network.Labels {
+					if label.Key == lifecycleKeyLabel {
+						lifecycleKey = label.Value
+					}
+				}
+			}
 			data.lifecycleKey = lifecycleKey
 			if created.UID != "" {
 				data.physicalNetworkUID = created.UID
 			}
 		}
 		if createErr != nil {
-			log.Error(createErr, "Failed to prepare backing physical network")
-			data.reconcileErr, data.message = createErr, createErr.Error()
-			if errors.Is(createErr, errMultipleLogicalNetworkBackings) {
-				data.state, data.reason, data.reconcileErr = logicalContainerNetworkStateInvalid, "MultiplePhysicalNetworks", nil
+
+			log.Error(createErr, "Failed to prepare PhysicalContainerNetwork")
+			// AlreadyExists here means an invalid existing physical network; valid ones are returned without an error.
+			if apierrors.IsAlreadyExists(createErr) {
+				data.state, data.reason, data.message = logicalContainerNetworkStatePreparationFailed, apiv2.LogicalContainerNetworkReasonFailedToStart, createErr.Error()
+				return noChange
+			}
+			if !data.terminal() {
+				data.message = createErr.Error()
 			}
 			return additionalReconciliationNeeded
 		}
@@ -358,39 +355,52 @@ func handleLogicalContainerNetworkPending(
 	return change
 }
 
-func (r *LogicalContainerNetworkReconciler) createLogicalNetworkBacking(
-	ctx context.Context, network *apiv2.LogicalContainerNetwork, spec apiv2.PhysicalContainerNetworkSpec,
+func (r *LogicalContainerNetworkReconciler) createPhysicalContainerNetwork(
+	ctx context.Context, network *apiv2.LogicalContainerNetwork, data *logicalContainerNetworkData, spec apiv2.PhysicalContainerNetworkSpec,
 ) (*apiv2.PhysicalContainerNetwork, error) {
 	physical := &apiv2.PhysicalContainerNetwork{
 		ObjectMeta: metav1.ObjectMeta{Name: "logical-" + string(network.UID), Namespace: network.Namespace}, Spec: spec,
 	}
-	InitializeLogicalBackingFinalizers(physical, physicalContainerNetworkFinalizer)
+	AddLogicalPhysicalHoldFinalizer(physical)
 	ownerErr := ctrl.SetControllerReference(network, physical, r.Scheme())
 	if ownerErr != nil {
 		return nil, fmt.Errorf("set physical network owner: %w", ownerErr)
 	}
+	data.unobservedChildren.recordCreateAttempt(physical)
 	createErr := r.Create(ctx, physical)
+	if physical.UID != "" {
+		data.physicalNetworkUID = physical.UID
+	}
 	if createErr != nil {
-		existing, lookupErr := r.findLogicalNetworkBacking(ctx, network, r.NoCacheClient)
-		if lookupErr != nil {
-			return physical, fmt.Errorf("create physical network and verify owned resources: %w", errors.Join(createErr, lookupErr))
-		}
-		if existing == nil {
+		if !apierrors.IsAlreadyExists(createErr) {
 			return physical, createErr
 		}
+		existing := &apiv2.PhysicalContainerNetwork{}
+		if lookupErr := r.NoCacheClient.Get(ctx, physical.NamespacedName(), existing); lookupErr != nil {
+			return physical, fmt.Errorf("get existing physical network: %w", lookupErr)
+		}
+		if identityErr := validatePhysicalResourceIdentity(network, existing, data.physicalNetworkUID); identityErr != nil {
+			return nil, fmt.Errorf("%v: %w", identityErr, createErr)
+		}
+		data.physicalNetworkUID = existing.UID
 		return existing, nil
 	}
 	return physical, nil
 }
 
-func (r *LogicalContainerNetworkReconciler) findLogicalNetworkBacking(
-	ctx context.Context, network *apiv2.LogicalContainerNetwork, reader ctrl_client.Reader, options ...ctrl_client.ListOption,
+func (r *LogicalContainerNetworkReconciler) findLogicalNetworkPhysical(
+	ctx context.Context, network *apiv2.LogicalContainerNetwork, data *logicalContainerNetworkData,
+	reader ctrl_client.Reader, options ...ctrl_client.ListOption,
 ) (*apiv2.PhysicalContainerNetwork, error) {
 	var children apiv2.PhysicalContainerNetworkList
 	listOptions := append([]ctrl_client.ListOption{ctrl_client.InNamespace(network.Namespace)}, options...)
 	listErr := reader.List(ctx, &children, listOptions...)
 	if listErr != nil {
-		return nil, fmt.Errorf("list owned physical networks: %w", listErr)
+		lookupErr := fmt.Errorf("list owned physical networks: %w", listErr)
+		return nil, lookupErr
+	}
+	if resolveErr := resolveUnobservedLogicalChildren(ctx, r.NoCacheClient, network, data.unobservedChildren, &children.Items); resolveErr != nil {
+		return nil, resolveErr
 	}
 	var owned *apiv2.PhysicalContainerNetwork
 	for i := range children.Items {
@@ -399,45 +409,111 @@ func (r *LogicalContainerNetworkReconciler) findLogicalNetworkBacking(
 			continue
 		}
 		if owned != nil {
-			return nil, fmt.Errorf("%w: more than one PhysicalContainerNetwork belongs to %q", errMultipleLogicalNetworkBackings, network.NamespacedName())
+			multipleErr := fmt.Errorf("%w: more than one PhysicalContainerNetwork belongs to %q", errMultipleLogicalNetworkPhysicalResources, network.NamespacedName())
+			data.failMissing(multipleErr.Error())
+			return nil, multipleErr
 		}
 		owned = child
+	}
+	if owned != nil {
+		if (data.physicalNetworkUID != "" && owned.UID != data.physicalNetworkUID) || !hasFinalizer(owned, LogicalPhysicalHoldFinalizer) {
+			identityErr := fmt.Errorf("physical network %q UID or logical hold changed", owned.NamespacedName())
+			data.failMissing(identityErr.Error())
+			return nil, identityErr
+		}
+		data.physicalNetworkUID = owned.UID
 	}
 	return owned, nil
 }
 
-func handleLogicalContainerNetworkRunning(
+func handleLogicalContainerNetworkReady(
 	ctx context.Context, reconciler *LogicalContainerNetworkReconciler, network *apiv2.LogicalContainerNetwork,
 	_ logicalContainerNetworkState, data *logicalContainerNetworkData, log logr.Logger,
 ) objectChange {
-	data.reconcileErr = nil
-	physical, lookupErr := reconciler.findLogicalNetworkBacking(ctx, network, reconciler.Client,
+
+	physical, lookupErr := reconciler.findLogicalNetworkPhysical(ctx, network, data, reconciler.Client,
 		ctrl_client.MatchingFields{logicalNetworkOwnerUIDField: string(network.UID)})
 	if lookupErr != nil {
-		log.Error(lookupErr, "Failed to observe backing physical network")
-		data.reason, data.reconcileErr, data.message = "PhysicalNetworkLookupFailed", lookupErr, lookupErr.Error()
-		if errors.Is(lookupErr, errMultipleLogicalNetworkBackings) {
-			data.state, data.reason, data.reconcileErr = logicalContainerNetworkStateInvalid, "MultiplePhysicalNetworks", nil
-			return noChange
-		}
+
+		log.Error(lookupErr, "Failed to observe physical network")
 		return additionalReconciliationNeeded
 	}
 	if physical == nil {
-		data.state, data.reason, data.message = logicalContainerNetworkStateCreating, "", "Waiting to observe the owned PhysicalContainerNetwork."
+		data.failMissing("The PhysicalContainerNetwork is no longer available.")
 		return additionalReconciliationNeeded
 	}
-	if (data.physicalNetworkUID != "" && physical.UID != data.physicalNetworkUID) || !hasFinalizer(physical, LogicalBackingFinalizer) {
-		data.state, data.reason, data.message = logicalContainerNetworkStateInvalid, "PhysicalNetworkChanged", "The backing PhysicalContainerNetwork UID or logical hold changed."
-		log.Error(errors.New(data.message), "Logical network backing changed")
-		if data.lease != nil {
-			return reconciler.settleLogicalNetworkLease(ctx, network, data, nil, log)
-		}
+	change := setValue(&network.Status.PhysicalNetworkRef, physical.Name)
+	change |= applyLogicalContainerNetworkPhysicalDetails(network, &physical.Status)
+	data.updateLifecycleFromPhysicalContainerNetwork(physical)
+	if data.state != logicalContainerNetworkStateReady {
+		return change | additionalReconciliationNeeded
+	}
+	data.reason, data.message = "", ""
+	return change | reconciler.settleLogicalNetworkObservedLease(ctx, network, data, physical, log)
+}
+
+func handleLogicalContainerNetworkCreating(
+	ctx context.Context, reconciler *LogicalContainerNetworkReconciler, network *apiv2.LogicalContainerNetwork,
+	_ logicalContainerNetworkState, data *logicalContainerNetworkData, log logr.Logger,
+) objectChange {
+
+	physical, lookupErr := reconciler.findLogicalNetworkPhysical(ctx, network, data, reconciler.Client,
+		ctrl_client.MatchingFields{logicalNetworkOwnerUIDField: string(network.UID)})
+	if lookupErr != nil {
+
+		log.Error(lookupErr, "Failed to get creating physical network")
+		return additionalReconciliationNeeded
+	}
+	if physical == nil {
+		data.message = "Waiting to observe the owned PhysicalContainerNetwork."
+		return additionalReconciliationNeeded
+	}
+	change := setValue(&network.Status.PhysicalNetworkRef, physical.Name)
+	change |= applyLogicalContainerNetworkPhysicalDetails(network, &physical.Status)
+	data.updateLifecycleFromPhysicalContainerNetwork(physical)
+	change |= reconciler.settleLogicalNetworkObservedLease(ctx, network, data, physical, log)
+	if data.state != logicalContainerNetworkStateCreating {
+		change |= additionalReconciliationNeeded
+	}
+	return change
+}
+
+func handleLogicalContainerNetworkTerminal(
+	ctx context.Context, reconciler *LogicalContainerNetworkReconciler, network *apiv2.LogicalContainerNetwork,
+	_ logicalContainerNetworkState, data *logicalContainerNetworkData, log logr.Logger,
+) objectChange {
+
+	change := noChange
+	if data.lease != nil {
+		data.leaseFailureMessage = ""
+
+		change |= reconciler.settleLogicalNetworkLease(ctx, network, data, nil, log)
+	}
+	if data.physicalNetworkUID == "" {
+		return change
+	}
+	lookupData := data.Clone()
+	physical, lookupErr := reconciler.findLogicalNetworkPhysical(ctx, network, lookupData, reconciler.Client,
+		ctrl_client.MatchingFields{logicalNetworkOwnerUIDField: string(network.UID)})
+	if lookupErr != nil {
+		log.Error(lookupErr, "Failed to get terminal physical network")
+		return change
+	}
+	if physical == nil {
+		return change
+	}
+	return change | applyLogicalContainerNetworkPhysicalDetails(network, &physical.Status)
+}
+
+func (reconciler *LogicalContainerNetworkReconciler) settleLogicalNetworkObservedLease(
+	ctx context.Context, network *apiv2.LogicalContainerNetwork, data *logicalContainerNetworkData,
+	physical *apiv2.PhysicalContainerNetwork, log logr.Logger,
+) objectChange {
+	if data.lease == nil {
 		return noChange
 	}
-	data.physicalNetworkUID = physical.UID
 	ready := apimeta.FindStatusCondition(physical.Status.Conditions, string(apiv2.ConditionReady))
-	change := noChange
-	if data.lease != nil && physical.Status.NetworkID != "" {
+	if physical.Status.NetworkID != "" {
 		var record *statestore.PersistentNetworkRecord
 		if physical.Spec.Network != nil && physical.Status.Phase != apiv2.PhysicalContainerNetworkPhaseFailed &&
 			(ready == nil || ready.Reason != string(apiv2.PhysicalContainerNetworkReasonRuntimeNetworkMissing)) {
@@ -446,30 +522,12 @@ func handleLogicalContainerNetworkRunning(
 				NetworkName: physical.Spec.Network.NetworkName, RuntimeName: reconciler.runtimeName,
 			}
 		}
-		change |= reconciler.settleLogicalNetworkLease(ctx, network, data, record, log)
+		return reconciler.settleLogicalNetworkLease(ctx, network, data, record, log)
 	}
-	data.reason, data.message = "", ""
-	switch physical.Status.Phase {
-	case apiv2.PhysicalContainerNetworkPhaseReady:
-		data.state = logicalContainerNetworkStateReady
-		if ready == nil || ready.Status != metav1.ConditionTrue {
-			data.state = logicalContainerNetworkStateCreating
-		}
-	case apiv2.PhysicalContainerNetworkPhaseFailed:
-		data.state = logicalContainerNetworkStateFailed
-	case apiv2.PhysicalContainerNetworkPhaseUnknown:
-		data.state = logicalContainerNetworkStateUnknown
-	default:
-		data.state = logicalContainerNetworkStateCreating
+	if physical.Status.Phase == apiv2.PhysicalContainerNetworkPhaseFailed {
+		return reconciler.settleLogicalNetworkLease(ctx, network, data, nil, log)
 	}
-	if data.state != logicalContainerNetworkStateReady && ready != nil {
-		data.message = fmt.Sprintf("PhysicalContainerNetwork reports %s: %s", ready.Reason, ready.Message)
-	}
-	if data.lease != nil && data.state == logicalContainerNetworkStateFailed && physical.Status.NetworkID == "" {
-		change |= reconciler.settleLogicalNetworkLease(ctx, network, data, nil, log)
-	}
-	change |= setValue(&network.Status.PhysicalNetworkRef, physical.Name)
-	return change | applyLogicalContainerNetworkPhysicalDetails(network, &physical.Status)
+	return noChange
 }
 
 func applyLogicalContainerNetworkPhysicalDetails(network *apiv2.LogicalContainerNetwork, physical *apiv2.PhysicalContainerNetworkStatus) objectChange {
@@ -493,19 +551,40 @@ func applyLogicalContainerNetworkPhysicalDetails(network *apiv2.LogicalContainer
 	return change
 }
 
-func handleUnknownLogicalContainerNetworkState(
+func handleLogicalContainerNetworkUnknown(
 	ctx context.Context, reconciler *LogicalContainerNetworkReconciler, network *apiv2.LogicalContainerNetwork,
 	state logicalContainerNetworkState, data *logicalContainerNetworkData, log logr.Logger,
 ) objectChange {
-	if state == logicalContainerNetworkStateInvalid {
+
+	if state != logicalContainerNetworkStateUnknown {
+		log.Error(fmt.Errorf("unknown logical network state %v", state), "LogicalContainerNetwork has an invalid reconciliation state")
+		data.failMissing("Logical network reached an invalid reconciliation state.")
+		return additionalReconciliationNeeded
+	}
+	physical, lookupErr := reconciler.findLogicalNetworkPhysical(ctx, network, data, reconciler.Client,
+		ctrl_client.MatchingFields{logicalNetworkOwnerUIDField: string(network.UID)})
+	if lookupErr != nil {
+
+		log.Error(lookupErr, "Failed to get unknown physical network")
+		if data.lease != nil && data.terminal() {
+			return reconciler.settleLogicalNetworkLease(ctx, network, data, nil, log)
+		}
+		return noChange
+	}
+	if physical == nil {
+		data.failMissing("The PhysicalContainerNetwork is no longer available.")
 		if data.lease != nil {
 			return reconciler.settleLogicalNetworkLease(ctx, network, data, nil, log)
 		}
 		return noChange
 	}
-	log.Error(fmt.Errorf("unknown logical network state %v", state), "LogicalContainerNetwork has an invalid reconciliation state")
-	data.state, data.reason, data.message = logicalContainerNetworkStateInvalid, apiv2.PhysicalResourceReasonOperationStateInvalid, "Logical network reached an invalid reconciliation state."
-	return noChange
+	change := applyLogicalContainerNetworkPhysicalDetails(network, &physical.Status)
+	change |= reconciler.settleLogicalNetworkObservedLease(ctx, network, data, physical, log)
+	data.updateLifecycleFromPhysicalContainerNetwork(physical)
+	if data.state != logicalContainerNetworkStateUnknown {
+		change |= additionalReconciliationNeeded
+	}
+	return change
 }
 
 func (r *LogicalContainerNetworkReconciler) handleDeletionRequest(
@@ -513,9 +592,11 @@ func (r *LogicalContainerNetworkReconciler) handleDeletionRequest(
 ) (change objectChange, delay AdditionalReconciliationDelay) {
 	delay = StandardDelay
 	if data == nil {
-		data = &logicalContainerNetworkData{state: logicalContainerNetworkStateDelete}
+		data = &logicalContainerNetworkData{state: logicalContainerNetworkStatePending}
+		data.unobservedChildren.recordCreateAttempt(&apiv2.PhysicalContainerNetwork{ObjectMeta: metav1.ObjectMeta{Name: "logical-" + string(network.UID)}})
 		r.networkData.Store(network.NamespacedName(), network.UID, data.Clone())
 	}
+
 	defer func() {
 		if data != nil {
 			_ = r.networkData.Update(network.NamespacedName(), network.UID, data)
@@ -527,25 +608,20 @@ func (r *LogicalContainerNetworkReconciler) handleDeletionRequest(
 			}
 		}
 	}()
-	data.state, data.reason, data.message, data.reconcileErr = logicalContainerNetworkStateDelete, "", "", nil
 	var children apiv2.PhysicalContainerNetworkList
 	listErr := r.List(ctx, &children, ctrl_client.InNamespace(network.Namespace),
 		ctrl_client.MatchingFields{logicalNetworkOwnerUIDField: string(network.UID)})
 	if listErr != nil {
+
 		log.Error(listErr, "Failed to list physical networks before deletion")
-		data.reconcileErr, data.message = listErr, listErr.Error()
+
 		return additionalReconciliationNeeded, delay
 	}
-	if len(children.Items) == 0 {
-		verifyErr := r.NoCacheClient.List(ctx, &children, ctrl_client.InNamespace(network.Namespace))
-		if verifyErr != nil {
-			log.Error(verifyErr, "Failed to verify physical network absence before deletion")
-			data.reconcileErr, data.message = verifyErr, verifyErr.Error()
-			return additionalReconciliationNeeded, delay
-		}
-		children.Items = slices.DeleteFunc(children.Items, func(child apiv2.PhysicalContainerNetwork) bool {
-			return !metav1.IsControlledBy(&child, network)
-		})
+	if confirmationErr := resolveUnobservedLogicalChildren(ctx, r.NoCacheClient, network, data.unobservedChildren, &children.Items); confirmationErr != nil {
+
+		log.Error(confirmationErr, "Failed to resolve unobserved physical networks before deletion")
+
+		return additionalReconciliationNeeded, delay
 	}
 	if len(children.Items) != 0 {
 		if len(children.Items) == 1 && data.physicalNetworkUID == "" {
@@ -559,7 +635,7 @@ func (r *LogicalContainerNetworkReconciler) handleDeletionRequest(
 				deleteErr := r.Delete(ctx, physical, ctrl_client.Preconditions{UID: &uid})
 				if deleteErr != nil && !apierrors.IsNotFound(deleteErr) {
 					log.Error(deleteErr, "Failed to request physical network deletion")
-					data.reconcileErr, data.message = deleteErr, deleteErr.Error()
+
 					waiting = true
 				}
 			}
@@ -585,25 +661,26 @@ func (r *LogicalContainerNetworkReconciler) handleDeletionRequest(
 					}
 				}
 			}
-			return r.settleLogicalNetworkLease(ctx, network, data, record, log), delay
+			return additionalReconciliationNeeded | r.settleLogicalNetworkLease(ctx, network, data, record, log), delay
 		}
 		for i := range children.Items {
 			physical := &children.Items[i]
-			releaseErr := ReleaseLogicalBackingFinalizer(ctx, r.Client, physical)
+			releaseErr := ReleaseLogicalPhysicalHoldFinalizer(ctx, r.Client, physical)
 			if releaseErr != nil && !apierrors.IsNotFound(releaseErr) {
-				log.Error(releaseErr, "Failed to release logical network backing")
-				data.reconcileErr, data.message = releaseErr, releaseErr.Error()
+				log.Error(releaseErr, "Failed to release logical hold on physical network")
+
 			}
 		}
 		return additionalReconciliationNeeded, delay
 	}
 	if data.lease != nil {
-		return r.settleLogicalNetworkLease(ctx, network, data, nil, log), delay
+		return additionalReconciliationNeeded | r.settleLogicalNetworkLease(ctx, network, data, nil, log), delay
 	}
 	discardErr := r.discardLogicalContainerNetworkData(ctx, network.NamespacedName())
 	if discardErr != nil {
+
 		log.Error(discardErr, "Failed to discard logical network state")
-		data.reconcileErr, data.message = discardErr, discardErr.Error()
+
 		return additionalReconciliationNeeded, delay
 	}
 	data = nil
@@ -634,16 +711,12 @@ func (r *LogicalContainerNetworkReconciler) settleLogicalNetworkLease(
 	if data.lease == nil {
 		return noChange
 	}
-	if data.leaseFailureMessage != "" && time.Now().Before(data.retryAfter) {
-		return additionalReconciliationNeeded
-	}
 	data.leaseFailureMessage = ""
 	if record != nil {
 		workloadID, resolveErr := dcpclient.ResolveNamespaceWorkloadID(ctx, r.NoCacheClient, network.Namespace, r.config.WorkloadID)
 		if resolveErr != nil {
 			log.Error(resolveErr, "Failed to resolve persistent network workload ownership")
 			data.leaseFailureMessage = fmt.Sprintf("Failed to resolve persistent network workload ownership: %v", resolveErr)
-			data.retryAfter = time.Now().Add(delayDurations[LongDelay].Duration)
 			return additionalReconciliationNeeded
 		}
 		if workloadID != "" {
@@ -651,7 +724,6 @@ func (r *LogicalContainerNetworkReconciler) settleLogicalNetworkLease(
 			if verifyErr != nil {
 				log.Error(verifyErr, "Failed to verify persistent network lease before recording ownership")
 				data.leaseFailureMessage = fmt.Sprintf("Failed to verify persistent network lease: %v", verifyErr)
-				data.retryAfter = time.Now().Add(delayDurations[LongDelay].Duration)
 				return additionalReconciliationNeeded
 			}
 			record.WorkloadID = workloadID
@@ -659,7 +731,6 @@ func (r *LogicalContainerNetworkReconciler) settleLogicalNetworkLease(
 			if recordErr != nil {
 				log.Error(recordErr, "Failed to record persistent logical network")
 				data.leaseFailureMessage = fmt.Sprintf("Failed to record persistent network: %v", recordErr)
-				data.retryAfter = time.Now().Add(delayDurations[LongDelay].Duration)
 				return additionalReconciliationNeeded
 			}
 		}
@@ -668,9 +739,8 @@ func (r *LogicalContainerNetworkReconciler) settleLogicalNetworkLease(
 	if releaseErr != nil && !errors.Is(releaseErr, statestore.ErrResourceLeaseNotHeld) {
 		log.Error(releaseErr, "Failed to release persistent network creation lease")
 		data.leaseFailureMessage = fmt.Sprintf("Failed to release persistent network lease: %v", releaseErr)
-		data.retryAfter = time.Now().Add(delayDurations[LongDelay].Duration)
 		return additionalReconciliationNeeded
 	}
-	data.lease, data.retryAfter = nil, time.Time{}
-	return additionalReconciliationNeeded
+	data.lease = nil
+	return noChange
 }

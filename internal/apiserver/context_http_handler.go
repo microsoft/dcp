@@ -7,7 +7,9 @@ package apiserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"time"
 
@@ -70,7 +72,8 @@ func withLongRunningRequestCancellation(
 			// Give cooperative context cancellation a bounded window to end the stream cleanly,
 			// while ensuring a client-blocked response write cannot hold shutdown until the server timeout.
 			writeDeadlineErr := responseController.SetWriteDeadline(time.Now().Add(longRunningRequestShutdownWriteTimeout))
-			if writeDeadlineErr != nil {
+			// A connection that is already closed, such as a hijacked one its handler finished with, has no write to bound.
+			if writeDeadlineErr != nil && !errors.Is(writeDeadlineErr, net.ErrClosed) {
 				log.Error(writeDeadlineErr, "Could not bound long-running response write during API server shutdown")
 			}
 			writeDeadlineAppliedCh <- writeDeadlineErr == nil
@@ -81,7 +84,7 @@ func withLongRunningRequestCancellation(
 				writeDeadlineApplied := <-writeDeadlineAppliedCh
 				if writeDeadlineApplied {
 					clearDeadlineErr := responseController.SetWriteDeadline(time.Time{})
-					if clearDeadlineErr != nil {
+					if clearDeadlineErr != nil && !errors.Is(clearDeadlineErr, net.ErrClosed) {
 						log.Error(clearDeadlineErr, "Could not clear long-running response write deadline")
 					}
 				}

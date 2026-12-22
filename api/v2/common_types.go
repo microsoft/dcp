@@ -9,6 +9,7 @@ import (
 	"math"
 	"strings"
 
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -166,7 +167,8 @@ func validateRetainedResourceMonitor(
 	return errorList
 }
 
-func validateSameNamespaceResourceReference(
+// ValidateSameNamespaceResourceReference validates a required name or namespace/name reference within the given namespace.
+func ValidateSameNamespaceResourceReference(
 	reference string,
 	namespace string,
 	referencePath *field.Path,
@@ -189,4 +191,13 @@ func validateSameNamespaceResourceReference(
 		errorList = append(errorList, field.Invalid(referencePath, reference, validationMessage))
 	}
 	return errorList
+}
+
+// prepareGenerationForUpdate maintains metadata.generation for a main-resource update: the stored
+// generation is kept, and incremented when the spec changes. Client-supplied generation values are ignored.
+func prepareGenerationForUpdate[S any](objectMeta *metav1.ObjectMeta, oldObjectMeta *metav1.ObjectMeta, spec *S, oldSpec *S) {
+	objectMeta.Generation = oldObjectMeta.Generation
+	if !apiequality.Semantic.DeepEqual(spec, oldSpec) {
+		objectMeta.Generation++
+	}
 }

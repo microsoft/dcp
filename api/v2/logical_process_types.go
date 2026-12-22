@@ -52,11 +52,30 @@ const (
 type LogicalProcessPhase string
 
 const (
+	// LogicalProcessReasonStarting qualifies Pending while prerequisites and startup are in progress.
+	LogicalProcessReasonStarting ConditionReason = "Starting"
+	// LogicalProcessReasonRunning indicates that the backing process is running.
+	LogicalProcessReasonRunning ConditionReason = "Running"
+	// LogicalProcessReasonCompleted indicates that the backing process exited on its own.
+	LogicalProcessReasonCompleted ConditionReason = "Completed"
+	// LogicalProcessReasonStopping indicates that process termination has been requested.
+	LogicalProcessReasonStopping ConditionReason = "Stopping"
+	// LogicalProcessReasonStopped indicates that DCP terminated the process.
+	LogicalProcessReasonStopped ConditionReason = "Stopped"
+	// LogicalProcessReasonFailedToStart indicates that startup could not complete.
+	LogicalProcessReasonFailedToStart ConditionReason = "FailedToStart"
+	// LogicalProcessReasonMissing indicates that a previously running physical resource is unavailable or no longer owned.
+	LogicalProcessReasonMissing ConditionReason = "Missing"
+	// LogicalProcessReasonLookupFailed indicates that current state cannot be confirmed.
+	LogicalProcessReasonLookupFailed ConditionReason = "LookupFailed"
+)
+
+const (
 	// LogicalProcessPhasePending indicates that the process is waiting for prerequisites or launch.
 	LogicalProcessPhasePending LogicalProcessPhase = "Pending"
-	// LogicalProcessPhaseRunning indicates that the process is running.
+	// LogicalProcessPhaseRunning indicates that startup succeeded, including while stopping.
 	LogicalProcessPhaseRunning LogicalProcessPhase = "Running"
-	// LogicalProcessPhaseExited indicates that the process has exited or the referenced identity is missing.
+	// LogicalProcessPhaseExited indicates that process completion or requested termination was observed.
 	LogicalProcessPhaseExited LogicalProcessPhase = "Exited"
 	// LogicalProcessPhaseUnknown indicates that process state cannot be determined.
 	LogicalProcessPhaseUnknown LogicalProcessPhase = "Unknown"
@@ -67,6 +86,9 @@ const (
 // LogicalProcessSpec describes process lifecycle policy and desired configuration.
 // +k8s:openapi-gen=true
 type LogicalProcessSpec struct {
+	// ProcessName is the opaque, host-scoped identity used to store and reuse a persistent process.
+	// Required in persistent mode; independent of the resource namespace, resource name, and executable path.
+	ProcessName string `json:"processName,omitempty"`
 	// Mode controls creation, reuse, and retention. Defaults to session.
 	// +kubebuilder:default:=session
 	Mode LogicalProcessMode `json:"mode,omitempty"`
@@ -75,6 +97,9 @@ type LogicalProcessSpec struct {
 	LifecycleKey string `json:"lifecycleKey,omitempty"`
 	// Process describes the desired process. Required for session and persistent modes, forbidden for existing mode.
 	Process *LogicalProcessConfig `json:"process,omitempty"`
+	// Ports declares service-backed process endpoints in all lifecycle modes.
+	// +listType=atomic
+	Ports []LogicalProcessPort `json:"ports,omitempty"`
 	// PID identifies the process to observe in existing mode; forbidden in other modes.
 	PID *int64 `json:"pid,omitempty"`
 	// IdentityTimestamp identifies the expected process in pid. Required in existing mode.
@@ -100,6 +125,7 @@ type LogicalProcessConfig struct {
 	// AmbientEnvironment controls inheritance from the controller process environment.
 	AmbientEnvironment AmbientEnvironment `json:"ambientEnvironment,omitempty"`
 	// Env contains environment variables that override inherited values.
+	// DCP_ and DEBUG_SESSION-prefixed variables are excluded from both inherited and explicit environments.
 	// +listType=map
 	// +listMapKey=name
 	Env []commonapi.EnvVar `json:"env,omitempty"`
@@ -154,17 +180,30 @@ func (spec *LogicalProcessSpec) GetLifecycleKey() (string, bool, error) {
 	return fmt.Sprintf("%x", fnvHash.Sum(nil)), true, hashErr
 }
 
-// LogicalProcessStatus describes the observed process and its backing PhysicalProcess.
+// LogicalProcessStatus describes the observed process and its PhysicalProcess.
 // +k8s:openapi-gen=true
 type LogicalProcessStatus struct {
-	// RuntimeLogs describes output captured or referenced by the backing PhysicalProcess.
+	// EffectiveArgs contains evaluated process launch arguments.
+	// +listType=atomic
+	EffectiveArgs []string `json:"effectiveArgs,omitempty"`
+	// EffectiveEnv contains prepared launch values, including permitted process environment inheritance.
+	// Internal DCP_ and DEBUG_SESSION-prefixed variables are excluded from both launch and status.
+	// +listType=map
+	// +listMapKey=name
+	EffectiveEnv []commonapi.EnvVar `json:"effectiveEnv,omitempty"`
+	// Ports describes service selection and the listening address/port for each logical port.
+	// +listType=map
+	// +listMapKey=name
+	Ports []LogicalPortStatus `json:"ports,omitempty"`
+
+	// RuntimeLogs describes output captured or referenced by the PhysicalProcess.
 	RuntimeLogs *LogSource `json:"runtimeLogs,omitempty"`
 	// Phase summarizes process availability.
 	// +kubebuilder:validation:Enum=Pending;Running;Exited;Unknown;Failed
 	Phase LogicalProcessPhase `json:"phase,omitempty"`
-	// PhysicalProcessRef identifies the same-namespace backing PhysicalProcess.
+	// PhysicalProcessRef identifies the same-namespace PhysicalProcess.
 	PhysicalProcessRef string `json:"physicalProcessRef,omitempty"`
-	// LifecycleKey is the supplied or calculated lifecycle key.
+	// LifecycleKey is the supplied or calculated key for the desired process configuration.
 	LifecycleKey string `json:"lifecycleKey,omitempty"`
 	// PID is the observed operating system process ID.
 	PID *int64 `json:"pid,omitempty"`
@@ -205,9 +244,17 @@ func (resource *LogicalProcess) GetResourceId() string {
 	return fmt.Sprintf("logicalprocess-%s", resource.UID)
 }
 
-// GetLogSource returns the output source published by the backing PhysicalProcess.
+// GetLogSource returns the output source published by the PhysicalProcess.
 func (resource *LogicalProcess) GetLogSource() *LogSource {
 	return resource.Status.RuntimeLogs
+}
+
+func (resource *LogicalProcess) GetLogStreams() LogStreams {
+	runtimeLogs := resource.Status.RuntimeLogs
+	if runtimeLogs == nil && (resource.Status.Phase == LogicalProcessPhaseExited || resource.Status.Phase == LogicalProcessPhaseFailed) {
+		runtimeLogs = &LogSource{Complete: true}
+	}
+	return LogStreams{OutputSupported: true, Runtime: runtimeLogs}
 }
 
 func (*LogicalProcess) GenericSubResources() []apiserver_resource.GenericSubResource {
@@ -227,9 +274,9 @@ func (*LogicalProcessLogResource) GetStorageProvider(
 	return newLogStorageProvider(obj, parentProvider)
 }
 
-// GetLeaseKey identifies the persistent process by its logical namespace and name.
+// GetLeaseKey identifies the persistent process by its opaque processName.
 func (resource *LogicalProcess) GetLeaseKey() string {
-	return LogicalProcessResourceKeyPrefix + resource.NamespacedName().String()
+	return LogicalProcessResourceKeyPrefix + resource.Spec.ProcessName
 }
 
 func (resource *LogicalProcess) GetObjectMeta() *metav1.ObjectMeta {
@@ -265,6 +312,12 @@ func (resource *LogicalProcess) Validate(ctx context.Context) field.ErrorList {
 	}
 	errorList = append(errorList, commonapi.ValidateAnnotationsSize(resource.Annotations, field.NewPath("metadata", "annotations"))...)
 	mode := resource.Spec.EffectiveMode()
+	if mode == LogicalProcessModePersistent && resource.Spec.ProcessName == "" {
+		errorList = append(errorList, field.Required(specPath.Child("processName"), "processName must be set in persistent mode"))
+	}
+	if resource.Spec.ProcessName != strings.TrimSpace(resource.Spec.ProcessName) {
+		errorList = append(errorList, field.Invalid(specPath.Child("processName"), resource.Spec.ProcessName, "processName must not have leading or trailing whitespace"))
+	}
 	switch mode {
 	case LogicalProcessModeSession, LogicalProcessModePersistent:
 		if resource.Spec.Process == nil {
@@ -298,8 +351,28 @@ func (resource *LogicalProcess) Validate(ctx context.Context) field.ErrorList {
 			string(LogicalProcessModeSession), string(LogicalProcessModePersistent), string(LogicalProcessModeExisting),
 		}))
 	}
+	// Allocated ports are not persisted with retained process identities. A new allocation on reuse
+	// could advertise a port the process never opened; existing processes cannot receive new allocations either.
+	if mode == LogicalProcessModePersistent || mode == LogicalProcessModeExisting {
+		for portIndex, port := range resource.Spec.Ports {
+			if port.Port == 0 {
+				errorList = append(errorList, field.Invalid(specPath.Child("ports").Index(portIndex).Child("port"), port.Port,
+					fmt.Sprintf("an explicit serving port is required in %s mode", mode)))
+			}
+		}
+	}
 	errorList = append(errorList, validateRetainedResourceMonitor(mode == LogicalProcessModePersistent, resource.Spec.MonitorPID, resource.Spec.MonitorTimestamp, specPath)...)
+	errorList = append(errorList, validateLogicalProcessPorts(resource.Spec.Ports, resource.Namespace, resource.Name, specPath.Child("ports"))...)
 	return errorList
+}
+
+func (resource *LogicalProcess) PrepareForCreate(_ context.Context) {
+	resource.Generation = 1
+}
+
+func (resource *LogicalProcess) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*LogicalProcess)
+	prepareGenerationForUpdate(&resource.ObjectMeta, &oldResource.ObjectMeta, &resource.Spec, &oldResource.Spec)
 }
 
 // ValidateUpdate freezes lifecycle configuration while allowing a monotonic stop request.
@@ -345,6 +418,7 @@ func init() {
 }
 
 var _ apiserver_resource.Object = (*LogicalProcess)(nil)
+var _ LogStreamingResource = (*LogicalProcess)(nil)
 var _ apiserver_resource.ObjectWithStatusSubResource = (*LogicalProcess)(nil)
 var _ apiserver_resource.StatusSubResource = (*LogicalProcessStatus)(nil)
 var _ apiserver_resource.ObjectList = (*LogicalProcessList)(nil)
@@ -352,3 +426,5 @@ var _ commonapi.ListWithObjectItems[LogicalProcess, *LogicalProcess] = (*Logical
 var _ apiserver_resourcerest.ShortNamesProvider = (*LogicalProcess)(nil)
 var _ apiserver_resourcestrategy.Validater = (*LogicalProcess)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*LogicalProcess)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*LogicalProcess)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*LogicalProcess)(nil)

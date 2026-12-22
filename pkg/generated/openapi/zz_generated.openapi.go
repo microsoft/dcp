@@ -91,11 +91,15 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v2.ContainerBuildContext{}.OpenAPIModelName():                   schema_microsoft_dcp_api_v2_ContainerBuildContext(ref),
 		v2.ContainerBuildContextArchive{}.OpenAPIModelName():            schema_microsoft_dcp_api_v2_ContainerBuildContextArchive(ref),
 		v2.ContainerBuildSecret{}.OpenAPIModelName():                    schema_microsoft_dcp_api_v2_ContainerBuildSecret(ref),
+		v2.ContainerCopyFileContext{}.OpenAPIModelName():                schema_microsoft_dcp_api_v2_ContainerCopyFileContext(ref),
+		v2.ContainerDebugAdapterConfig{}.OpenAPIModelName():             schema_microsoft_dcp_api_v2_ContainerDebugAdapterConfig(ref),
 		v2.ContainerExecConfig{}.OpenAPIModelName():                     schema_microsoft_dcp_api_v2_ContainerExecConfig(ref),
 		v2.ContainerExecStatus{}.OpenAPIModelName():                     schema_microsoft_dcp_api_v2_ContainerExecStatus(ref),
 		v2.ContainerNetworkConnectionConfig{}.OpenAPIModelName():        schema_microsoft_dcp_api_v2_ContainerNetworkConnectionConfig(ref),
 		v2.ContainerPort{}.OpenAPIModelName():                           schema_microsoft_dcp_api_v2_ContainerPort(ref),
 		v2.CreateFileSystem{}.OpenAPIModelName():                        schema_microsoft_dcp_api_v2_CreateFileSystem(ref),
+		v2.DebugAdapterConfig{}.OpenAPIModelName():                      schema_microsoft_dcp_api_v2_DebugAdapterConfig(ref),
+		v2.DebugAdapterTCPConfig{}.OpenAPIModelName():                   schema_microsoft_dcp_api_v2_DebugAdapterTCPConfig(ref),
 		v2.FileSystemEntry{}.OpenAPIModelName():                         schema_microsoft_dcp_api_v2_FileSystemEntry(ref),
 		v2.LogSource{}.OpenAPIModelName():                               schema_microsoft_dcp_api_v2_LogSource(ref),
 		v2.LogicalContainer{}.OpenAPIModelName():                        schema_microsoft_dcp_api_v2_LogicalContainer(ref),
@@ -111,13 +115,28 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v2.LogicalContainerNetworkList{}.OpenAPIModelName():             schema_microsoft_dcp_api_v2_LogicalContainerNetworkList(ref),
 		v2.LogicalContainerNetworkSpec{}.OpenAPIModelName():             schema_microsoft_dcp_api_v2_LogicalContainerNetworkSpec(ref),
 		v2.LogicalContainerNetworkStatus{}.OpenAPIModelName():           schema_microsoft_dcp_api_v2_LogicalContainerNetworkStatus(ref),
+		v2.LogicalContainerPort{}.OpenAPIModelName():                    schema_microsoft_dcp_api_v2_LogicalContainerPort(ref),
 		v2.LogicalContainerSpec{}.OpenAPIModelName():                    schema_microsoft_dcp_api_v2_LogicalContainerSpec(ref),
 		v2.LogicalContainerStatus{}.OpenAPIModelName():                  schema_microsoft_dcp_api_v2_LogicalContainerStatus(ref),
+		v2.LogicalContainerTunnel{}.OpenAPIModelName():                  schema_microsoft_dcp_api_v2_LogicalContainerTunnel(ref),
+		v2.LogicalContainerTunnelProxy{}.OpenAPIModelName():             schema_microsoft_dcp_api_v2_LogicalContainerTunnelProxy(ref),
+		v2.LogicalContainerTunnelProxyList{}.OpenAPIModelName():         schema_microsoft_dcp_api_v2_LogicalContainerTunnelProxyList(ref),
+		v2.LogicalContainerTunnelProxySpec{}.OpenAPIModelName():         schema_microsoft_dcp_api_v2_LogicalContainerTunnelProxySpec(ref),
+		v2.LogicalContainerTunnelProxyStatus{}.OpenAPIModelName():       schema_microsoft_dcp_api_v2_LogicalContainerTunnelProxyStatus(ref),
+		v2.LogicalContainerTunnelStatus{}.OpenAPIModelName():            schema_microsoft_dcp_api_v2_LogicalContainerTunnelStatus(ref),
+		v2.LogicalPortStatus{}.OpenAPIModelName():                       schema_microsoft_dcp_api_v2_LogicalPortStatus(ref),
 		v2.LogicalProcess{}.OpenAPIModelName():                          schema_microsoft_dcp_api_v2_LogicalProcess(ref),
 		v2.LogicalProcessConfig{}.OpenAPIModelName():                    schema_microsoft_dcp_api_v2_LogicalProcessConfig(ref),
 		v2.LogicalProcessList{}.OpenAPIModelName():                      schema_microsoft_dcp_api_v2_LogicalProcessList(ref),
+		v2.LogicalProcessPort{}.OpenAPIModelName():                      schema_microsoft_dcp_api_v2_LogicalProcessPort(ref),
 		v2.LogicalProcessSpec{}.OpenAPIModelName():                      schema_microsoft_dcp_api_v2_LogicalProcessSpec(ref),
 		v2.LogicalProcessStatus{}.OpenAPIModelName():                    schema_microsoft_dcp_api_v2_LogicalProcessStatus(ref),
+		v2.LogicalService{}.OpenAPIModelName():                          schema_microsoft_dcp_api_v2_LogicalService(ref),
+		v2.LogicalServiceBinding{}.OpenAPIModelName():                   schema_microsoft_dcp_api_v2_LogicalServiceBinding(ref),
+		v2.LogicalServiceList{}.OpenAPIModelName():                      schema_microsoft_dcp_api_v2_LogicalServiceList(ref),
+		v2.LogicalServiceSpec{}.OpenAPIModelName():                      schema_microsoft_dcp_api_v2_LogicalServiceSpec(ref),
+		v2.LogicalServiceStatus{}.OpenAPIModelName():                    schema_microsoft_dcp_api_v2_LogicalServiceStatus(ref),
+		v2.LogicalServiceTemplate{}.OpenAPIModelName():                  schema_microsoft_dcp_api_v2_LogicalServiceTemplate(ref),
 		v2.Namespace{}.OpenAPIModelName():                               schema_microsoft_dcp_api_v2_Namespace(ref),
 		v2.NamespaceList{}.OpenAPIModelName():                           schema_microsoft_dcp_api_v2_NamespaceList(ref),
 		v2.NamespaceStatus{}.OpenAPIModelName():                         schema_microsoft_dcp_api_v2_NamespaceStatus(ref),
@@ -145,7 +164,6 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v2.PhysicalContainerSpec{}.OpenAPIModelName():                   schema_microsoft_dcp_api_v2_PhysicalContainerSpec(ref),
 		v2.PhysicalContainerStatus{}.OpenAPIModelName():                 schema_microsoft_dcp_api_v2_PhysicalContainerStatus(ref),
 		v2.PhysicalContainerVolume{}.OpenAPIModelName():                 schema_microsoft_dcp_api_v2_PhysicalContainerVolume(ref),
-		v2.PhysicalContainerVolumeConfig{}.OpenAPIModelName():           schema_microsoft_dcp_api_v2_PhysicalContainerVolumeConfig(ref),
 		v2.PhysicalContainerVolumeList{}.OpenAPIModelName():             schema_microsoft_dcp_api_v2_PhysicalContainerVolumeList(ref),
 		v2.PhysicalContainerVolumeSpec{}.OpenAPIModelName():             schema_microsoft_dcp_api_v2_PhysicalContainerVolumeSpec(ref),
 		v2.PhysicalContainerVolumeStatus{}.OpenAPIModelName():           schema_microsoft_dcp_api_v2_PhysicalContainerVolumeStatus(ref),
@@ -154,8 +172,33 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v2.PhysicalProcessList{}.OpenAPIModelName():                     schema_microsoft_dcp_api_v2_PhysicalProcessList(ref),
 		v2.PhysicalProcessSpec{}.OpenAPIModelName():                     schema_microsoft_dcp_api_v2_PhysicalProcessSpec(ref),
 		v2.PhysicalProcessStatus{}.OpenAPIModelName():                   schema_microsoft_dcp_api_v2_PhysicalProcessStatus(ref),
+		v2.ProjectCommonSpec{}.OpenAPIModelName():                       schema_microsoft_dcp_api_v2_ProjectCommonSpec(ref),
+		v2.ProjectCommonStatus{}.OpenAPIModelName():                     schema_microsoft_dcp_api_v2_ProjectCommonStatus(ref),
+		v2.ProjectContainer{}.OpenAPIModelName():                        schema_microsoft_dcp_api_v2_ProjectContainer(ref),
+		v2.ProjectContainerList{}.OpenAPIModelName():                    schema_microsoft_dcp_api_v2_ProjectContainerList(ref),
+		v2.ProjectContainerSource{}.OpenAPIModelName():                  schema_microsoft_dcp_api_v2_ProjectContainerSource(ref),
+		v2.ProjectContainerSpec{}.OpenAPIModelName():                    schema_microsoft_dcp_api_v2_ProjectContainerSpec(ref),
+		v2.ProjectContainerStatus{}.OpenAPIModelName():                  schema_microsoft_dcp_api_v2_ProjectContainerStatus(ref),
+		v2.ProjectContainerTemplate{}.OpenAPIModelName():                schema_microsoft_dcp_api_v2_ProjectContainerTemplate(ref),
+		v2.ProjectDebugClientSessionStatus{}.OpenAPIModelName():         schema_microsoft_dcp_api_v2_ProjectDebugClientSessionStatus(ref),
+		v2.ProjectDebugExecutionStatus{}.OpenAPIModelName():             schema_microsoft_dcp_api_v2_ProjectDebugExecutionStatus(ref),
+		v2.ProjectDebugOptions{}.OpenAPIModelName():                     schema_microsoft_dcp_api_v2_ProjectDebugOptions(ref),
+		v2.ProjectDebugProcessObservation{}.OpenAPIModelName():          schema_microsoft_dcp_api_v2_ProjectDebugProcessObservation(ref),
+		v2.ProjectDebugProcessStatus{}.OpenAPIModelName():               schema_microsoft_dcp_api_v2_ProjectDebugProcessStatus(ref),
+		v2.ProjectDebugSessionProgress{}.OpenAPIModelName():             schema_microsoft_dcp_api_v2_ProjectDebugSessionProgress(ref),
+		v2.ProjectDebugSessionStatus{}.OpenAPIModelName():               schema_microsoft_dcp_api_v2_ProjectDebugSessionStatus(ref),
+		v2.ProjectDebugStatus{}.OpenAPIModelName():                      schema_microsoft_dcp_api_v2_ProjectDebugStatus(ref),
+		v2.ProjectProcess{}.OpenAPIModelName():                          schema_microsoft_dcp_api_v2_ProjectProcess(ref),
+		v2.ProjectProcessList{}.OpenAPIModelName():                      schema_microsoft_dcp_api_v2_ProjectProcessList(ref),
+		v2.ProjectProcessSpec{}.OpenAPIModelName():                      schema_microsoft_dcp_api_v2_ProjectProcessSpec(ref),
+		v2.ProjectProcessStatus{}.OpenAPIModelName():                    schema_microsoft_dcp_api_v2_ProjectProcessStatus(ref),
+		v2.ProjectProcessTemplate{}.OpenAPIModelName():                  schema_microsoft_dcp_api_v2_ProjectProcessTemplate(ref),
 		v2.ResourceLogOptions{}.OpenAPIModelName():                      schema_microsoft_dcp_api_v2_ResourceLogOptions(ref),
 		v2.ResourceLogResponse{}.OpenAPIModelName():                     schema_microsoft_dcp_api_v2_ResourceLogResponse(ref),
+		v2.ServiceAddress{}.OpenAPIModelName():                          schema_microsoft_dcp_api_v2_ServiceAddress(ref),
+		v2.ServiceEndpoint{}.OpenAPIModelName():                         schema_microsoft_dcp_api_v2_ServiceEndpoint(ref),
+		v2.ServiceEndpointList{}.OpenAPIModelName():                     schema_microsoft_dcp_api_v2_ServiceEndpointList(ref),
+		v2.ServiceEndpointSpec{}.OpenAPIModelName():                     schema_microsoft_dcp_api_v2_ServiceEndpointSpec(ref),
 		v2.VolumeMount{}.OpenAPIModelName():                             schema_microsoft_dcp_api_v2_VolumeMount(ref),
 		commonapi.EnvVar{}.OpenAPIModelName():                           schema_microsoft_dcp_pkg_commonapi_EnvVar(ref),
 		commonapi.Label{}.OpenAPIModelName():                            schema_microsoft_dcp_pkg_commonapi_Label(ref),
@@ -1407,7 +1450,7 @@ func schema_microsoft_dcp_api_v1_ContainerNetworkTunnelProxyStatus(ref common.Re
 				Properties: map[string]spec.Schema{
 					"state": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Overall state of the tunnel proxy pair.",
+							Description: "Lifecycle phase of the tunnel proxy pair.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -4062,7 +4105,7 @@ func schema_microsoft_dcp_api_v1_TunnelStatus(ref common.ReferenceCallback) comm
 					},
 					"tunnelId": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Internal tunnel ID assigned by the proxy pair.",
+							Description: "Internal tunnel ID assigned by the current proxy pair; zero until the tunnel is prepared on that pair.",
 							Type:        []string{"integer"},
 							Format:      "int64",
 						},
@@ -4077,7 +4120,7 @@ func schema_microsoft_dcp_api_v1_TunnelStatus(ref common.ReferenceCallback) comm
 					},
 					"errorMessage": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Human-readable explanation for why the tunnel preparation failed (if it did).",
+							Description: "Human-readable explanation for the current tunnel failure, if any.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -4089,7 +4132,7 @@ func schema_microsoft_dcp_api_v1_TunnelStatus(ref common.ReferenceCallback) comm
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "Addresses on the container network that client proxy is listening on for this tunnel. May be empty if the tunnel is not ready.",
+							Description: "Addresses on the container network that client proxy is listening on for this tunnel. Retained while a prepared tunnel is suspended; empty until the tunnel is prepared on the current proxy pair.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -4103,7 +4146,7 @@ func schema_microsoft_dcp_api_v1_TunnelStatus(ref common.ReferenceCallback) comm
 					},
 					"clientProxyPort": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Port on the container network that client proxy is listening on for this tunnel. May be zero if the tunnel is not ready.",
+							Description: "Port on the container network that client proxy is listening on for this tunnel. Retained while a prepared tunnel is suspended and while a replacement proxy pair starts and rebinds it; zero before the tunnel is first prepared.",
 							Type:        []string{"integer"},
 							Format:      "int32",
 						},
@@ -4414,6 +4457,231 @@ func schema_microsoft_dcp_api_v2_ContainerBuildSecret(ref common.ReferenceCallba
 	}
 }
 
+func schema_microsoft_dcp_api_v2_ContainerCopyFileContext(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ContainerCopyFileContext describes a tar archive to extract into a container before startup. Exactly one of Directory, Source and RawContents is required.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"destination": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Destination is the absolute container destination, defaulting to \"/\". File and inline archives require an existing destination. Directory copies write only the directory's contents: an existing destination keeps its ownership and permissions, and a missing one is created by the runtime.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"directory": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Directory is an absolute host directory packaged as a tar stream during copy. Source ownership and permissions are not copied; DefaultOwner, DefaultGroup and Umask determine them. Relative internal symlinks are preserved; absolute, dangling or escaping links and junctions within the directory are rejected.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"executableFiles": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "ExecutableFiles lists regular files relative to Directory that receive executable permissions in the archive. Paths use forward slashes without \".\" or \"..\" components, must match file names exactly including case, and source files are not modified.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"defaultOwner": {
+						SchemaProps: spec.SchemaProps{
+							Description: "The default UID applied to entries copied from Directory. Requires Directory.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"defaultGroup": {
+						SchemaProps: spec.SchemaProps{
+							Description: "The default GID applied to entries copied from Directory. Requires Directory.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"umask": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Umask is removed from the default permissions (0777 for directories and executable files, 0666 for other files) of entries copied from Directory, defaulting to 022. Requires Directory.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"source": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Source is an absolute host tar file path. Mutually exclusive with Directory and RawContents. DCP copies and verifies Source into a temporary file before extracting it, so later changes to Source do not affect the copy. DCP only reads Source during pre-start file copy and never deletes it; its producer owns the file and may remove it once the container's Ready condition reports a reason after CopyingFiles, the container reports a terminal phase, or the PhysicalContainer is deleted.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"sha256": {
+						SchemaProps: spec.SchemaProps{
+							Description: "SHA256 verifies the archive at Source. Required when Source is set.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"rawContents": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RawContents contains a base64-encoded tar archive. Mutually exclusive with Directory and Source.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ContainerDebugAdapterConfig(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ContainerDebugAdapterConfig declares an adapter copied into and launched inside the prepared container.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"directory": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Directory is the absolute host directory containing the adapter and its dependencies. Host adapters run with it as their working directory.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"args": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Args contains the executable name or path followed by its arguments. TCP modes replace {{port}} with the selected listening port. {{adapterDirectory}} expands to the adapter directory in the execution context, and {{sourceDirectory}} to the Project source directory there: rootDirectory for processes, source.containerDirectory for containers.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"mode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Mode selects the adapter DAP transport. Defaults to stdio. The TCP modes use an unauthenticated loopback DAP listener, which has the same local exposure as running the adapter in TCP mode directly; prefer stdio when the adapter supports it, since it avoids a network listener.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"env": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"name",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Env contains explicit adapter environment variables that override inherited values.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(commonapi.EnvVar{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"connectionTimeout": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ConnectionTimeout bounds reaching the adapter before the debug stream is established, measured from the start of session setup and including shared-provider availability. It does not limit the established debug stream or DAP initialization. Omitted or zero uses 10 seconds for host adapters and 30 seconds for container adapters.",
+							Ref:         ref(metav1.Duration{}.OpenAPIModelName()),
+						},
+					},
+					"containerDirectory": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ContainerDirectory overrides the container installation directory, defaulting to /opt/dcp/debug-adapter. Adapters executed in a running container use it as their working directory.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"executableFiles": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "ExecutableFiles lists regular files relative to Directory that gain execute permissions when copied into the container. Paths use forward slashes without \".\" or \"..\" components and must match file names exactly, including case.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"defaultOwner": {
+						SchemaProps: spec.SchemaProps{
+							Description: "The default UID applied to adapter files copied into the container.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"defaultGroup": {
+						SchemaProps: spec.SchemaProps{
+							Description: "The default GID applied to adapter files copied into the container.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"umask": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Umask is removed from the default permissions (0777 for directories and executable files, 0666 for other files) of adapter files copied into the container, defaulting to 022.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"tcp": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TCP configures the internal listener for tcp-connect and tcp-connect-shared adapters.",
+							Ref:         ref(v2.DebugAdapterTCPConfig{}.OpenAPIModelName()),
+						},
+					},
+					"captureOutput": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CaptureOutput serves the stdout and stderr of the container's primary adapter process as the Project's runtime logs. It is off by default because adapter output is not application output; enable it for adapters such as Delve that forward the application's output. A stdio adapter's stdout carries DAP traffic.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"directory", "args"},
+			},
+		},
+		Dependencies: []string{
+			v2.DebugAdapterTCPConfig{}.OpenAPIModelName(), commonapi.EnvVar{}.OpenAPIModelName(), metav1.Duration{}.OpenAPIModelName()},
+	}
+}
+
 func schema_microsoft_dcp_api_v2_ContainerExecConfig(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -4720,6 +4988,103 @@ func schema_microsoft_dcp_api_v2_CreateFileSystem(ref common.ReferenceCallback) 
 	}
 }
 
+func schema_microsoft_dcp_api_v2_DebugAdapterConfig(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "DebugAdapterConfig declares a host adapter to launch only on an explicit debug-subresource request. DAP initialize, launch, and attach configuration is supplied over the debug stream, not through this spec.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"directory": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Directory is the absolute host directory containing the adapter and its dependencies. Host adapters run with it as their working directory.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"args": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Args contains the executable name or path followed by its arguments. TCP modes replace {{port}} with the selected listening port. {{adapterDirectory}} expands to the adapter directory in the execution context, and {{sourceDirectory}} to the Project source directory there: rootDirectory for processes, source.containerDirectory for containers.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"mode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Mode selects the adapter DAP transport. Defaults to stdio. The TCP modes use an unauthenticated loopback DAP listener, which has the same local exposure as running the adapter in TCP mode directly; prefer stdio when the adapter supports it, since it avoids a network listener.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"env": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"name",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Env contains explicit adapter environment variables that override inherited values.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(commonapi.EnvVar{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"connectionTimeout": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ConnectionTimeout bounds reaching the adapter before the debug stream is established, measured from the start of session setup and including shared-provider availability. It does not limit the established debug stream or DAP initialization. Omitted or zero uses 10 seconds for host adapters and 30 seconds for container adapters.",
+							Ref:         ref(metav1.Duration{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"directory", "args"},
+			},
+		},
+		Dependencies: []string{
+			commonapi.EnvVar{}.OpenAPIModelName(), metav1.Duration{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_DebugAdapterTCPConfig(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "DebugAdapterTCPConfig declares the internal container listener, not its runtime-assigned host binding.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"port": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Port is the internal listening port. Omitted or zero uses 4711.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
 func schema_microsoft_dcp_api_v2_FileSystemEntry(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -4983,6 +5348,25 @@ func schema_microsoft_dcp_api_v2_LogicalContainerConfig(ref common.ReferenceCall
 							},
 						},
 					},
+					"runArgs": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "RunArgs contains additional container runtime arguments passed before the image name. Arguments are passed literally and in order, without shell parsing or template expansion.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
 					"env": {
 						VendorExtensible: spec.VendorExtensible{
 							Extensions: spec.Extensions{
@@ -4999,24 +5383,6 @@ func schema_microsoft_dcp_api_v2_LogicalContainerConfig(ref common.ReferenceCall
 								Schema: &spec.Schema{
 									SchemaProps: spec.SchemaProps{
 										Ref: ref(commonapi.EnvVar{}.OpenAPIModelName()),
-									},
-								},
-							},
-						},
-					},
-					"ports": {
-						VendorExtensible: spec.VendorExtensible{
-							Extensions: spec.Extensions{
-								"x-kubernetes-list-type": "atomic",
-							},
-						},
-						SchemaProps: spec.SchemaProps{
-							Description: "Ports describes ports to expose from the container.",
-							Type:        []string{"array"},
-							Items: &spec.SchemaOrArray{
-								Schema: &spec.Schema{
-									SchemaProps: spec.SchemaProps{
-										Ref: ref(v2.ContainerPort{}.OpenAPIModelName()),
 									},
 								},
 							},
@@ -5101,7 +5467,7 @@ func schema_microsoft_dcp_api_v2_LogicalContainerConfig(ref common.ReferenceCall
 			},
 		},
 		Dependencies: []string{
-			v2.ContainerPort{}.OpenAPIModelName(), v2.CreateFileSystem{}.OpenAPIModelName(), v2.LogicalContainerNetworkConnectionConfig{}.OpenAPIModelName(), v2.PhysicalContainerImageConfig{}.OpenAPIModelName(), v2.VolumeMount{}.OpenAPIModelName(), commonapi.EnvVar{}.OpenAPIModelName(), commonapi.Label{}.OpenAPIModelName()},
+			v2.CreateFileSystem{}.OpenAPIModelName(), v2.LogicalContainerNetworkConnectionConfig{}.OpenAPIModelName(), v2.PhysicalContainerImageConfig{}.OpenAPIModelName(), v2.VolumeMount{}.OpenAPIModelName(), commonapi.EnvVar{}.OpenAPIModelName(), commonapi.Label{}.OpenAPIModelName()},
 	}
 }
 
@@ -5235,12 +5601,12 @@ func schema_microsoft_dcp_api_v2_LogicalContainerExecStatus(ref common.Reference
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "LogicalContainerExecStatus projects the immediate physical execution.",
+				Description: "LogicalContainerExecStatus describes logical lifecycle and the immediate physical execution.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"phase": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Phase summarizes the execution lifecycle.",
+							Description: "Phase summarizes execution lifecycle independently of physical launch progress.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -5253,7 +5619,7 @@ func schema_microsoft_dcp_api_v2_LogicalContainerExecStatus(ref common.Reference
 					},
 					"finishedAt": {
 						SchemaProps: spec.SchemaProps{
-							Description: "FinishedAt is when attached execution completion or a terminal startup failure was observed.",
+							Description: "FinishedAt is when completion or terminal startup failure was observed.",
 							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
 						},
 					},
@@ -5274,7 +5640,7 @@ func schema_microsoft_dcp_api_v2_LogicalContainerExecStatus(ref common.Reference
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "Conditions describe prerequisite readiness and execution progress.",
+							Description: "Conditions describe readiness; messages carry prerequisite and runtime details.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -5287,7 +5653,7 @@ func schema_microsoft_dcp_api_v2_LogicalContainerExecStatus(ref common.Reference
 					},
 					"physicalExecRef": {
 						SchemaProps: spec.SchemaProps{
-							Description: "PhysicalExecRef identifies the same-namespace backing PhysicalContainerExec.",
+							Description: "PhysicalExecRef identifies the same-namespace PhysicalContainerExec.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -5586,7 +5952,7 @@ func schema_microsoft_dcp_api_v2_LogicalContainerNetworkStatus(ref common.Refere
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "LogicalContainerNetworkStatus describes the observed network and its physical backing resource.",
+				Description: "LogicalContainerNetworkStatus describes the observed network and its physical resource.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"phase": {
@@ -5598,7 +5964,7 @@ func schema_microsoft_dcp_api_v2_LogicalContainerNetworkStatus(ref common.Refere
 					},
 					"physicalNetworkRef": {
 						SchemaProps: spec.SchemaProps{
-							Description: "PhysicalNetworkRef identifies the backing PhysicalContainerNetwork using <name> or <namespace>/<name>. Published after PhysicalContainerNetwork creation; logical consumers may use it before the container network is ready unless the network has failed. Cross-namespace references are not supported.",
+							Description: "PhysicalNetworkRef identifies the PhysicalContainerNetwork using <name> or <namespace>/<name>. Published after PhysicalContainerNetwork creation; logical consumers may use it before the container network is ready unless the network has failed. Cross-namespace references are not supported.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -5730,6 +6096,72 @@ func schema_microsoft_dcp_api_v2_LogicalContainerNetworkStatus(ref common.Refere
 	}
 }
 
+func schema_microsoft_dcp_api_v2_LogicalContainerPort(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "LogicalContainerPort publishes one container port for a service-backed endpoint. The referenced or templated service determines the transport protocol.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Name identifies this logical port within the workload and in serving templates.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"serviceRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ServiceRef identifies a LogicalService using <name> or <namespace>/<name>. Cross-namespace references are not supported. The referenced service is not owned by the workload.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"service": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Service creates a named LogicalService if absent, or references it if its configuration matches. The service has an independent lifetime and is not deleted with the workload.",
+							Ref:         ref(v2.LogicalServiceTemplate{}.OpenAPIModelName()),
+						},
+					},
+					"containerPort": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ContainerPort is the container port to publish.",
+							Default:     0,
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"hostPort": {
+						SchemaProps: spec.SchemaProps{
+							Description: "HostPort is the backend's host port. Zero selects an available port. Explicit ports select their matching bindings. Within each container-port/protocol group, zero-port declarations are matched in declaration order to ascending host ports, excluding explicitly requested ports.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"hostIP": {
+						SchemaProps: spec.SchemaProps{
+							Description: "HostIP is the host address on which the container runtime publishes the backend port.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"address": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Address is the listening address inside the container, defaulting to localhost. IPv6 literals are enclosed in brackets.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"name", "containerPort"},
+			},
+		},
+		Dependencies: []string{
+			v2.LogicalServiceTemplate{}.OpenAPIModelName()},
+	}
+}
+
 func schema_microsoft_dcp_api_v2_LogicalContainerSpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -5764,6 +6196,24 @@ func schema_microsoft_dcp_api_v2_LogicalContainerSpec(ref common.ReferenceCallba
 							Ref:         ref(v2.LogicalContainerConfig{}.OpenAPIModelName()),
 						},
 					},
+					"ports": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Ports declares service-backed container endpoints in all lifecycle modes.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.LogicalContainerPort{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
 					"monitorPID": {
 						SchemaProps: spec.SchemaProps{
 							Description: "MonitorPID optionally scopes a persistent container to another process lifetime. When set, monitorTimestamp must also be set. The container is stopped but not removed when that process exits.",
@@ -5788,7 +6238,7 @@ func schema_microsoft_dcp_api_v2_LogicalContainerSpec(ref common.ReferenceCallba
 			},
 		},
 		Dependencies: []string{
-			v2.LogicalContainerConfig{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
+			v2.LogicalContainerConfig{}.OpenAPIModelName(), v2.LogicalContainerPort{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
 	}
 }
 
@@ -5799,6 +6249,86 @@ func schema_microsoft_dcp_api_v2_LogicalContainerStatus(ref common.ReferenceCall
 				Description: "LogicalContainerStatus describes the observed logical container and its physical dependencies.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
+					"effectiveCommand": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "EffectiveCommand contains the container command reported by runtime inspection, separately from its entrypoint.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"effectiveEntrypoint": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "EffectiveEntrypoint contains the container entrypoint reported by runtime inspection.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"effectiveEnv": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"name",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "EffectiveEnv contains environment variables reported by runtime inspection, including image and environment-file values.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(commonapi.EnvVar{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"ports": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"name",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Ports describes service selection and the listening address/port for each logical port.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.LogicalPortStatus{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
 					"startupLogs": {
 						SchemaProps: spec.SchemaProps{
 							Description: "StartupLogs identifies output from the physical image dependency.",
@@ -5807,7 +6337,7 @@ func schema_microsoft_dcp_api_v2_LogicalContainerStatus(ref common.ReferenceCall
 					},
 					"runtimeLogs": {
 						SchemaProps: spec.SchemaProps{
-							Description: "RuntimeLogs identifies output from the backing physical container.",
+							Description: "RuntimeLogs identifies output from the physical container.",
 							Ref:         ref(v2.LogSource{}.OpenAPIModelName()),
 						},
 					},
@@ -5820,7 +6350,7 @@ func schema_microsoft_dcp_api_v2_LogicalContainerStatus(ref common.ReferenceCall
 					},
 					"physicalContainerRef": {
 						SchemaProps: spec.SchemaProps{
-							Description: "PhysicalContainerRef identifies the backing PhysicalContainer using <name> or <namespace>/<name>. Cross-namespace references are not supported.",
+							Description: "PhysicalContainerRef identifies the PhysicalContainer using <name> or <namespace>/<name>. Cross-namespace references are not supported.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -5855,7 +6385,7 @@ func schema_microsoft_dcp_api_v2_LogicalContainerStatus(ref common.ReferenceCall
 					},
 					"lifecycleKey": {
 						SchemaProps: spec.SchemaProps{
-							Description: "LifecycleKey is the supplied or calculated key applied to the runtime container.",
+							Description: "LifecycleKey is the supplied or calculated key for the desired container configuration.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -5892,7 +6422,7 @@ func schema_microsoft_dcp_api_v2_LogicalContainerStatus(ref common.ReferenceCall
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "PortMappings are the observed host bindings for runtime container ports.",
+							Description: "PortMappings are the observed host bindings for runtime container ports. They are published only while the runtime container is running or paused.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -5928,7 +6458,427 @@ func schema_microsoft_dcp_api_v2_LogicalContainerStatus(ref common.ReferenceCall
 			},
 		},
 		Dependencies: []string{
-			v2.LogSource{}.OpenAPIModelName(), v2.PhysicalContainerPortMapping{}.OpenAPIModelName(), metav1.Condition{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
+			v2.LogSource{}.OpenAPIModelName(), v2.LogicalPortStatus{}.OpenAPIModelName(), v2.PhysicalContainerPortMapping{}.OpenAPIModelName(), commonapi.EnvVar{}.OpenAPIModelName(), metav1.Condition{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_LogicalContainerTunnel(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "LogicalContainerTunnel connects a container-network listener to a host service.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Name uniquely identifies the tunnel within the proxy.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"serverServiceRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ServerServiceRef identifies the host LogicalService using <name> or <namespace>/<name>. Cross-namespace references are not supported. Only TCP services are supported.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"clientServiceRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ClientServiceRef identifies the Proxyless LogicalService published on the container network. Uses <name> or <namespace>/<name>; cross-namespace references are not supported.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"name", "serverServiceRef", "clientServiceRef"},
+			},
+		},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_LogicalContainerTunnelProxy(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "LogicalContainerTunnelProxy forwards connections from a container network to host services.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ObjectMeta{}.OpenAPIModelName()),
+						},
+					},
+					"spec": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(v2.LogicalContainerTunnelProxySpec{}.OpenAPIModelName()),
+						},
+					},
+					"status": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(v2.LogicalContainerTunnelProxyStatus{}.OpenAPIModelName()),
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v2.LogicalContainerTunnelProxySpec{}.OpenAPIModelName(), v2.LogicalContainerTunnelProxyStatus{}.OpenAPIModelName(), metav1.ObjectMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_LogicalContainerTunnelProxyList(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "LogicalContainerTunnelProxyList contains logical container tunnel proxies.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ListMeta{}.OpenAPIModelName()),
+						},
+					},
+					"items": {
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.LogicalContainerTunnelProxy{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"items"},
+			},
+		},
+		Dependencies: []string{
+			v2.LogicalContainerTunnelProxy{}.OpenAPIModelName(), metav1.ListMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_LogicalContainerTunnelProxySpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "LogicalContainerTunnelProxySpec declares a proxy pair and its mutable tunnel collection.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"networkRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "NetworkRef identifies a LogicalContainerNetwork using <name> or <namespace>/<name>. Cross-namespace references are not supported.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"aliases": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "set",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Aliases are DNS names for the client proxy on the container network.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"baseImage": {
+						SchemaProps: spec.SchemaProps{
+							Description: "BaseImage overrides the client proxy's base image, defaulting to mcr.microsoft.com/azurelinux/base/core:3.0.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"tunnels": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Tunnels can be added or removed; an existing tunnel definition cannot be changed.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.LogicalContainerTunnel{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"networkRef"},
+			},
+		},
+		Dependencies: []string{
+			v2.LogicalContainerTunnel{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_LogicalContainerTunnelProxyStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "LogicalContainerTunnelProxyStatus describes the proxy pair and its tunnels.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Phase summarizes proxy-pair availability.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"physicalContainerRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PhysicalContainerRef identifies the same-namespace client PhysicalContainer.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"physicalImageRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PhysicalImageRef identifies the same-namespace client PhysicalContainerImage.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"containerID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ContainerID identifies the observed client runtime container.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"image": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Image is the observed client image reference.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"pid": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PID identifies the observed host server process.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"tunnelStatuses": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "TunnelStatuses describes the tunnels currently managed by this proxy.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.LogicalContainerTunnelStatus{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"tunnelConfigurationVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TunnelConfigurationVersion increases when the observed tunnel configuration changes.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"conditions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"type",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Conditions report readiness and reconciliation diagnostics.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(metav1.Condition{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v2.LogicalContainerTunnelStatus{}.OpenAPIModelName(), metav1.Condition{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_LogicalContainerTunnelStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "LogicalContainerTunnelStatus describes one container-to-host tunnel.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Name matches the tunnel declaration.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"tunnelID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TunnelID identifies the prepared tunnel in dcptun.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"state": {
+						SchemaProps: spec.SchemaProps{
+							Description: "State describes listener availability.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"errorMessage": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ErrorMessage describes why the tunnel is not Ready, or why it failed.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"clientProxyAddresses": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "ClientProxyAddresses are the listener addresses inside the container network and their individual ports.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.ServiceAddress{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"timestamp": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Timestamp records the last tunnel status change.",
+							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"name", "state", "timestamp"},
+			},
+		},
+		Dependencies: []string{
+			v2.ServiceAddress{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_LogicalPortStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "LogicalPortStatus describes a logical port's allocated serving address and selected service.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Name is the logical port name.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"serviceRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ServiceRef identifies the same-namespace LogicalService selected for the port.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"address": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Address is the workload's listening address, not the service's consumer address.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"port": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Port is the workload's listening port, not the service's consumer port.",
+							Default:     0,
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+				},
+				Required: []string{"name", "serviceRef", "address", "port"},
+			},
+		},
 	}
 }
 
@@ -6037,7 +6987,7 @@ func schema_microsoft_dcp_api_v2_LogicalProcessConfig(ref common.ReferenceCallba
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "Env contains environment variables that override inherited values.",
+							Description: "Env contains environment variables that override inherited values. DCP_ and DEBUG_SESSION-prefixed variables are excluded from both inherited and explicit environments.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -6105,6 +7055,58 @@ func schema_microsoft_dcp_api_v2_LogicalProcessList(ref common.ReferenceCallback
 	}
 }
 
+func schema_microsoft_dcp_api_v2_LogicalProcessPort(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "LogicalProcessPort registers one listening process port as a service-backed endpoint. The referenced or templated service determines the transport protocol.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Name identifies this logical port within the workload and in serving templates.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"serviceRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ServiceRef identifies a LogicalService using <name> or <namespace>/<name>. Cross-namespace references are not supported. The referenced service is not owned by the workload.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"service": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Service creates a named LogicalService if absent, or references it if its configuration matches. The service has an independent lifetime and is not deleted with the workload.",
+							Ref:         ref(v2.LogicalServiceTemplate{}.OpenAPIModelName()),
+						},
+					},
+					"address": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Address is the process's listening IP address or hostname, defaulting to localhost. IPv6 literals are enclosed in brackets.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"port": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Port is the port on which the process listens. Zero allocates a port for portForServing templates in session mode; persistent and existing modes require an explicit nonzero port regardless of lifecycle key.",
+							Default:     0,
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+				},
+				Required: []string{"name", "port"},
+			},
+		},
+		Dependencies: []string{
+			v2.LogicalServiceTemplate{}.OpenAPIModelName()},
+	}
+}
+
 func schema_microsoft_dcp_api_v2_LogicalProcessSpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -6112,6 +7114,13 @@ func schema_microsoft_dcp_api_v2_LogicalProcessSpec(ref common.ReferenceCallback
 				Description: "LogicalProcessSpec describes process lifecycle policy and desired configuration.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
+					"processName": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ProcessName is the opaque, host-scoped identity used to store and reuse a persistent process. Required in persistent mode; independent of the resource namespace, resource name, and executable path.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
 					"mode": {
 						SchemaProps: spec.SchemaProps{
 							Description: "Mode controls creation, reuse, and retention. Defaults to session.",
@@ -6130,6 +7139,24 @@ func schema_microsoft_dcp_api_v2_LogicalProcessSpec(ref common.ReferenceCallback
 						SchemaProps: spec.SchemaProps{
 							Description: "Process describes the desired process. Required for session and persistent modes, forbidden for existing mode.",
 							Ref:         ref(v2.LogicalProcessConfig{}.OpenAPIModelName()),
+						},
+					},
+					"ports": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Ports declares service-backed process endpoints in all lifecycle modes.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.LogicalProcessPort{}.OpenAPIModelName()),
+									},
+								},
+							},
 						},
 					},
 					"pid": {
@@ -6169,7 +7196,7 @@ func schema_microsoft_dcp_api_v2_LogicalProcessSpec(ref common.ReferenceCallback
 			},
 		},
 		Dependencies: []string{
-			v2.LogicalProcessConfig{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
+			v2.LogicalProcessConfig{}.OpenAPIModelName(), v2.LogicalProcessPort{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
 	}
 }
 
@@ -6177,12 +7204,73 @@ func schema_microsoft_dcp_api_v2_LogicalProcessStatus(ref common.ReferenceCallba
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "LogicalProcessStatus describes the observed process and its backing PhysicalProcess.",
+				Description: "LogicalProcessStatus describes the observed process and its PhysicalProcess.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
+					"effectiveArgs": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "EffectiveArgs contains evaluated process launch arguments.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"effectiveEnv": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"name",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "EffectiveEnv contains prepared launch values, including permitted process environment inheritance. Internal DCP_ and DEBUG_SESSION-prefixed variables are excluded from both launch and status.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(commonapi.EnvVar{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"ports": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"name",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Ports describes service selection and the listening address/port for each logical port.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.LogicalPortStatus{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
 					"runtimeLogs": {
 						SchemaProps: spec.SchemaProps{
-							Description: "RuntimeLogs describes output captured or referenced by the backing PhysicalProcess.",
+							Description: "RuntimeLogs describes output captured or referenced by the PhysicalProcess.",
 							Ref:         ref(v2.LogSource{}.OpenAPIModelName()),
 						},
 					},
@@ -6195,14 +7283,14 @@ func schema_microsoft_dcp_api_v2_LogicalProcessStatus(ref common.ReferenceCallba
 					},
 					"physicalProcessRef": {
 						SchemaProps: spec.SchemaProps{
-							Description: "PhysicalProcessRef identifies the same-namespace backing PhysicalProcess.",
+							Description: "PhysicalProcessRef identifies the same-namespace PhysicalProcess.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
 					},
 					"lifecycleKey": {
 						SchemaProps: spec.SchemaProps{
-							Description: "LifecycleKey is the supplied or calculated lifecycle key.",
+							Description: "LifecycleKey is the supplied or calculated key for the desired process configuration.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
@@ -6258,7 +7346,298 @@ func schema_microsoft_dcp_api_v2_LogicalProcessStatus(ref common.ReferenceCallba
 			},
 		},
 		Dependencies: []string{
-			v2.LogSource{}.OpenAPIModelName(), metav1.Condition{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
+			v2.LogSource{}.OpenAPIModelName(), v2.LogicalPortStatus{}.OpenAPIModelName(), commonapi.EnvVar{}.OpenAPIModelName(), metav1.Condition{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_LogicalService(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "LogicalService represents a DCP-managed service with a lifetime independent of its workloads.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ObjectMeta{}.OpenAPIModelName()),
+						},
+					},
+					"spec": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(v2.LogicalServiceSpec{}.OpenAPIModelName()),
+						},
+					},
+					"status": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(v2.LogicalServiceStatus{}.OpenAPIModelName()),
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v2.LogicalServiceSpec{}.OpenAPIModelName(), v2.LogicalServiceStatus{}.OpenAPIModelName(), metav1.ObjectMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_LogicalServiceBinding(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "LogicalServiceBinding references a service or ensures that a matching service exists. Exactly one of serviceRef or service must be set.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Name identifies this logical port within the workload and in serving templates.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"serviceRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ServiceRef identifies a LogicalService using <name> or <namespace>/<name>. Cross-namespace references are not supported. The referenced service is not owned by the workload.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"service": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Service creates a named LogicalService if absent, or references it if its configuration matches. The service has an independent lifetime and is not deleted with the workload.",
+							Ref:         ref(v2.LogicalServiceTemplate{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"name"},
+			},
+		},
+		Dependencies: []string{
+			v2.LogicalServiceTemplate{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_LogicalServiceList(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "LogicalServiceList contains a list of LogicalService instances.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ListMeta{}.OpenAPIModelName()),
+						},
+					},
+					"items": {
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.LogicalService{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"items"},
+			},
+		},
+		Dependencies: []string{
+			v2.LogicalService{}.OpenAPIModelName(), metav1.ListMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_LogicalServiceSpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "LogicalServiceSpec describes a DCP-managed service's listener allocation or endpoint selection.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"protocol": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Protocol is the transport protocol, defaulting to TCP.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"address": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Address is the requested IP address or hostname. If set, it overrides addressAllocationMode, except in Proxyless mode, where address and port are ignored. IPv6 literals are enclosed in brackets.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"port": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Port is the requested listener port. Zero selects an available port.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"addressAllocationMode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AddressAllocationMode selects listener addresses, defaulting to Localhost. Proxyless selects one ServiceEndpoint and publishes all of its addresses.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_LogicalServiceStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "LogicalServiceStatus describes observed service availability and all of its effective addresses.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Phase summarizes serving-address allocation and service lifecycle.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"effectiveAddresses": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "EffectiveAddresses contains the allocated serving addresses and their individual ports. Allocation does not guarantee service or backend readiness.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.ServiceAddress{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"proxylessEndpointRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ProxylessEndpointRef identifies the selected same-namespace ServiceEndpoint in Proxyless mode.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"conditions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"type",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Conditions describe readiness and reconciliation progress.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(metav1.Condition{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v2.ServiceAddress{}.OpenAPIModelName(), metav1.Condition{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_LogicalServiceTemplate(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "LogicalServiceTemplate describes a named service to create if absent or reuse when its configuration matches.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"protocol": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Protocol is the transport protocol, defaulting to TCP.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"address": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Address is the requested IP address or hostname. If set, it overrides addressAllocationMode, except in Proxyless mode, where address and port are ignored. IPv6 literals are enclosed in brackets.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"port": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Port is the requested listener port. Zero selects an available port.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"addressAllocationMode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AddressAllocationMode selects listener addresses, defaulting to Localhost. Proxyless selects one ServiceEndpoint and publishes all of its addresses.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Name forms the service resource name as <parent-name>-<name>.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"name"},
+			},
+		},
 	}
 }
 
@@ -6457,7 +7836,7 @@ func schema_microsoft_dcp_api_v2_PhysicalContainerConfig(ref common.ReferenceCal
 					},
 					"monitorPID": {
 						SchemaProps: spec.SchemaProps{
-							Description: "MonitorPID optionally scopes a retained runtime container to another process lifetime. When set, monitorTimestamp must also be set and retainRuntimeContainer must be true. The container is stopped but not removed when the monitored process exits.",
+							Description: "MonitorPID optionally scopes a retained runtime container to another process lifetime. When set, monitorTimestamp must also be set and retainRuntimeContainer must be true. The container is stopped but not removed when the monitored process exits; a container that never started is removed.",
 							Type:        []string{"integer"},
 							Format:      "int64",
 						},
@@ -6504,6 +7883,25 @@ func schema_microsoft_dcp_api_v2_PhysicalContainerConfig(ref common.ReferenceCal
 						},
 						SchemaProps: spec.SchemaProps{
 							Description: "Command is the command arguments passed to the container entrypoint.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"runArgs": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "RunArgs contains additional container runtime arguments passed before the image name. Arguments are passed literally and in order, without shell parsing or template expansion.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -6608,6 +8006,24 @@ func schema_microsoft_dcp_api_v2_PhysicalContainerConfig(ref common.ReferenceCal
 							},
 						},
 					},
+					"copyFiles": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "CopyFiles contains tar archives to copy after CreateFiles and before container startup.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.ContainerCopyFileContext{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
 					"labels": {
 						VendorExtensible: spec.VendorExtensible{
 							Extensions: spec.Extensions{
@@ -6629,11 +8045,25 @@ func schema_microsoft_dcp_api_v2_PhysicalContainerConfig(ref common.ReferenceCal
 							},
 						},
 					},
+					"openStdin": {
+						SchemaProps: spec.SchemaProps{
+							Description: "OpenStdin keeps standard input open without allocating a terminal, so the client that starts the container can attach to it.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"disableLogCapture": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DisableLogCapture stops DCP from capturing and serving the container's stdout and stderr, which are reported as empty completed streams. The container runtime's own log store is unaffected.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
 				},
 			},
 		},
 		Dependencies: []string{
-			v2.ContainerNetworkConnectionConfig{}.OpenAPIModelName(), v2.ContainerPort{}.OpenAPIModelName(), v2.CreateFileSystem{}.OpenAPIModelName(), v2.VolumeMount{}.OpenAPIModelName(), commonapi.EnvVar{}.OpenAPIModelName(), commonapi.Label{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
+			v2.ContainerCopyFileContext{}.OpenAPIModelName(), v2.ContainerNetworkConnectionConfig{}.OpenAPIModelName(), v2.ContainerPort{}.OpenAPIModelName(), v2.CreateFileSystem{}.OpenAPIModelName(), v2.VolumeMount{}.OpenAPIModelName(), commonapi.EnvVar{}.OpenAPIModelName(), commonapi.Label{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
 	}
 }
 
@@ -7048,7 +8478,7 @@ func schema_microsoft_dcp_api_v2_PhysicalContainerImageStatus(ref common.Referen
 					},
 					"logsComplete": {
 						SchemaProps: spec.SchemaProps{
-							Description: "LogsComplete indicates that no further pull or build output is expected.",
+							Description: "LogsComplete indicates that acquisition has settled: no further pull or build output is expected, and the image no longer reads its build context. It is not reset once set.",
 							Type:        []string{"boolean"},
 							Format:      "",
 						},
@@ -7699,6 +9129,13 @@ func schema_microsoft_dcp_api_v2_PhysicalContainerSpec(ref common.ReferenceCallb
 							Ref:         ref(v2.PhysicalContainerConfig{}.OpenAPIModelName()),
 						},
 					},
+					"start": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Start requests that the controller start a created container after file preparation. Defaults to true. When false, the prepared container remains created for another component to start; a runtime start is then observed like any other lifecycle change. It may be changed from false to true, but not back to false. False is forbidden when containerID is set; referenced containers are not started by the controller.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
 					"stop": {
 						SchemaProps: spec.SchemaProps{
 							Description: "Stop requests that the tracked runtime container be stopped or prevents creation if it has not begun. Once true, it cannot be reset.",
@@ -7721,6 +9158,65 @@ func schema_microsoft_dcp_api_v2_PhysicalContainerStatus(ref common.ReferenceCal
 				Description: "PhysicalContainerStatus describes the observed runtime container.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
+					"effectiveCommand": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "EffectiveCommand contains the container command reported by runtime inspection, separately from its entrypoint.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"effectiveEntrypoint": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "EffectiveEntrypoint contains the container entrypoint reported by runtime inspection.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"effectiveEnv": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"name",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "EffectiveEnv contains environment variables reported by runtime inspection, including image and environment-file values.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(commonapi.EnvVar{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
 					"phase": {
 						SchemaProps: spec.SchemaProps{
 							Description: "Phase summarizes the runtime container lifecycle.",
@@ -7788,7 +9284,7 @@ func schema_microsoft_dcp_api_v2_PhysicalContainerStatus(ref common.ReferenceCal
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "PortMappings are the observed host bindings for runtime container ports.",
+							Description: "PortMappings are the observed host bindings for runtime container ports. They are published only while the runtime container is running or paused.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -7824,7 +9320,7 @@ func schema_microsoft_dcp_api_v2_PhysicalContainerStatus(ref common.ReferenceCal
 			},
 		},
 		Dependencies: []string{
-			v2.PhysicalContainerPortMapping{}.OpenAPIModelName(), metav1.Condition{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
+			v2.PhysicalContainerPortMapping{}.OpenAPIModelName(), commonapi.EnvVar{}.OpenAPIModelName(), metav1.Condition{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
 	}
 }
 
@@ -7872,63 +9368,6 @@ func schema_microsoft_dcp_api_v2_PhysicalContainerVolume(ref common.ReferenceCal
 		},
 		Dependencies: []string{
 			v2.PhysicalContainerVolumeSpec{}.OpenAPIModelName(), v2.PhysicalContainerVolumeStatus{}.OpenAPIModelName(), metav1.ObjectMeta{}.OpenAPIModelName()},
-	}
-}
-
-func schema_microsoft_dcp_api_v2_PhysicalContainerVolumeConfig(ref common.ReferenceCallback) common.OpenAPIDefinition {
-	return common.OpenAPIDefinition{
-		Schema: spec.Schema{
-			SchemaProps: spec.SchemaProps{
-				Description: "PhysicalContainerVolumeConfig describes a runtime volume to create.",
-				Type:        []string{"object"},
-				Properties: map[string]spec.Schema{
-					"volumeName": {
-						SchemaProps: spec.SchemaProps{
-							Description: "VolumeName is the runtime name to use when creating a new volume.",
-							Type:        []string{"string"},
-							Format:      "",
-						},
-					},
-					"removeRuntimeVolumeOnDelete": {
-						SchemaProps: spec.SchemaProps{
-							Description: "RemoveRuntimeVolumeOnDelete removes the created runtime volume when this resource is deleted. Created runtime volumes are retained by default.",
-							Type:        []string{"boolean"},
-							Format:      "",
-						},
-					},
-					"replaceExisting": {
-						SchemaProps: spec.SchemaProps{
-							Description: "ReplaceExisting removes an existing runtime volume with volumeName before creating a new one. Replacement retries non-forced removal while the existing volume is in use and never removes attached containers.",
-							Type:        []string{"boolean"},
-							Format:      "",
-						},
-					},
-					"labels": {
-						VendorExtensible: spec.VendorExtensible{
-							Extensions: spec.Extensions{
-								"x-kubernetes-list-map-keys": []interface{}{
-									"key",
-								},
-								"x-kubernetes-list-type": "map",
-							},
-						},
-						SchemaProps: spec.SchemaProps{
-							Description: "Labels contains labels to apply to a newly-created runtime volume. DCP harvesting and physical resource UID labels are reserved and set by the controller.",
-							Type:        []string{"array"},
-							Items: &spec.SchemaOrArray{
-								Schema: &spec.Schema{
-									SchemaProps: spec.SchemaProps{
-										Ref: ref(commonapi.Label{}.OpenAPIModelName()),
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-		Dependencies: []string{
-			commonapi.Label{}.OpenAPIModelName()},
 	}
 }
 
@@ -7984,27 +9423,51 @@ func schema_microsoft_dcp_api_v2_PhysicalContainerVolumeSpec(ref common.Referenc
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "PhysicalContainerVolumeSpec describes either an existing runtime volume or how to create one.",
+				Description: "PhysicalContainerVolumeSpec describes a named runtime volume to create or reuse.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
-					"volumeID": {
+					"volumeName": {
 						SchemaProps: spec.SchemaProps{
-							Description: "VolumeID identifies an existing runtime volume to track. Exactly one of volumeID or volume must be set. Container runtimes commonly use the volume name as its identifier.",
+							Description: "VolumeName is the runtime volume name to create or reuse.",
+							Default:     "",
 							Type:        []string{"string"},
 							Format:      "",
 						},
 					},
-					"volume": {
+					"removeRuntimeVolumeOnDelete": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Volume describes a runtime volume to create. Exactly one of volumeID or volume must be set.",
-							Ref:         ref(v2.PhysicalContainerVolumeConfig{}.OpenAPIModelName()),
+							Description: "RemoveRuntimeVolumeOnDelete removes the created or reused runtime volume when this resource is deleted. Runtime volumes are retained by default.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"labels": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"key",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Labels contains labels to apply to a newly-created runtime volume. DCP harvesting and physical resource UID labels are reserved and set by the controller.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(commonapi.Label{}.OpenAPIModelName()),
+									},
+								},
+							},
 						},
 					},
 				},
+				Required: []string{"volumeName"},
 			},
 		},
 		Dependencies: []string{
-			v2.PhysicalContainerVolumeConfig{}.OpenAPIModelName()},
+			commonapi.Label{}.OpenAPIModelName()},
 	}
 }
 
@@ -8210,7 +9673,7 @@ func schema_microsoft_dcp_api_v2_PhysicalProcessConfig(ref common.ReferenceCallb
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "Env contains process environment variables. These values override inherited variables with the same name.",
+							Description: "Env contains process environment variables. These values override inherited variables with the same name. DCP_ and DEBUG_SESSION-prefixed variables are excluded from both inherited and explicit environments.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{
@@ -8423,6 +9886,1772 @@ func schema_microsoft_dcp_api_v2_PhysicalProcessStatus(ref common.ReferenceCallb
 	}
 }
 
+func schema_microsoft_dcp_api_v2_ProjectCommonSpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectCommonSpec contains source configuration and lifecycle requests shared by Project kinds.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"rootDirectory": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RootDirectory is an absolute source directory on the DCP host. It does not default working directories or resolve paths; a ProjectContainer mounts it only when source.bind is set.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"start": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Start permits initial execution after preparation. Defaults to true. Once true, it cannot be reset. Stop takes precedence over start.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"stop": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Stop requests termination or prevents launch. Once true, it cannot be reset.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"rootDirectory"},
+			},
+		},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectCommonStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectCommonStatus describes launch inputs, execution, and debugging progress shared by Project kinds.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"effectiveArgs": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "EffectiveArgs contains evaluated application launch arguments.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"effectiveEnv": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"name",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "EffectiveEnv contains the evaluated application launch environment, including permitted host inheritance for processes, for the client to supply in its DAP launch request. It never includes debug adapter configuration.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(commonapi.EnvVar{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"ports": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"name",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Ports reports allocated listening addresses and selected services, independently of proxy readiness.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.LogicalPortStatus{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"debug": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Debug contains API-server-owned adapter/session observations and controller-owned target observations.",
+							Ref:         ref(v2.ProjectDebugStatus{}.OpenAPIModelName()),
+						},
+					},
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Phase summarizes Project preparation, execution, debug activity and shutdown.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"finishedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "FinishedAt is when the run ended: when the container's primary adapter process exited, including when it was stopped after the only debug session of a container tcp-connect adapter ended, or when the main debug session of a ProjectProcess ended.",
+							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
+						},
+					},
+					"exitCode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own, or for a container tcp-connect run whose adapter DCP stopped because it did not exit on its own after its only debug session ended.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"runtimeLogs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RuntimeLogs describes capture owned by the physical container, whose primary process is the adapter (see debugAdapter.captureOutput). A ProjectProcess owns no physical execution and reports no runtime capture.",
+							Ref:         ref(v2.LogSource{}.OpenAPIModelName()),
+						},
+					},
+					"sourceDirectory": {
+						SchemaProps: spec.SchemaProps{
+							Description: "SourceDirectory is the Project source directory in the execution context: rootDirectory for processes, source.containerDirectory for containers, and absent when a container declares no source.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"conditions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"type",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Conditions describe readiness and reconciliation progress.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(metav1.Condition{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v2.LogSource{}.OpenAPIModelName(), v2.LogicalPortStatus{}.OpenAPIModelName(), v2.ProjectDebugStatus{}.OpenAPIModelName(), commonapi.EnvVar{}.OpenAPIModelName(), metav1.Condition{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectContainer(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectContainer prepares user code for adapter-controlled container execution.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ObjectMeta{}.OpenAPIModelName()),
+						},
+					},
+					"spec": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(v2.ProjectContainerSpec{}.OpenAPIModelName()),
+						},
+					},
+					"status": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(v2.ProjectContainerStatus{}.OpenAPIModelName()),
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v2.ProjectContainerSpec{}.OpenAPIModelName(), v2.ProjectContainerStatus{}.OpenAPIModelName(), metav1.ObjectMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectContainerList(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectContainerList contains a list of ProjectContainer instances.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ListMeta{}.OpenAPIModelName()),
+						},
+					},
+					"items": {
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.ProjectContainer{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"items"},
+			},
+		},
+		Dependencies: []string{
+			v2.ProjectContainer{}.OpenAPIModelName(), metav1.ListMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectContainerSource(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectContainerSource locates the Project source inside the container, provided by the image or bound from the host.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"containerDirectory": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ContainerDirectory is the absolute container path holding the source.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"bind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Bind mounts rootDirectory at containerDirectory. When false, the image is expected to provide the source. A bind mount hides anything the image placed at that path, including installed dependencies or build output.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"readOnly": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ReadOnly makes the bind mount read-only. It requires bind.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"containerDirectory"},
+			},
+		},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectContainerSpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectContainerSpec identifies source code and its container launch configuration.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"rootDirectory": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RootDirectory is an absolute source directory on the DCP host. It does not default working directories or resolve paths; a ProjectContainer mounts it only when source.bind is set.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"start": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Start permits initial execution after preparation. Defaults to true. Once true, it cannot be reset. Stop takes precedence over start.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"stop": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Stop requests termination or prevents launch. Once true, it cannot be reset.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"container": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Container describes how to run the code as a container.",
+							Default:     map[string]interface{}{},
+							Ref:         ref(v2.ProjectContainerTemplate{}.OpenAPIModelName()),
+						},
+					},
+					"debugAdapter": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DebugAdapter declares the required adapter; configuration alone does not launch it.",
+							Ref:         ref(v2.ContainerDebugAdapterConfig{}.OpenAPIModelName()),
+						},
+					},
+					"source": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Source declares where the Project source lives inside the container and optionally binds it from rootDirectory. When omitted, the source location is unknown to DCP and {{sourceDirectory}} cannot be used.",
+							Ref:         ref(v2.ProjectContainerSource{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"rootDirectory", "container", "debugAdapter"},
+			},
+		},
+		Dependencies: []string{
+			v2.ContainerDebugAdapterConfig{}.OpenAPIModelName(), v2.ProjectContainerSource{}.OpenAPIModelName(), v2.ProjectContainerTemplate{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectContainerStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectContainerStatus describes the container, launch inputs, execution and debugging progress.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"effectiveArgs": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "EffectiveArgs contains evaluated application launch arguments.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"effectiveEnv": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"name",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "EffectiveEnv contains the evaluated application launch environment, including permitted host inheritance for processes, for the client to supply in its DAP launch request. It never includes debug adapter configuration.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(commonapi.EnvVar{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"ports": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"name",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Ports reports allocated listening addresses and selected services, independently of proxy readiness.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.LogicalPortStatus{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"debug": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Debug contains API-server-owned adapter/session observations and controller-owned target observations.",
+							Ref:         ref(v2.ProjectDebugStatus{}.OpenAPIModelName()),
+						},
+					},
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Phase summarizes Project preparation, execution, debug activity and shutdown.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"finishedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "FinishedAt is when the run ended: when the container's primary adapter process exited, including when it was stopped after the only debug session of a container tcp-connect adapter ended, or when the main debug session of a ProjectProcess ended.",
+							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
+						},
+					},
+					"exitCode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own, or for a container tcp-connect run whose adapter DCP stopped because it did not exit on its own after its only debug session ended.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"runtimeLogs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RuntimeLogs describes capture owned by the physical container, whose primary process is the adapter (see debugAdapter.captureOutput). A ProjectProcess owns no physical execution and reports no runtime capture.",
+							Ref:         ref(v2.LogSource{}.OpenAPIModelName()),
+						},
+					},
+					"sourceDirectory": {
+						SchemaProps: spec.SchemaProps{
+							Description: "SourceDirectory is the Project source directory in the execution context: rootDirectory for processes, source.containerDirectory for containers, and absent when a container declares no source.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"conditions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"type",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Conditions describe readiness and reconciliation progress.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(metav1.Condition{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"physicalContainerRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PhysicalContainerRef identifies the same-namespace PhysicalContainer. Cross-namespace references are not supported.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"containerRuntime": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ContainerRuntime identifies the controller-selected runtime for the prepared container.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"debugAdapterPort": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DebugAdapterPort is the prepared internal TCP listening port, absent for other adapter transports.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"debugAdapterAddress": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DebugAdapterAddress is the runtime-published host TCP endpoint for the prepared adapter listener.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"imageRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ImageRef identifies the supplied or owned PhysicalContainerImage. Cross-namespace references are not supported.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"containerID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ContainerID is the observed runtime container identity.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"containerName": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ContainerName is the observed runtime container name.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"image": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Image is the resolved runtime image reference.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"createdAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CreatedAt is the runtime container creation time.",
+							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
+						},
+					},
+					"startedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "StartedAt is the runtime container start time.",
+							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
+						},
+					},
+					"portMappings": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "PortMappings are the observed host bindings for container ports. They are published only while the runtime container is running or paused.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.PhysicalContainerPortMapping{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"startupLogs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "StartupLogs describes image acquisition capture.",
+							Ref:         ref(v2.LogSource{}.OpenAPIModelName()),
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v2.LogSource{}.OpenAPIModelName(), v2.LogicalPortStatus{}.OpenAPIModelName(), v2.PhysicalContainerPortMapping{}.OpenAPIModelName(), v2.ProjectDebugStatus{}.OpenAPIModelName(), commonapi.EnvVar{}.OpenAPIModelName(), metav1.Condition{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectContainerTemplate(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectContainerTemplate combines container launch inputs with service-backed published ports.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"imageRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ImageRef identifies a PhysicalContainerImage using <name> or <namespace>/<name>. Cross-namespace references are not supported. Exactly one of imageRef or image must be set.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"image": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Image describes an image to pull or build for this container. Exactly one of imageRef or image must be set.",
+							Ref:         ref(v2.PhysicalContainerImageConfig{}.OpenAPIModelName()),
+						},
+					},
+					"entrypoint": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Entrypoint is the container runtime entrypoint to run.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"command": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Command contains arguments passed to the container entrypoint.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"runArgs": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "RunArgs contains additional container runtime arguments passed before the image name. Arguments are passed literally and in order, without shell parsing or template expansion.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"env": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"name",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Env contains environment variables to set in the container.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(commonapi.EnvVar{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"volumeMounts": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "VolumeMounts describes volume and bind mounts for the container.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.VolumeMount{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"networks": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Networks describes LogicalContainerNetworks to attach the container to. If omitted, the container runtime chooses the default network.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.LogicalContainerNetworkConnectionConfig{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"createFiles": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "CreateFiles describes files and folders to copy into the container before it starts.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.CreateFileSystem{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"labels": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"key",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Labels contains labels to apply to a newly-created runtime container. DCP lifecycle and physical resource ownership labels are reserved and set by controllers.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(commonapi.Label{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"ports": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Ports declares named service-backed endpoints for the container. Endpoints are published while a ready debug session's launch or attach succeeded.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.LogicalContainerPort{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v2.CreateFileSystem{}.OpenAPIModelName(), v2.LogicalContainerNetworkConnectionConfig{}.OpenAPIModelName(), v2.LogicalContainerPort{}.OpenAPIModelName(), v2.PhysicalContainerImageConfig{}.OpenAPIModelName(), v2.VolumeMount{}.OpenAPIModelName(), commonapi.EnvVar{}.OpenAPIModelName(), commonapi.Label{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectDebugClientSessionStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectDebugClientSessionStatus records a client session group's lifetime. The group starts when the first of its streams has both client and adapter streams connected, and ends when none of its streams remains pending or running. The record outlives the group's session entries, so the group's outcome remains available.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"clientSessionID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ClientSessionID identifies the group; empty for the default group.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Phase is Running until the group ends, then the terminal phase of its last stream to end. An ended group does not start again and admits no new streams.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"finishedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "FinishedAt is when the group's last stream ended.",
+							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"clientSessionID", "phase"},
+			},
+		},
+		Dependencies: []string{
+			metav1.MicroTime{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectDebugExecutionStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectDebugExecutionStatus reports a host adapter process or attached container execution. Attached execution completion alone does not establish in-container process termination.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"id": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ID identifies this execution independently of its reusable operating system PID.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Phase summarizes adapter launch and process availability.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"primary": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Primary indicates that this execution started the container with the adapter as its attached primary process. A failed primary execution ends the Project run.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"pid": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PID is the host adapter process ID, absent for container executions and failed host launches.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"identityTimestamp": {
+						SchemaProps: spec.SchemaProps{
+							Description: "IdentityTimestamp identifies the process in pid for PID-reuse protection.",
+							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
+						},
+					},
+					"finishedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "FinishedAt is when launch failure, host process completion or attached execution completion was observed.",
+							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
+						},
+					},
+					"exitCode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ExitCode is the observed adapter process exit code, when known.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"conditions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"type",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Conditions describe adapter execution readiness and specific failures.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(metav1.Condition{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"id", "phase"},
+			},
+		},
+		Dependencies: []string{
+			metav1.Condition{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectDebugOptions(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectDebugOptions are the query parameters of a Project debug subresource request.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ObjectMeta{}.OpenAPIModelName()),
+						},
+					},
+					"clientSessionID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ClientSessionID groups this debug stream with others that name the same ID into one logical debug session. The session starts when its first stream connects and ends when none of its streams remains pending or running; streams of that session's child sessions supply the same ID. An ended session admits no new streams. Omitted streams form the default group. It is 1-128 characters of letters, digits, '.', '_' and '-', and requires a tcp-connect-shared adapter, whose streams share one adapter instance.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			metav1.ObjectMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectDebugProcessObservation(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectDebugProcessObservation describes the observed liveness of an adapter-reported process instance.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Phase is Unknown, Running, or Exited; Exited also covers confirmed absence or PID reuse.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"finishedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "FinishedAt records when exit or absence was confirmed, without claiming an unavailable exit code.",
+							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
+						},
+					},
+					"message": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Message describes observation failures.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			metav1.MicroTime{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectDebugProcessStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectDebugProcessStatus registers one adapter-reported process instance with its originating session. Registration fields are API-server-owned; Observation is controller-owned.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"id": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ID identifies this registration independently of reusable operating system PIDs.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Name is the diagnostic name supplied by the adapter.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"pid": {
+						SchemaProps: spec.SchemaProps{
+							Description: "PID is the reported operating system process ID, if provided.",
+							Type:        []string{"integer"},
+							Format:      "int64",
+						},
+					},
+					"attached": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Attached records an adapter-reported attachment; DCP does not take cleanup ownership of any reported target.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"containerID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ContainerID scopes a reported PID to the prepared container, never the DCP host.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"identityTimestamp": {
+						SchemaProps: spec.SchemaProps{
+							Description: "IdentityTimestamp captures local PID-reuse identity; absent when identity could not be resolved. On Linux this represents elapsed time since boot, not a wall-clock start time.",
+							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
+						},
+					},
+					"trackingError": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TrackingError reports unavailable or non-local process identity without failing the DAP session.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"observation": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Observation reports process liveness independently of session phase, without taking cleanup ownership.",
+							Default:     map[string]interface{}{},
+							Ref:         ref(v2.ProjectDebugProcessObservation{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"id"},
+			},
+		},
+		Dependencies: []string{
+			v2.ProjectDebugProcessObservation{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectDebugSessionProgress(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectDebugSessionProgress reports current connection state and facts observed during one bridge session. Milestones remain established once observed; termination and disconnection cannot reopen the connection.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Phase describes the bridge connection, independently of adapter process and target lifetimes.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"streamsConnected": {
+						SchemaProps: spec.SchemaProps{
+							Description: "StreamsConnected records that both client and adapter streams were connected.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"initializeRequested": {
+						SchemaProps: spec.SchemaProps{
+							Description: "InitializeRequested records a client initialize request.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"launchRequested": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LaunchRequested records a client launch request, not successful target startup.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"launchSucceeded": {
+						SchemaProps: spec.SchemaProps{
+							Description: "LaunchSucceeded records the adapter's successful launch response; adapters may omit initialized for launch.noDebug.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"attachRequested": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AttachRequested records a client attach request, not successful target attachment.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"attachSucceeded": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AttachSucceeded records the adapter's successful attach response.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"adapterInitialized": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AdapterInitialized records the adapter's initialized event.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"processReported": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ProcessReported records an adapter process event; Processes holds the target registrations.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"clientTerminating": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ClientTerminating records a client terminate or disconnect request.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"adapterTerminating": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AdapterTerminating records the adapter's terminated event or termination request.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"resourceTerminating": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ResourceTerminating records shutdown initiated by DCP.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"debuggeeExited": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DebuggeeExited records the adapter's exited event, not independently observed target termination.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"debuggeeExitCode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DebuggeeExitCode is the exit code supplied in the adapter's exited event. Unsigned 32-bit codes keep their bit pattern; a missing or invalid code is reported as -1.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"clientDisconnected": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ClientDisconnected records that the client stream was lost or closed.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"adapterDisconnected": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AdapterDisconnected records that the adapter stream was lost or closed.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"clientDisconnectMessage": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ClientDisconnectMessage describes client stream loss or bridge-initiated closure.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"adapterDisconnectMessage": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AdapterDisconnectMessage describes adapter stream loss or bridge-initiated closure.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"message": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Message is the current protocol diagnostic; request/response payloads and history are not retained.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+				},
+				Required: []string{"phase"},
+			},
+		},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectDebugSessionStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectDebugSessionStatus reports one debug stream's transport lifetime independently of its provider process.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"id": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ID identifies this stream independently of other sessions using the same adapter provider.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"clientSessionID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ClientSessionID is the client-provided logical debug session that this stream belongs to; empty for the default group. The group's lifetime is recorded in debug.clientSessions.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"executionID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ExecutionID references an entry in debug.executions when DCP owns its adapter process.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"progress": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Progress reports bridge-owned connection state and established DAP milestones.",
+							Ref:         ref(v2.ProjectDebugSessionProgress{}.OpenAPIModelName()),
+						},
+					},
+					"processes": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"id",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Processes reports adapter-reported targets independently of the adapter lifetime; they are removed with the session entry when it is pruned.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.ProjectDebugProcessStatus{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"processTrackingUnconfirmed": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ProcessTrackingUnconfirmed indicates targets whose local identity cannot be confirmed.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"processTrackingMessage": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ProcessTrackingMessage describes missing or unavailable target identity information.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Phase reports transport setup, established transport, normal closure, or failure.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"finishedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "FinishedAt is when session closure or failure was observed.",
+							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
+						},
+					},
+					"conditions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"type",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Conditions describe transport readiness and specific session failures.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(metav1.Condition{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"id", "phase"},
+			},
+		},
+		Dependencies: []string{
+			v2.ProjectDebugProcessStatus{}.OpenAPIModelName(), v2.ProjectDebugSessionProgress{}.OpenAPIModelName(), metav1.Condition{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectDebugStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectDebugStatus reports adapter executions and sessions independently of application status. Finished history is bounded: a session that ended successfully is removed, along with its reported processes, and an execution that finished successfully is removed once no remaining session references it, unless it is a container's primary adapter, reports a failed launch or unconfirmed descendant cleanup, or ended on its own without a zero exit code. Other entries are retained until Project deletion. A ProjectProcess stops its remaining host adapters on stop or deletion through owned PhysicalProcesses, and reports in its Ready condition message any whose termination or descendant cleanup could not be confirmed, because their executions are pruned once their exit is recorded. The lifetime of each client session group is recorded in clientSessions, which is not pruned. Active provider references are not reconstructed from this history.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"executions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"id",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Executions contains DCP-owned adapter process and shared provider observations.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.ProjectDebugExecutionStatus{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"sessions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"id",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Sessions contains pending, active, and failed debug stream observations; sessions that ended successfully are pruned.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.ProjectDebugSessionStatus{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"clientSessions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"clientSessionID",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "ClientSessions records the lifetime of each client session group independently of session history. A ProjectProcess also records its default group, which is its main debug session; a ProjectContainer records only named groups, because its run ends with its primary adapter.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.ProjectDebugClientSessionStatus{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v2.ProjectDebugClientSessionStatus{}.OpenAPIModelName(), v2.ProjectDebugExecutionStatus{}.OpenAPIModelName(), v2.ProjectDebugSessionStatus{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectProcess(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectProcess prepares user code for adapter-controlled host execution.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ObjectMeta{}.OpenAPIModelName()),
+						},
+					},
+					"spec": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(v2.ProjectProcessSpec{}.OpenAPIModelName()),
+						},
+					},
+					"status": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(v2.ProjectProcessStatus{}.OpenAPIModelName()),
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v2.ProjectProcessSpec{}.OpenAPIModelName(), v2.ProjectProcessStatus{}.OpenAPIModelName(), metav1.ObjectMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectProcessList(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectProcessList contains a list of ProjectProcess instances.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ListMeta{}.OpenAPIModelName()),
+						},
+					},
+					"items": {
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.ProjectProcess{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"items"},
+			},
+		},
+		Dependencies: []string{
+			v2.ProjectProcess{}.OpenAPIModelName(), metav1.ListMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectProcessSpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectProcessSpec identifies source code and its host process launch configuration.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"rootDirectory": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RootDirectory is an absolute source directory on the DCP host. It does not default working directories or resolve paths; a ProjectContainer mounts it only when source.bind is set.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"start": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Start permits initial execution after preparation. Defaults to true. Once true, it cannot be reset. Stop takes precedence over start.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"stop": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Stop requests termination or prevents launch. Once true, it cannot be reset.",
+							Type:        []string{"boolean"},
+							Format:      "",
+						},
+					},
+					"process": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Process describes how to run the code as a host process.",
+							Default:     map[string]interface{}{},
+							Ref:         ref(v2.ProjectProcessTemplate{}.OpenAPIModelName()),
+						},
+					},
+					"debugAdapter": {
+						SchemaProps: spec.SchemaProps{
+							Description: "DebugAdapter declares the required adapter; configuration alone does not launch it.",
+							Ref:         ref(v2.DebugAdapterConfig{}.OpenAPIModelName()),
+						},
+					},
+				},
+				Required: []string{"rootDirectory", "process", "debugAdapter"},
+			},
+		},
+		Dependencies: []string{
+			v2.DebugAdapterConfig{}.OpenAPIModelName(), v2.ProjectProcessTemplate{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectProcessStatus(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectProcessStatus describes debugging progress for adapter-controlled host execution.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"effectiveArgs": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "EffectiveArgs contains evaluated application launch arguments.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"effectiveEnv": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"name",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "EffectiveEnv contains the evaluated application launch environment, including permitted host inheritance for processes, for the client to supply in its DAP launch request. It never includes debug adapter configuration.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(commonapi.EnvVar{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"ports": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"name",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Ports reports allocated listening addresses and selected services, independently of proxy readiness.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.LogicalPortStatus{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"debug": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Debug contains API-server-owned adapter/session observations and controller-owned target observations.",
+							Ref:         ref(v2.ProjectDebugStatus{}.OpenAPIModelName()),
+						},
+					},
+					"phase": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Phase summarizes Project preparation, execution, debug activity and shutdown.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"finishedAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "FinishedAt is when the run ended: when the container's primary adapter process exited, including when it was stopped after the only debug session of a container tcp-connect adapter ended, or when the main debug session of a ProjectProcess ended.",
+							Ref:         ref(metav1.MicroTime{}.OpenAPIModelName()),
+						},
+					},
+					"exitCode": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ExitCode is the exit code of the container's primary adapter process, when available. It is not set for ProjectProcess runs, whose adapter-launched applications DCP does not own, or for a container tcp-connect run whose adapter DCP stopped because it did not exit on its own after its only debug session ended.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+					"runtimeLogs": {
+						SchemaProps: spec.SchemaProps{
+							Description: "RuntimeLogs describes capture owned by the physical container, whose primary process is the adapter (see debugAdapter.captureOutput). A ProjectProcess owns no physical execution and reports no runtime capture.",
+							Ref:         ref(v2.LogSource{}.OpenAPIModelName()),
+						},
+					},
+					"sourceDirectory": {
+						SchemaProps: spec.SchemaProps{
+							Description: "SourceDirectory is the Project source directory in the execution context: rootDirectory for processes, source.containerDirectory for containers, and absent when a container declares no source.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"conditions": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"type",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Conditions describe readiness and reconciliation progress.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(metav1.Condition{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v2.LogSource{}.OpenAPIModelName(), v2.LogicalPortStatus{}.OpenAPIModelName(), v2.ProjectDebugStatus{}.OpenAPIModelName(), commonapi.EnvVar{}.OpenAPIModelName(), metav1.Condition{}.OpenAPIModelName(), metav1.MicroTime{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ProjectProcessTemplate(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ProjectProcessTemplate combines process launch inputs with service-backed listening ports.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"executablePath": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ExecutablePath is the executable path or name to launch.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"args": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Args are arguments passed to the executable.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Type:   []string{"string"},
+										Format: "",
+									},
+								},
+							},
+						},
+					},
+					"workingDirectory": {
+						SchemaProps: spec.SchemaProps{
+							Description: "WorkingDirectory is the process working directory, defaulting to the controller working directory.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"ambientEnvironment": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AmbientEnvironment controls inheritance from the controller process environment.",
+							Default:     map[string]interface{}{},
+							Ref:         ref(v2.AmbientEnvironment{}.OpenAPIModelName()),
+						},
+					},
+					"env": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-map-keys": []interface{}{
+									"name",
+								},
+								"x-kubernetes-list-type": "map",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Env contains environment variables that override inherited values. DCP_ and DEBUG_SESSION-prefixed variables are excluded from both inherited and explicit environments.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(commonapi.EnvVar{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+					"ports": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Ports declares named service-backed endpoints for the process. Endpoints are published while a ready debug session's launch or attach succeeded.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.LogicalProcessPort{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"executablePath"},
+			},
+		},
+		Dependencies: []string{
+			v2.AmbientEnvironment{}.OpenAPIModelName(), v2.LogicalProcessPort{}.OpenAPIModelName(), commonapi.EnvVar{}.OpenAPIModelName()},
+	}
+}
+
 func schema_microsoft_dcp_api_v2_ResourceLogOptions(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -8539,6 +11768,167 @@ func schema_microsoft_dcp_api_v2_ResourceLogResponse(ref common.ReferenceCallbac
 		},
 		Dependencies: []string{
 			metav1.ObjectMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ServiceAddress(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ServiceAddress identifies one reachable transport address.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"address": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Address is an IP address or hostname without a port. IPv6 literals are enclosed in brackets.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"port": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Port is the port reachable at this address.",
+							Default:     0,
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+				},
+				Required: []string{"address", "port"},
+			},
+		},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ServiceEndpoint(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ServiceEndpoint represents resolved routing addresses for one LogicalService producer binding. Workload-owned endpoints follow their owner's availability and lifetime; caller-managed endpoints need no workload owner.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ObjectMeta{}.OpenAPIModelName()),
+						},
+					},
+					"spec": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(v2.ServiceEndpointSpec{}.OpenAPIModelName()),
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v2.ServiceEndpointSpec{}.OpenAPIModelName(), metav1.ObjectMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ServiceEndpointList(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ServiceEndpointList contains a list of ServiceEndpoint instances.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ListMeta{}.OpenAPIModelName()),
+						},
+					},
+					"items": {
+						SchemaProps: spec.SchemaProps{
+							Type: []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.ServiceEndpoint{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"items"},
+			},
+		},
+		Dependencies: []string{
+			v2.ServiceEndpoint{}.OpenAPIModelName(), metav1.ListMeta{}.OpenAPIModelName()},
+	}
+}
+
+func schema_microsoft_dcp_api_v2_ServiceEndpointSpec(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ServiceEndpointSpec describes the resolved addresses for one producer binding. The spec is immutable; changed bindings require a new endpoint.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"serviceRef": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ServiceRef identifies the LogicalService using <name> or <namespace>/<name>. Cross-namespace references are not supported.",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"addresses": {
+						VendorExtensible: spec.VendorExtensible{
+							Extensions: spec.Extensions{
+								"x-kubernetes-list-type": "atomic",
+							},
+						},
+						SchemaProps: spec.SchemaProps{
+							Description: "Addresses are alternative ways to reach the same producer binding. The transport protocol is defined by the referenced LogicalService.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Ref: ref(v2.ServiceAddress{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+				Required: []string{"serviceRef", "addresses"},
+			},
+		},
+		Dependencies: []string{
+			v2.ServiceAddress{}.OpenAPIModelName()},
 	}
 }
 

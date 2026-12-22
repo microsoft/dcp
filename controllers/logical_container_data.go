@@ -7,9 +7,10 @@ package controllers
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
-	"time"
 
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -20,20 +21,41 @@ import (
 
 type logicalContainerState int
 
+func logicalContainerPhysicalState(physical *apiv2.PhysicalContainer) logicalContainerState {
+	ready := apimeta.FindStatusCondition(physical.Status.Conditions, string(apiv2.ConditionReady))
+	switch physical.Status.Phase {
+	case apiv2.PhysicalContainerPhasePending:
+		if ready != nil && ready.Reason == string(apiv2.PhysicalContainerReasonStopRequested) {
+			return logicalContainerStateStopping
+		}
+	case apiv2.PhysicalContainerPhaseRunning:
+		if ready != nil && ready.Status == metav1.ConditionTrue {
+			return logicalContainerStateRunning
+		}
+	case apiv2.PhysicalContainerPhasePaused:
+		return logicalContainerStatePaused
+	case apiv2.PhysicalContainerPhaseExited:
+		return logicalContainerStateExited
+	case apiv2.PhysicalContainerPhaseFailed:
+		return logicalContainerStateFailed
+	case apiv2.PhysicalContainerPhaseUnknown:
+		return logicalContainerStateUnknown
+	}
+	return logicalContainerStateCreating
+}
+
 const (
 	logicalContainerStatePending logicalContainerState = iota + 1
 	logicalContainerStatePreparationFailed
-	logicalContainerStateDelete
 	logicalContainerStateExited
 	logicalContainerStateFailed
-	logicalContainerStateInvalid
 	logicalContainerStatePaused
 	logicalContainerStateRunning
-	logicalContainerStateStopFailed
 	logicalContainerStateStopped
 	logicalContainerStateStopping
 	logicalContainerStateUnknown
 	logicalContainerStateCreating
+	logicalContainerStateWaitingForExisting
 )
 
 func (state logicalContainerState) String() string {
@@ -44,20 +66,14 @@ func (state logicalContainerState) String() string {
 		return "Pending"
 	case logicalContainerStatePreparationFailed:
 		return "PreparationFailed"
-	case logicalContainerStateDelete:
-		return "Delete"
 	case logicalContainerStateExited:
 		return "Exited"
 	case logicalContainerStateFailed:
 		return "Failed"
-	case logicalContainerStateInvalid:
-		return "Invalid"
 	case logicalContainerStatePaused:
 		return "Paused"
 	case logicalContainerStateRunning:
 		return "Running"
-	case logicalContainerStateStopFailed:
-		return "StopFailed"
 	case logicalContainerStateStopped:
 		return "Stopped"
 	case logicalContainerStateStopping:
@@ -66,29 +82,38 @@ func (state logicalContainerState) String() string {
 		return "Unknown"
 	case logicalContainerStateCreating:
 		return "Creating"
+	case logicalContainerStateWaitingForExisting:
+		return "WaitingForExisting"
 	default:
 		return fmt.Sprintf("logicalContainerState(%d)", int(state))
 	}
 }
 
 type logicalContainerData struct {
-	state      logicalContainerState
-	reason     apiv2.ConditionReason
-	message    string
-	retryAfter time.Time
-	// Most recent coordination error, retained until the next attempt.
-	reconcileErr error
-	// Lifecycle key selected for creation or adopted from the inspected container.
+	state   logicalContainerState
+	reason  apiv2.ConditionReason
+	message string
+	// Records successful startup independently of temporary observation failures.
+	started bool
+	// Effective launch values and handed-off port selections.
+	effectiveCommand []string
+	effectiveEnv     []commonapi.EnvVar
+	ports            []logicalPortSelection
+	// Supplied or calculated lifecycle key for the desired container configuration.
 	lifecycleKey         string
 	physicalContainerUID types.UID
 	physicalImageUID     types.UID
+	unobservedChildren   unobservedLogicalChildren
 	lease                *statestore.ResourceLease
-	// Lease settlement failures are independent of the original reconciliation failure.
-	leaseFailureMessage string
+	leaseFailureMessage  string
 }
 
 func (data *logicalContainerData) Clone() *logicalContainerData {
 	cloned := *data
+	cloned.unobservedChildren = maps.Clone(data.unobservedChildren)
+	cloned.effectiveCommand = append([]string(nil), data.effectiveCommand...)
+	cloned.effectiveEnv = append([]commonapi.EnvVar(nil), data.effectiveEnv...)
+	cloned.ports = append([]logicalPortSelection(nil), data.ports...)
 	return &cloned
 }
 
@@ -105,12 +130,64 @@ func (data *logicalContainerData) UpdateFrom(other *logicalContainerData) bool {
 	return true
 }
 
+func (data *logicalContainerData) terminal() bool {
+	switch data.state {
+	case logicalContainerStatePreparationFailed, logicalContainerStateExited, logicalContainerStateFailed,
+		logicalContainerStateStopped:
+		return true
+	default:
+		return false
+	}
+}
+
+func (data *logicalContainerData) failMissing(message string) {
+	data.state, data.reason, data.message = logicalContainerStateFailed,
+		apiv2.LogicalContainerReasonFailedToStart, message
+	if data.started {
+		data.reason = apiv2.LogicalContainerReasonMissing
+	}
+}
+
+func (data *logicalContainerData) updateLifecycleFromPhysicalContainer(physical *apiv2.PhysicalContainer) {
+	data.state, data.reason, data.message = logicalContainerPhysicalState(physical), "", physicalStatusMessage("PhysicalContainer", physical.Status.Conditions)
+	switch data.state {
+	case logicalContainerStateCreating:
+		if data.started {
+			data.state = logicalContainerStateUnknown
+		}
+	case logicalContainerStateRunning, logicalContainerStatePaused:
+		data.started = true
+	case logicalContainerStateStopping:
+		if !data.started {
+			data.state = logicalContainerStateCreating
+		}
+	case logicalContainerStateExited:
+		data.reason = apiv2.LogicalContainerReasonCompleted
+		if physical.Spec.Stop {
+			data.state, data.reason = logicalContainerStateStopped, apiv2.LogicalContainerReasonStopped
+		}
+		if physical.Status.ExitCode != nil {
+			data.message = fmt.Sprintf("The backing container exited with code %d.", *physical.Status.ExitCode)
+		}
+	case logicalContainerStateFailed:
+		data.failMissing(data.message)
+	case logicalContainerStateUnknown:
+		if !data.started {
+			data.state = logicalContainerStateCreating
+		}
+	}
+}
+
 func (data *logicalContainerData) applyTo(container *apiv2.LogicalContainer) (objectChange, AdditionalReconciliationDelay, bool) {
-	change := noChange
+	var ports []logicalPortData
+	if data.physicalContainerUID != "" {
+		ports = data.portData(container)
+	}
+	change := projectLogicalPorts(ports, &container.Status.Ports)
 	if data.physicalContainerUID == "" {
 		change |= setValue(&container.Status.PhysicalContainerRef, "")
 	}
-	// After handoff, inline image references come from the backing physical creation spec.
+	// After handoff, inline image references come from the physical creation spec.
 	if container.Spec.Container == nil || container.Spec.Container.Image == nil || data.physicalContainerUID == "" {
 		imageRef := ""
 		if container.Spec.Container != nil && container.Spec.Container.ImageRef != "" {
@@ -118,51 +195,22 @@ func (data *logicalContainerData) applyTo(container *apiv2.LogicalContainer) (ob
 		}
 		change |= setValue(&container.Status.ImageRef, imageRef)
 	}
-	change |= setValue(&container.Status.LifecycleKey, data.lifecycleKey)
+	lifecycleKey := container.Spec.LifecycleKey
+	if data.physicalContainerUID != "" {
+		lifecycleKey = data.lifecycleKey
+	}
+	change |= setValue(&container.Status.LifecycleKey, lifecycleKey)
 	if data.physicalContainerUID == "" {
-		change |= applyLogicalContainerBackingStatus(container, &apiv2.PhysicalContainer{}, nil, false)
+		change |= applyLogicalContainerPhysicalStatus(container, &apiv2.PhysicalContainer{})
 	}
-	if data.state == logicalContainerStateInvalid {
-		for _, source := range []*apiv2.LogSource{container.Status.RuntimeLogs, container.Status.StartupLogs} {
-			if source != nil {
-				change |= setValue(&source.Complete, true)
-			}
-		}
-	}
-	if _, valid := logicalContainerProjections.project(data.state); valid &&
-		(data.reconcileErr != nil || data.leaseFailureMessage != "") {
-		phase := apiv2.LogicalContainerPhaseUnknown
-		if data.state == logicalContainerStateStopping || data.state == logicalContainerStateStopped ||
-			data.state == logicalContainerStateStopFailed {
-			phase = apiv2.LogicalContainerPhaseStopping
-		}
-		reason, message := data.reason, data.message
-		if reason == "" {
-			switch data.state {
-			case logicalContainerStatePending:
-				reason = "PhysicalResourcePreparationFailed"
-			case logicalContainerStateDelete:
-				reason = "PhysicalResourceDeletionFailed"
-			default:
-				reason = "PhysicalContainerLookupFailed"
-			}
-		}
-		if data.leaseFailureMessage != "" {
-			reason, message = "PersistenceFailed", data.leaseFailureMessage
-		}
-		change |= setValue(&container.Status.Phase, phase)
-		change |= setCondition(&container.Status.Conditions, apiv2.ConditionReady, container.Generation,
-			metav1.ConditionFalse, reason, message)
-		return change | additionalReconciliationNeeded, LongDelay, true
+	message := data.message
+	if !data.terminal() && data.leaseFailureMessage != "" {
+		message = data.leaseFailureMessage
 	}
 	projectionChange, delay, valid := logicalContainerProjections.applyWithReason(
-		data.state, data.reason, data.message,
+		data.state, data.reason, message,
 		&container.Status.Phase, &container.Status.Conditions, container.Generation,
 	)
-	if data.state == logicalContainerStatePending && !data.retryAfter.IsZero() {
-		projectionChange |= additionalReconciliationNeeded
-		delay = MonitoringDelay
-	}
 	return change | projectionChange, delay, valid
 }
 
@@ -171,55 +219,47 @@ var logicalContainerProjections = physicalResourceProjectionTable[logicalContain
 	projections: map[logicalContainerState]physicalResourceProjection[apiv2.LogicalContainerPhase]{
 		logicalContainerStatePending: {
 			phase: apiv2.LogicalContainerPhasePending, conditionStatus: metav1.ConditionFalse,
-			conditionReason: logicalContainerPreparationPendingReason,
+			conditionReason: apiv2.LogicalContainerReasonStarting,
+		},
+		logicalContainerStateWaitingForExisting: {
+			phase: apiv2.LogicalContainerPhasePending, conditionStatus: metav1.ConditionFalse,
+			conditionReason: apiv2.LogicalContainerReasonStarting, requeue: true, requeueDelay: MonitoringDelay,
 		},
 		logicalContainerStatePreparationFailed: {
 			phase: apiv2.LogicalContainerPhaseFailed, conditionStatus: metav1.ConditionFalse,
-			conditionReason: "PhysicalResourcePreparationFailed",
+			conditionReason: apiv2.LogicalContainerReasonFailedToStart,
 		},
 		logicalContainerStateCreating: {
 			phase: apiv2.LogicalContainerPhasePending, conditionStatus: metav1.ConditionFalse,
-			conditionReason: "PhysicalContainerNotReady",
+			conditionReason: apiv2.LogicalContainerReasonStarting,
 		},
 		logicalContainerStateRunning: {
 			phase: apiv2.LogicalContainerPhaseRunning, conditionStatus: metav1.ConditionTrue,
-			conditionReason: "ContainerRunning", message: "The logical container is running.",
+			conditionReason: apiv2.LogicalContainerReasonRunning, message: "The logical container is running.",
 		},
 		logicalContainerStatePaused: {
-			phase: apiv2.LogicalContainerPhasePaused, conditionStatus: metav1.ConditionFalse,
-			conditionReason: "ContainerPaused", message: "The logical container is paused.",
+			phase: apiv2.LogicalContainerPhaseRunning, conditionStatus: metav1.ConditionFalse,
+			conditionReason: apiv2.LogicalContainerReasonPaused, message: "The logical container is paused.",
 		},
 		logicalContainerStateExited: {
 			phase: apiv2.LogicalContainerPhaseExited, conditionStatus: metav1.ConditionFalse,
-			conditionReason: "ContainerExited", message: "The logical container has exited.",
+			conditionReason: apiv2.LogicalContainerReasonCompleted, message: "The logical container has exited.",
 		},
 		logicalContainerStateFailed: {
 			phase: apiv2.LogicalContainerPhaseFailed, conditionStatus: metav1.ConditionFalse,
-			conditionReason: "PhysicalContainerFailed",
+			conditionReason: apiv2.LogicalContainerReasonFailedToStart,
 		},
 		logicalContainerStateUnknown: {
 			phase: apiv2.LogicalContainerPhaseUnknown, conditionStatus: metav1.ConditionFalse,
-			conditionReason: "PhysicalContainerStateUnknown",
+			conditionReason: apiv2.LogicalContainerReasonLookupFailed, requeue: true, requeueDelay: LongDelay,
 		},
 		logicalContainerStateStopping: {
-			phase: apiv2.LogicalContainerPhaseStopping, conditionStatus: metav1.ConditionFalse,
-			conditionReason: "ContainerStopping", message: "Waiting for the physical controller to stop the runtime container.",
+			phase: apiv2.LogicalContainerPhaseRunning, conditionStatus: metav1.ConditionFalse,
+			conditionReason: apiv2.LogicalContainerReasonStopping, message: "Waiting for the physical controller to stop the runtime container.",
 		},
 		logicalContainerStateStopped: {
 			phase: apiv2.LogicalContainerPhaseExited, conditionStatus: metav1.ConditionFalse,
-			conditionReason: "ContainerStopped", message: "The logical container has stopped.",
-		},
-		logicalContainerStateStopFailed: {
-			phase: apiv2.LogicalContainerPhaseFailed, conditionStatus: metav1.ConditionFalse,
-			conditionReason: "PhysicalContainerFailed",
-		},
-		logicalContainerStateDelete: {
-			phase: apiv2.LogicalContainerPhasePending, conditionStatus: metav1.ConditionFalse,
-			conditionReason: "DeletingPhysicalResources", requeue: true,
-		},
-		logicalContainerStateInvalid: {
-			phase: apiv2.LogicalContainerPhaseFailed, conditionStatus: metav1.ConditionFalse,
-			conditionReason: apiv2.PhysicalResourceReasonOperationStateInvalid,
+			conditionReason: apiv2.LogicalContainerReasonStopped, message: "The logical container has stopped.",
 		},
 	},
 }

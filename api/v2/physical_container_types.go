@@ -57,6 +57,9 @@ const (
 )
 
 const (
+	// PhysicalContainerReasonResolvingRuntimeContainer indicates that the runtime container identity is being resolved.
+	PhysicalContainerReasonResolvingRuntimeContainer ConditionReason = "ResolvingRuntimeContainer"
+
 	// PhysicalContainerReasonDependenciesNotReady indicates that a referenced dependency is missing, terminating, or not ready.
 	PhysicalContainerReasonDependenciesNotReady ConditionReason = "DependenciesNotReady"
 
@@ -83,6 +86,10 @@ const (
 
 	// PhysicalContainerReasonStarted indicates that runtime container start completed.
 	PhysicalContainerReasonStarted ConditionReason = "Started"
+
+	// PhysicalContainerReasonAwaitingStart indicates that the container is fully prepared and waiting to be started
+	// because start is false.
+	PhysicalContainerReasonAwaitingStart ConditionReason = "AwaitingStart"
 
 	// PhysicalContainerReasonStopRequested indicates that stop completed without creating or starting the container.
 	PhysicalContainerReasonStopRequested ConditionReason = "StopRequested"
@@ -114,7 +121,8 @@ const (
 	// PhysicalContainerReasonPortMappingResolutionFailed indicates that runtime port mappings could not be resolved.
 	PhysicalContainerReasonPortMappingResolutionFailed ConditionReason = "PortMappingResolutionFailed"
 
-	// PhysicalContainerReasonRuntimeContainerMissing indicates that the runtime container was not found.
+	// PhysicalContainerReasonRuntimeContainerMissing indicates that the runtime container was not found, rather than
+	// removed by DCP on deletion.
 	PhysicalContainerReasonRuntimeContainerMissing ConditionReason = "RuntimeContainerMissing"
 
 	// PhysicalContainerReasonRuntimeContainerAlreadyTracked indicates that another PhysicalContainer tracks the runtime container.
@@ -125,6 +133,10 @@ const (
 
 	// PhysicalContainerReasonRuntimeContainerExited indicates that the runtime container has exited.
 	PhysicalContainerReasonRuntimeContainerExited ConditionReason = "RuntimeContainerExited"
+
+	// PhysicalContainerReasonRuntimeContainerStopped indicates that the runtime container exited after DCP began stopping
+	// it, at the request of spec.stop or because deletion removed the running container.
+	PhysicalContainerReasonRuntimeContainerStopped ConditionReason = "RuntimeContainerStopped"
 
 	// PhysicalContainerReasonRuntimeContainerDead indicates that the runtime reports the container as dead.
 	PhysicalContainerReasonRuntimeContainerDead ConditionReason = "RuntimeContainerDead"
@@ -154,6 +166,13 @@ type PhysicalContainerSpec struct {
 	// Container describes a runtime container to create. Exactly one of containerID or container must be set.
 	Container *PhysicalContainerConfig `json:"container,omitempty"`
 
+	// Start requests that the controller start a created container after file preparation. Defaults to true.
+	// When false, the prepared container remains created for another component to start; a runtime start
+	// is then observed like any other lifecycle change. It may be changed from false to true, but not back to false.
+	// False is forbidden when containerID is set; referenced containers are not started by the controller.
+	// +kubebuilder:default:=true
+	Start *bool `json:"start,omitempty"`
+
 	// Stop requests that the tracked runtime container be stopped or prevents creation if it has not begun.
 	// Once true, it cannot be reset.
 	Stop bool `json:"stop,omitempty"`
@@ -167,7 +186,7 @@ type PhysicalContainerConfig struct {
 
 	// MonitorPID optionally scopes a retained runtime container to another process lifetime.
 	// When set, monitorTimestamp must also be set and retainRuntimeContainer must be true.
-	// The container is stopped but not removed when the monitored process exits.
+	// The container is stopped but not removed when the monitored process exits; a container that never started is removed.
 	MonitorPID *int64 `json:"monitorPID,omitempty"`
 
 	// MonitorTimestamp identifies the process in monitorPID and guards against PID reuse.
@@ -189,6 +208,11 @@ type PhysicalContainerConfig struct {
 	// Command is the command arguments passed to the container entrypoint.
 	// +listType=atomic
 	Command []string `json:"command,omitempty"`
+
+	// RunArgs contains additional container runtime arguments passed before the image name.
+	// Arguments are passed literally and in order, without shell parsing or template expansion.
+	// +listType=atomic
+	RunArgs []string `json:"runArgs,omitempty"`
 
 	// Env contains environment variables to set in the container.
 	// +listType=map
@@ -212,11 +236,27 @@ type PhysicalContainerConfig struct {
 	// +listType=atomic
 	CreateFiles []CreateFileSystem `json:"createFiles,omitempty"`
 
+	// CopyFiles contains tar archives to copy after CreateFiles and before container startup.
+	// +listType=atomic
+	CopyFiles []ContainerCopyFileContext `json:"copyFiles,omitempty"`
+
 	// Labels contains labels to apply to a newly-created runtime container.
 	// DCP harvesting and physical resource UID labels are reserved and set by the controller.
 	// +listType=map
 	// +listMapKey=key
 	Labels []commonapi.Label `json:"labels,omitempty"`
+
+	// OpenStdin keeps standard input open without allocating a terminal, so the client that starts the container can attach to it.
+	OpenStdin bool `json:"openStdin,omitempty"`
+
+	// DisableLogCapture stops DCP from capturing and serving the container's stdout and stderr, which are reported as
+	// empty completed streams. The container runtime's own log store is unaffected.
+	DisableLogCapture bool `json:"disableLogCapture,omitempty"`
+}
+
+// ShouldStart reports whether the controller should start the created container.
+func (spec *PhysicalContainerSpec) ShouldStart() bool {
+	return spec.Start == nil || *spec.Start
 }
 
 // PhysicalContainerPortMapping describes the observed host binding for one runtime container port.
@@ -238,6 +278,19 @@ type PhysicalContainerPortMapping struct {
 // PhysicalContainerStatus describes the observed runtime container.
 // +k8s:openapi-gen=true
 type PhysicalContainerStatus struct {
+	// EffectiveCommand contains the container command reported by runtime inspection, separately from its entrypoint.
+	// +listType=atomic
+	EffectiveCommand []string `json:"effectiveCommand,omitempty"`
+
+	// EffectiveEntrypoint contains the container entrypoint reported by runtime inspection.
+	// +listType=atomic
+	EffectiveEntrypoint []string `json:"effectiveEntrypoint,omitempty"`
+
+	// EffectiveEnv contains environment variables reported by runtime inspection, including image and environment-file values.
+	// +listType=map
+	// +listMapKey=name
+	EffectiveEnv []commonapi.EnvVar `json:"effectiveEnv,omitempty"`
+
 	// Phase summarizes the runtime container lifecycle.
 	// +kubebuilder:validation:Enum=Pending;Running;Paused;Exited;Unknown;Failed
 	// +optional
@@ -268,6 +321,7 @@ type PhysicalContainerStatus struct {
 	ExitCode *int32 `json:"exitCode,omitempty"`
 
 	// PortMappings are the observed host bindings for runtime container ports.
+	// They are published only while the runtime container is running or paused.
 	// +listType=atomic
 	PortMappings []PhysicalContainerPortMapping `json:"portMappings,omitempty"`
 
@@ -308,8 +362,16 @@ func (pc *PhysicalContainer) GetResourceId() string {
 	return fmt.Sprintf("physicalcontainer-%s", pc.UID)
 }
 
+// StopFlag returns a pointer to the resource's stop request field.
+func (pc *PhysicalContainer) StopFlag() *bool {
+	return &pc.Spec.Stop
+}
+
 // GetLogSource describes the runtime capture selected by the observed container lifecycle.
 func (pc *PhysicalContainer) GetLogSource() *LogSource {
+	if pc.Spec.Container != nil && pc.Spec.Container.DisableLogCapture {
+		return &LogSource{Name: pc.Name, UID: pc.UID, Complete: true}
+	}
 	complete := pc.Status.Phase == PhysicalContainerPhaseExited || pc.Status.Phase == PhysicalContainerPhaseFailed
 	available := pc.Status.ContainerID != "" && (!pc.Status.StartedAt.IsZero() || complete)
 	if ready := apimeta.FindStatusCondition(pc.Status.Conditions, string(ConditionReady)); ready != nil &&
@@ -321,6 +383,10 @@ func (pc *PhysicalContainer) GetLogSource() *LogSource {
 		Available: available,
 		Complete:  complete,
 	}
+}
+
+func (pc *PhysicalContainer) GetLogStreams() LogStreams {
+	return capturedLogStreams(pc.GetLogSource())
 }
 
 func (*PhysicalContainer) GenericSubResources() []apiserver_resource.GenericSubResource {
@@ -391,6 +457,9 @@ func (pc *PhysicalContainer) Validate(ctx context.Context) field.ErrorList {
 		return errorList
 	}
 	if pc.Spec.Container == nil {
+		if !pc.Spec.ShouldStart() {
+			errorList = append(errorList, field.Forbidden(specPath.Child("start"), "start cannot be false when containerID is set"))
+		}
 		return errorList
 	}
 
@@ -405,7 +474,7 @@ func (pc *PhysicalContainer) Validate(ctx context.Context) field.ErrorList {
 			containerPath,
 		)...,
 	)
-	errorList = append(errorList, validateSameNamespaceResourceReference(container.ImageRef, pc.Namespace, containerPath.Child("imageRef"))...)
+	errorList = append(errorList, ValidateSameNamespaceResourceReference(container.ImageRef, pc.Namespace, containerPath.Child("imageRef"))...)
 	if container.ContainerName != "" && !validContainerNameRegexp.MatchString(container.ContainerName) {
 		errorList = append(errorList, field.Invalid(containerPath.Child("containerName"), container.ContainerName, fmt.Sprintf("containerName must match regex '%s'", validContainerName)))
 	}
@@ -419,8 +488,18 @@ func (pc *PhysicalContainer) Validate(ctx context.Context) field.ErrorList {
 	errorList = append(errorList, validateLabels(container.Labels, containerPath.Child("labels"))...)
 
 	errorList = append(errorList, validateCreateFiles(container.CreateFiles, containerPath.Child("createFiles"))...)
+	errorList = append(errorList, validateCopyFiles(container.CopyFiles, containerPath.Child("copyFiles"))...)
 
 	return errorList
+}
+
+func (pc *PhysicalContainer) PrepareForCreate(_ context.Context) {
+	pc.Generation = 1
+}
+
+func (pc *PhysicalContainer) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*PhysicalContainer)
+	prepareGenerationForUpdate(&pc.ObjectMeta, &oldResource.ObjectMeta, &pc.Spec, &oldResource.Spec)
 }
 
 func (pc *PhysicalContainer) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
@@ -431,10 +510,16 @@ func (pc *PhysicalContainer) ValidateUpdate(ctx context.Context, old runtime.Obj
 		errorList = append(errorList, field.Forbidden(field.NewPath("spec", "stop"), "stop cannot be set to false once it has been set to true"))
 	}
 
+	if oldPhysicalContainer.Spec.ShouldStart() && !pc.Spec.ShouldStart() {
+		errorList = append(errorList, field.Forbidden(field.NewPath("spec", "start"), "start cannot be set to false once it is true"))
+	}
+
 	oldSpec := oldPhysicalContainer.Spec
 	newSpec := pc.Spec
 	oldSpec.Stop = false
 	newSpec.Stop = false
+	oldSpec.Start = nil
+	newSpec.Start = nil
 	if !reflect.DeepEqual(oldSpec, newSpec) {
 		errorList = append(errorList, field.Forbidden(field.NewPath("spec"), "spec is immutable"))
 	}
@@ -473,6 +558,7 @@ func init() {
 
 // Ensure types support interfaces expected by our API server.
 var _ apiserver_resource.Object = (*PhysicalContainer)(nil)
+var _ LogStreamingResource = (*PhysicalContainer)(nil)
 var _ apiserver_resource.ObjectWithGenericSubResource = (*PhysicalContainer)(nil)
 var _ apiserver_resource.GenericSubResource = (*PhysicalContainerLogResource)(nil)
 var _ apiserver_resource.ObjectWithStatusSubResource = (*PhysicalContainer)(nil)
@@ -482,3 +568,5 @@ var _ commonapi.ListWithObjectItems[PhysicalContainer, *PhysicalContainer] = (*P
 var _ apiserver_resourcerest.ShortNamesProvider = (*PhysicalContainer)(nil)
 var _ apiserver_resourcestrategy.Validater = (*PhysicalContainer)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*PhysicalContainer)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*PhysicalContainer)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*PhysicalContainer)(nil)

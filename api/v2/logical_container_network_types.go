@@ -48,6 +48,19 @@ const (
 type LogicalContainerNetworkPhase string
 
 const (
+	// LogicalContainerNetworkReasonStarting qualifies Pending while prerequisites and creation are in progress.
+	LogicalContainerNetworkReasonStarting ConditionReason = "Starting"
+	// LogicalContainerNetworkReasonReady indicates that the backing network is available.
+	LogicalContainerNetworkReasonReady ConditionReason = "Ready"
+	// LogicalContainerNetworkReasonFailedToStart indicates that network preparation could not complete.
+	LogicalContainerNetworkReasonFailedToStart ConditionReason = "FailedToStart"
+	// LogicalContainerNetworkReasonMissing indicates that a previously available physical resource is unavailable or no longer owned.
+	LogicalContainerNetworkReasonMissing ConditionReason = "Missing"
+	// LogicalContainerNetworkReasonLookupFailed indicates that current availability cannot be confirmed.
+	LogicalContainerNetworkReasonLookupFailed ConditionReason = "LookupFailed"
+)
+
+const (
 	// LogicalContainerNetworkPhasePending indicates that the network is waiting for prerequisites or creation.
 	LogicalContainerNetworkPhasePending LogicalContainerNetworkPhase = "Pending"
 
@@ -118,7 +131,7 @@ type LogicalContainerNetworkConfig struct {
 	Labels []commonapi.Label `json:"labels,omitempty"`
 }
 
-// LogicalContainerNetworkStatus describes the observed network and its physical backing resource.
+// LogicalContainerNetworkStatus describes the observed network and its physical resource.
 // +k8s:openapi-gen=true
 type LogicalContainerNetworkStatus struct {
 	// Phase summarizes network availability.
@@ -126,7 +139,7 @@ type LogicalContainerNetworkStatus struct {
 	// +optional
 	Phase LogicalContainerNetworkPhase `json:"phase,omitempty"`
 
-	// PhysicalNetworkRef identifies the backing PhysicalContainerNetwork using <name> or <namespace>/<name>.
+	// PhysicalNetworkRef identifies the PhysicalContainerNetwork using <name> or <namespace>/<name>.
 	// Published after PhysicalContainerNetwork creation; logical consumers may use it before the container network is ready unless the network has failed.
 	// Cross-namespace references are not supported.
 	PhysicalNetworkRef string `json:"physicalNetworkRef,omitempty"`
@@ -194,11 +207,16 @@ func (network *LogicalContainerNetwork) GetResourceId() string {
 	return fmt.Sprintf("logicalcontainernetwork-%s", network.UID)
 }
 
+// GetLogStreams reports that networks expose only the system log.
+func (*LogicalContainerNetwork) GetLogStreams() LogStreams {
+	return LogStreams{}
+}
+
 func (*LogicalContainerNetwork) GenericSubResources() []apiserver_resource.GenericSubResource {
 	return []apiserver_resource.GenericSubResource{&LogicalContainerNetworkLogResource{}}
 }
 
-// LogicalContainerNetworkLogResource registers system diagnostics for a logical network and its physical backing.
+// LogicalContainerNetworkLogResource registers system diagnostics for a logical network and its physical resource.
 // +k8s:openapi-gen=false
 // +kubebuilder:object:generate=false
 type LogicalContainerNetworkLogResource struct{}
@@ -283,6 +301,15 @@ func (network *LogicalContainerNetwork) Validate(ctx context.Context) field.Erro
 	return errorList
 }
 
+func (network *LogicalContainerNetwork) PrepareForCreate(_ context.Context) {
+	network.Generation = 1
+}
+
+func (network *LogicalContainerNetwork) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*LogicalContainerNetwork)
+	prepareGenerationForUpdate(&network.ObjectMeta, &oldResource.ObjectMeta, &network.Spec, &oldResource.Spec)
+}
+
 // ValidateUpdate freezes the spec while allowing status and metadata updates, including during shutdown.
 func (network *LogicalContainerNetwork) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
 	errorList := field.ErrorList{}
@@ -323,6 +350,7 @@ func init() {
 }
 
 var _ apiserver_resource.Object = (*LogicalContainerNetwork)(nil)
+var _ LogStreamingResource = (*LogicalContainerNetwork)(nil)
 var _ apiserver_resource.ObjectWithStatusSubResource = (*LogicalContainerNetwork)(nil)
 var _ apiserver_resource.ObjectWithGenericSubResource = (*LogicalContainerNetwork)(nil)
 var _ apiserver_resource.GenericSubResource = (*LogicalContainerNetworkLogResource)(nil)
@@ -332,3 +360,5 @@ var _ commonapi.ListWithObjectItems[LogicalContainerNetwork, *LogicalContainerNe
 var _ apiserver_resourcerest.ShortNamesProvider = (*LogicalContainerNetwork)(nil)
 var _ apiserver_resourcestrategy.Validater = (*LogicalContainerNetwork)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*LogicalContainerNetwork)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*LogicalContainerNetwork)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*LogicalContainerNetwork)(nil)

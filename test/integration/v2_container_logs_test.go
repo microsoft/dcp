@@ -10,19 +10,20 @@ import (
 	"errors"
 	"io"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv1 "github.com/microsoft/dcp/api/v1"
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/containers"
 	"github.com/microsoft/dcp/internal/dcpclient"
 	"github.com/microsoft/dcp/internal/statestore"
+	"github.com/microsoft/dcp/internal/testutil/containertest"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/testutil"
@@ -51,13 +52,90 @@ func readV2ContainerLog[T commonapi.ObjectStruct, PT commonapi.PObjectStruct[T]]
 	return string(contents), closeErr
 }
 
+// Verifies that a runtime inspection failure keeps PhysicalContainer and LogicalContainer Running with
+// the same incomplete log source, and the same stdout follower receives output during and after the failure.
+func TestV2LogicalContainerLogFollowerSurvivesInspectionFailure(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	t.Cleanup(cancel)
+	namespace := createV2ExecNamespace(t, ctx, client, containertest.UniqueName(t, "v2-inspection-log-follow"))
+	runtimeName := namespace.Name + "-runtime"
+	runtimeID := runExistingTestContainer(t, ctx, runtimeName, namespace.Name+"-image")
+	logical := &apiv2.LogicalContainer{
+		ObjectMeta: metav1.ObjectMeta{Name: "container", Namespace: namespace.Name},
+		Spec: apiv2.LogicalContainerSpec{Mode: apiv2.LogicalContainerModeExisting,
+			ContainerName: runtimeName},
+	}
+	require.NoError(t, client.Create(ctx, logical))
+	running := waitObjectAssumesState(t, ctx, logical.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
+		return current.Status.Phase == apiv2.LogicalContainerPhaseRunning, nil
+	})
+	require.NoError(t, containerOrchestrator.SimulateContainerLogging(runtimeID, apiv1.LogStreamSourceStdout, []byte("history\n")))
+	follower, followErr := openV2ContainerLog(ctx, logical, apiv2.ResourceLogOptions{Follow: true})
+	require.NoError(t, followErr)
+	defer func() { require.NoError(t, follower.Close()) }()
+	history := make([]byte, len("history\n"))
+	_, historyErr := io.ReadFull(follower, history)
+	require.NoError(t, historyErr)
+	require.Equal(t, "history\n", string(history))
+	physical := &apiv2.PhysicalContainer{ObjectMeta: metav1.ObjectMeta{
+		Name: running.Status.PhysicalContainerRef, Namespace: namespace.Name,
+	}}
+	require.NoError(t, client.Get(ctx, physical.NamespacedName(), physical))
+	require.Equal(t, apiv2.PhysicalContainerPhaseRunning, physical.Status.Phase)
+	require.False(t, physical.GetLogSource().Complete)
+	require.Equal(t, running.Status.RuntimeLogs, physical.GetLogSource())
+	resetInspection := containerOrchestrator.FailInspectContainer(runtimeName, errors.New("transient container inspection failure"))
+	t.Cleanup(resetInspection)
+	inspectionCount := containerOrchestrator.InspectContainerCallCount(runtimeName)
+	require.NoError(t, client.Patch(ctx, physical, ctrl_client.RawPatch(types.MergePatchType,
+		[]byte(`{"metadata":{"annotations":{"inspect":"unavailable"}}}`))))
+	inspections := func() int { return containerOrchestrator.InspectContainerCallCount(runtimeName) }
+	waitReconciledObservations(t, ctx, inspectionCount, inspections)
+	require.NoError(t, client.Get(ctx, physical.NamespacedName(), physical))
+	require.Equal(t, apiv2.PhysicalContainerPhaseRunning, physical.Status.Phase)
+	require.False(t, physical.GetLogSource().Complete)
+	unavailable := &apiv2.LogicalContainer{}
+	require.NoError(t, client.Get(ctx, logical.NamespacedName(), unavailable))
+	require.Equal(t, apiv2.LogicalContainerPhaseRunning, unavailable.Status.Phase)
+	require.Equal(t, physical.GetLogSource(), unavailable.Status.RuntimeLogs)
+	require.NoError(t, containerOrchestrator.SimulateContainerLogging(runtimeID, apiv1.LogStreamSourceStdout, []byte("while-unavailable\n")))
+	continued := make([]byte, len("while-unavailable\n"))
+	_, continuedErr := io.ReadFull(follower, continued)
+	require.NoError(t, continuedErr)
+	require.Equal(t, "while-unavailable\n", string(continued))
+	recoveryCount := inspections()
+	resetInspection()
+	require.NoError(t, client.Patch(ctx, physical, ctrl_client.RawPatch(types.MergePatchType,
+		[]byte(`{"metadata":{"annotations":{"inspect":"recovered"}}}`))))
+	waitReconciledObservations(t, ctx, recoveryCount, inspections)
+	recovered := waitObjectAssumesState(t, ctx, logical.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
+		return current.Status.Phase == apiv2.LogicalContainerPhaseRunning, nil
+	})
+	require.Equal(t, runtimeID, recovered.Status.ContainerID)
+	require.Equal(t, running.Status.RuntimeLogs, recovered.Status.RuntimeLogs)
+	require.NoError(t, client.Get(ctx, physical.NamespacedName(), physical))
+	require.Equal(t, apiv2.PhysicalContainerPhaseRunning, physical.Status.Phase)
+	require.Equal(t, running.Status.RuntimeLogs, physical.GetLogSource())
+	require.NoError(t, containerOrchestrator.SimulateContainerLogging(runtimeID, apiv1.LogStreamSourceStdout, []byte("after-recovery\n")))
+	recoveredOutput := make([]byte, len("after-recovery\n"))
+	_, recoveredErr := io.ReadFull(follower, recoveredOutput)
+	require.NoError(t, recoveredErr)
+	require.Equal(t, "after-recovery\n", string(recoveredOutput))
+	require.NoError(t, client.Delete(ctx, logical))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, logical)
+	remaining, readErr := io.ReadAll(follower)
+	require.NoError(t, readErr)
+	require.Empty(t, remaining)
+}
+
 // Verifies that namespaced logical and physical log endpoints expose identical stdout and stderr,
 // share physical capture identity, and reject invalid sources before streaming.
 func TestV2ContainerLogEndpointsShareRuntimeOutput(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-container-log-output")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-container-log-output"))
 	container := &apiv2.LogicalContainer{
 		ObjectMeta: metav1.ObjectMeta{Name: "container", Namespace: namespace.Name},
 		Spec: apiv2.LogicalContainerSpec{Container: &apiv2.LogicalContainerConfig{
@@ -103,7 +181,7 @@ func TestV2ContainerStartupLogsExposeOwnedImagePull(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-image-startup-pull")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-image-startup-pull"))
 	source := namespace.Name + "-source"
 	releasePull := containerOrchestrator.BlockPullImage(source)
 	defer releasePull()
@@ -164,7 +242,7 @@ func TestV2ContainerStartupLogsCompleteAfterPreparationFailure(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 			defer cancel()
-			namespace := createActiveV2Namespace(t, ctx, "v2-preparation-logs-"+testCase.name)
+			namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-preparation-logs-"+testCase.name))
 			runtimeNetworkName := namespace.Name + "-network"
 			_, createErr := containerOrchestrator.CreateNetwork(ctx, containers.CreateNetworkOptions{Name: runtimeNetworkName})
 			require.NoError(t, createErr)
@@ -220,9 +298,20 @@ func TestV2ContainerStartupLogsCompleteAfterPreparationFailure(t *testing.T) {
 			failed := waitObjectAssumesState(t, ctx, logical.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
 				return current.Status.Phase == apiv2.LogicalContainerPhaseFailed, nil
 			})
-			requireReadyCondition(t, failed.Status.Conditions, metav1.ConditionFalse, "LogicalNetworkFailed")
+			requireReadyCondition(t, failed.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalContainerReasonFailedToStart)
 			require.Empty(t, failed.Status.PhysicalContainerRef)
 			waitPullImageCallCount(t, ctx, source, 1)
+			draining := waitObjectAssumesState(t, ctx, logical.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
+				return current.Status.StartupLogs != nil && current.Status.StartupLogs.Available &&
+					(!testCase.pullFails || current.Status.StartupLogs.Complete), nil
+			})
+			require.Equal(t, apiv2.LogicalContainerPhaseFailed, draining.Status.Phase)
+			if !testCase.pullFails {
+				require.False(t, draining.Status.StartupLogs.Complete)
+			}
+			pulling := &apiv2.PhysicalContainerImage{}
+			require.NoError(t, client.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: draining.Status.StartupLogs.Name}, pulling))
+			require.Equal(t, pulling.GetLogSource(), draining.Status.StartupLogs)
 			require.ErrorIs(t, testStateStore.VerifyResourceLeaseHeld(ctx, logical, testResourceLeaseOwner), statestore.ErrResourceLeaseNotHeld)
 			releasePull()
 			image := waitObjectAssumesState(t, ctx,
@@ -245,7 +334,7 @@ func TestV2ContainerStartupLogsCompleteAfterPreparationFailure(t *testing.T) {
 			}
 			require.NoError(t, client.Get(ctx, logical.NamespacedName(), failed))
 			require.Equal(t, apiv2.LogicalContainerPhaseFailed, failed.Status.Phase)
-			requireReadyCondition(t, failed.Status.Conditions, metav1.ConditionFalse, "LogicalNetworkFailed")
+			requireReadyCondition(t, failed.Status.Conditions, metav1.ConditionFalse, apiv2.LogicalContainerReasonFailedToStart)
 			require.Equal(t, image.GetLogSource(), failed.Status.StartupLogs)
 			require.Zero(t, containerOrchestrator.CreateContainerCallCount(logical.Spec.ContainerName))
 			require.NoError(t, client.Delete(ctx, logical))
@@ -261,7 +350,7 @@ func TestV2ImageSystemLogsFollowLogicalOwnership(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-image-system-owner")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-image-system-owner"))
 	source := namespace.Name + "-source"
 	containerOrchestrator.FailNextPullImage(source, errors.New("owned-image-system-log-test"))
 	noRetries := int32(0)
@@ -296,7 +385,7 @@ func TestV2ContainerStartupLogsExcludeReferencedImageBuild(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-image-startup-build")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-image-startup-build"))
 	image := &apiv2.PhysicalContainerImage{
 		ObjectMeta: metav1.ObjectMeta{Name: "shared-image", Namespace: namespace.Name},
 		Spec: apiv2.PhysicalContainerImageSpec{Image: &apiv2.PhysicalContainerImageConfig{
@@ -337,77 +426,13 @@ func TestV2ContainerStartupLogsExcludeReferencedImageBuild(t *testing.T) {
 	require.NotContains(t, firstSystem, "Building PhysicalContainerImage")
 }
 
-// Verifies that physical deletion stays held while a logical-only follower remains active,
-// and logical deletion releases the backing and finishes the follower.
-func TestV2LogicalContainerLogFollowerKeepsBackingUntilLogicalDeletion(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-	server, _, startErr := StartTestEnvironment(t, ctx,
-		NamespaceController|LogicalContainerController|PhysicalContainerController,
-		t.Name(), t.TempDir())
-	require.NoError(t, startErr)
-	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "logical-only-log-follow"}}
-	require.NoError(t, server.Client.Create(ctx, namespace))
-	waitObjectAssumesStateEx(t, ctx, server.Client, namespace.NamespacedName(), func(current *apiv2.Namespace) (bool, error) {
-		return current.Status.Phase == apiv2.NamespacePhaseActive, nil
-	})
-	orchestrator := server.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
-	runtimeID, runErr := orchestrator.RunContainer(ctx, containers.RunContainerOptions{
-		CreateContainerOptions: containers.CreateContainerOptions{Name: "logical-only-runtime", Image: "existing-image"},
-	})
-	require.NoError(t, runErr)
-	container := &apiv2.LogicalContainer{
-		ObjectMeta: metav1.ObjectMeta{Name: "container", Namespace: namespace.Name},
-		Spec:       apiv2.LogicalContainerSpec{Mode: apiv2.LogicalContainerModeExisting, ContainerName: "logical-only-runtime"},
-	}
-	require.NoError(t, server.Client.Create(ctx, container))
-	running := waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
-		return current.Status.Phase == apiv2.LogicalContainerPhaseRunning, nil
-	})
-	require.NoError(t, orchestrator.SimulateContainerLogging(runtimeID, apiv1.LogStreamSourceStdout, []byte("history\n")))
-	// EOF is the behavior under test; bound a regression independently of environment shutdown.
-	streamCtx, cancelStream := context.WithTimeout(ctx, 15*time.Second)
-	defer cancelStream()
-	gvr := container.GetGroupVersionResource()
-	follower, followErr := server.RestClient.Get().
-		AbsPath("/apis", gvr.Group, gvr.Version, "namespaces", namespace.Name, gvr.Resource, container.Name, apiv2.LogSubresourceName).
-		SpecificallyVersionedParams(&apiv2.ResourceLogOptions{Follow: true},
-			runtime.NewParameterCodec(dcpclient.NewScheme()), apiv2.GroupVersion).Stream(streamCtx)
-	require.NoError(t, followErr)
-	defer func() { require.NoError(t, follower.Close()) }()
-	history := make([]byte, len("history\n"))
-	_, historyErr := io.ReadFull(follower, history)
-	require.NoError(t, historyErr)
-	require.Equal(t, "history\n", string(history))
-	physical := &apiv2.PhysicalContainer{}
-	require.NoError(t, server.Client.Get(ctx, types.NamespacedName{
-		Namespace: namespace.Name, Name: running.Status.PhysicalContainerRef,
-	}, physical))
-	require.NoError(t, server.Client.Delete(ctx, physical))
-	waitObjectAssumesStateEx(t, ctx, server.Client, physical.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
-		return !current.DeletionTimestamp.IsZero(), nil
-	})
-	require.NoError(t, orchestrator.SimulateContainerLogging(runtimeID, apiv1.LogStreamSourceStdout, []byte("held\n")))
-	held := make([]byte, len("held\n"))
-	_, heldErr := io.ReadFull(follower, held)
-	require.NoError(t, heldErr)
-	require.Equal(t, "held\n", string(held))
-	require.NoError(t, server.Client.Delete(ctx, container))
-	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, physical)
-	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, container)
-	remaining, readErr := io.ReadAll(follower)
-	require.NoError(t, readErr)
-	require.Empty(t, remaining)
-}
-
 // Verifies that physical and logical stdout followers finish after confirmed runtime removal,
 // even when their API resources remain present.
 func TestV2ContainerLogFollowersEndWhenRuntimeIsRemoved(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-runtime-log-removal")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-runtime-log-removal"))
 	runtimeName := namespace.Name + "-runtime"
 	runtimeID := runExistingTestContainer(t, ctx, runtimeName, "log-runtime-removal-image")
 	container := &apiv2.LogicalContainer{
@@ -458,7 +483,7 @@ func TestV2ContainerLogFollowersHaveIndependentLifetimes(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	namespace := createActiveV2Namespace(t, ctx, "v2-container-log-follow")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-container-log-follow"))
 	runtimeName := namespace.Name + "-runtime"
 	runtimeID := runExistingTestContainer(t, ctx, runtimeName, "log-follow-image")
 	container := &apiv2.LogicalContainer{

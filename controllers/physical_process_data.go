@@ -6,6 +6,7 @@
 package controllers
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -23,7 +24,6 @@ type physicalProcessState int
 
 const (
 	physicalProcessStateExited physicalProcessState = iota + 1
-	physicalProcessStateInspectFailed
 	physicalProcessStateInvalid
 	physicalProcessStateLaunch
 	physicalProcessStateLaunchFailed
@@ -44,8 +44,6 @@ func (state physicalProcessState) String() string {
 		return "Unset"
 	case physicalProcessStateExited:
 		return "Exited"
-	case physicalProcessStateInspectFailed:
-		return "InspectFailed"
 	case physicalProcessStateInvalid:
 		return "Invalid"
 	case physicalProcessStateLaunch:
@@ -75,6 +73,10 @@ func (state physicalProcessState) String() string {
 	}
 }
 
+type physicalProcessExitWatch struct {
+	cancel context.CancelFunc
+}
+
 type physicalProcessData struct {
 	resourceUID        types.UID
 	state              physicalProcessState
@@ -89,6 +91,7 @@ type physicalProcessData struct {
 	stdout             *logs.CaptureFile
 	stderr             *logs.CaptureFile
 	outputComplete     bool
+	exitWatch          *physicalProcessExitWatch
 }
 
 func (data *physicalProcessData) Clone() *physicalProcessData {
@@ -106,6 +109,7 @@ func (data *physicalProcessData) Clone() *physicalProcessData {
 		stdout:             data.stdout,
 		stderr:             data.stderr,
 		outputComplete:     data.outputComplete,
+		exitWatch:          data.exitWatch,
 	}
 }
 
@@ -125,7 +129,7 @@ func (data *physicalProcessData) UpdateFrom(other *physicalProcessData) bool {
 		data.cleanupUnconfirmed != other.cleanupUnconfirmed ||
 		data.stdout != other.stdout || data.stderr != other.stderr ||
 		data.outputComplete != other.outputComplete ||
-		!data.retryAfter.Equal(other.retryAfter)
+		!data.retryAfter.Equal(other.retryAfter) || data.exitWatch != other.exitWatch
 	if updated {
 		*data = *other.Clone()
 	}
@@ -209,11 +213,6 @@ var physicalProcessProjections = physicalResourceProjectionTable[physicalProcess
 			phase: apiv2.PhysicalProcessPhaseExited, conditionStatus: metav1.ConditionFalse,
 			conditionReason: apiv2.PhysicalProcessReasonRuntimeProcessMissing,
 			message:         "Runtime process was not found.",
-		},
-		physicalProcessStateInspectFailed: {
-			phase: apiv2.PhysicalProcessPhaseUnknown, conditionStatus: metav1.ConditionFalse,
-			conditionReason: apiv2.PhysicalProcessReasonRuntimeProcessInspectFailed,
-			requeue:         true, requeueDelay: LongDelay,
 		},
 		physicalProcessStateResolveRetry: {
 			phase: apiv2.PhysicalProcessPhasePending, conditionStatus: metav1.ConditionFalse,
