@@ -79,6 +79,11 @@ func (s *CommandService) Name() string {
 }
 
 func (s *CommandService) Run(ctx context.Context) error {
+	// With CommandServiceRunOptionDontTerminate the command would outlive an already-ended service lifetime.
+	if ctx.Err() != nil {
+		return nil
+	}
+
 	// Forwarding continues until the command exits, even if Run returns earlier (CommandServiceRunOptionDontTerminate),
 	// so that the command output is not lost and the command never writes to a closed pipe.
 	var stderrWriter io.Closer
