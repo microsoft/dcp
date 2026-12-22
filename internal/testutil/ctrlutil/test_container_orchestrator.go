@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	std_slices "slices"
 	"strings"
@@ -40,6 +41,7 @@ import (
 	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/maps"
 	"github.com/microsoft/dcp/pkg/osutil"
+	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/randdata"
 	"github.com/microsoft/dcp/pkg/slices"
 	"github.com/microsoft/dcp/pkg/testutil"
@@ -73,6 +75,7 @@ const (
 	operationRemoveContainer
 	operationPullImage
 	operationInspectImage
+	operationNextInspectImage
 	operationBuildImage
 	operationCreateNetwork
 	operationPostCreateNetwork
@@ -82,11 +85,22 @@ const (
 	operationRemoveVolume
 	operationPostRemoveVolume
 	operationInspectVolume
+	operationExecContainer
+	operationStartAttachedContainer
+	operationCopyFiles
+	operationInspectContainer
+	operationStopContainer
 )
 
 type testContainerOperationKey struct {
 	operation  testContainerOperation
 	resourceID string
+}
+
+// blockedOperationFailure holds one operation attempt until released, then fails that attempt.
+type blockedOperationFailure struct {
+	release chan struct{}
+	err     error
 }
 
 // TestContainerOrchestrator simulates container runtime operations for tests.
@@ -102,11 +116,16 @@ type TestContainerOrchestrator struct {
 	containersToFail         map[string]containerExit
 	containersToHealthcheck  map[string]containers.ContainerHealthcheck
 	execs                    map[string]*containerExec
+	execExitCodes            map[string]int32
 	createFiles              map[string][]*containerCreateFile
+	createdContainerStatuses map[string]containers.ContainerStatus
+	createdContainerEnvs     map[string]map[string]string
 	operationCallCounts      map[testContainerOperationKey]int
 	operationBlocks          map[testContainerOperationKey]chan struct{}
 	operationErrors          map[testContainerOperationKey][]error
+	blockedOperationFailures map[testContainerOperationKey]*blockedOperationFailure
 	operationResultOmissions map[testContainerOperationKey]bool
+	buildImageOptions        map[string]containers.BuildImageOptions
 	containerEventsWatcher   *pubsub.SubscriptionSet[containers.EventMessage]
 	networkEventsWatcher     *pubsub.SubscriptionSet[containers.EventMessage]
 	attachHandler            ContainerAttachHandler
@@ -114,6 +133,7 @@ type TestContainerOrchestrator struct {
 	socketFilePath           string
 	mutex                    *sync.Mutex
 	lifetimeCtx              context.Context
+	cancelLifetime           context.CancelFunc
 	log                      logr.Logger
 }
 
@@ -138,10 +158,12 @@ type containerStartupLogs struct {
 }
 
 type containerExec struct {
-	stdout   io.WriteCloser
-	stderr   io.WriteCloser
-	exited   bool
-	exitChan chan int32
+	options          containers.ExecContainerOptions
+	stdout           io.WriteCloser
+	stderr           io.WriteCloser
+	exited           bool
+	exitChan         chan int32
+	stopCancellation func() bool
 }
 
 type containerCreateFile struct {
@@ -189,6 +211,7 @@ func NewTestContainerOrchestrator(
 	opts TestContainerOrchestratorOption,
 ) (*TestContainerOrchestrator, error) {
 	now := time.Now()
+	orchestratorCtx, cancelLifetime := context.WithCancel(lifetimeCtx)
 
 	to := &TestContainerOrchestrator{
 		runtimeHealthy: true,
@@ -219,21 +242,29 @@ func NewTestContainerOrchestrator(
 		containersToFail:         map[string]containerExit{},
 		containersToHealthcheck:  map[string]containers.ContainerHealthcheck{},
 		createFiles:              map[string][]*containerCreateFile{},
+		createdContainerStatuses: map[string]containers.ContainerStatus{},
+		createdContainerEnvs:     map[string]map[string]string{},
 		operationCallCounts:      map[testContainerOperationKey]int{},
 		operationBlocks:          map[testContainerOperationKey]chan struct{}{},
 		operationErrors:          map[testContainerOperationKey][]error{},
+		blockedOperationFailures: map[testContainerOperationKey]*blockedOperationFailure{},
 		operationResultOmissions: map[testContainerOperationKey]bool{},
+		buildImageOptions:        map[string]containers.BuildImageOptions{},
 		mutex:                    &sync.Mutex{},
-		lifetimeCtx:              lifetimeCtx,
+		lifetimeCtx:              orchestratorCtx,
+		cancelLifetime:           cancelLifetime,
 		log:                      log,
 	}
 
-	to.containerEventsWatcher = pubsub.NewSubscriptionSet(to.doWatchContainers, lifetimeCtx)
-	to.networkEventsWatcher = pubsub.NewSubscriptionSet(to.doWatchNetworks, lifetimeCtx)
+	to.containerEventsWatcher = pubsub.NewSubscriptionSet(to.doWatchContainers, orchestratorCtx)
+	to.networkEventsWatcher = pubsub.NewSubscriptionSet(to.doWatchNetworks, orchestratorCtx)
 
 	var err error
 	if opts&TcoOptionEnableSocketListener != 0 {
 		err = setupSocketListener(to)
+		if err != nil {
+			cancelLifetime()
+		}
 	}
 
 	return to, err
@@ -567,6 +598,10 @@ func (to *TestContainerOrchestrator) Close() error {
 	to.mutex.Lock()
 	defer to.mutex.Unlock()
 
+	if to.cancelLifetime != nil {
+		to.cancelLifetime()
+	}
+
 	var allCloseErrors error = nil
 
 	if to.socketServer != nil {
@@ -700,15 +735,21 @@ type testContainer struct {
 	Mounts         []containers.VolumeMount             `json:"mounts,omitempty"`
 	NetworkAliases map[string][]string                  `json:"networkAliases,omitempty"`
 	Args           []string                             `json:"args,omitempty"`
+	Entrypoint     []string                             `json:"entrypoint,omitempty"`
 	Env            map[string]string                    `json:"env,omitempty"`
 	Labels         map[string]string                    `json:"labels,omitempty"`
 	Health         *containers.InspectedContainerHealth `json:"health,omitempty"`
 	healthcheck    containers.ContainerHealthcheck
-	stdoutLog      *testutil.BufferWriter
-	stderrLog      *testutil.BufferWriter
+	// openStdin records whether the container was created to accept standard input from an attached start.
+	openStdin bool
+	stdoutLog *testutil.BufferWriter
+	stderrLog *testutil.BufferWriter
 
 	// Tracks attached terminal processes.
 	terminalProcesses []*termpty.PseudoTerminalProcess
+
+	// Tracks attached starts, which end when the container stops.
+	attachedStarts []*containerExec
 }
 
 type testImage struct {
@@ -1033,7 +1074,9 @@ func (to *TestContainerOrchestrator) RemoveNetworks(ctx context.Context, options
 }
 
 func (to *TestContainerOrchestrator) InspectNetworks(ctx context.Context, options containers.InspectNetworksOptions) ([]containers.InspectedNetwork, error) {
-	to.recordInspectNetworksOperation(options.Networks)
+	if operationErr := to.recordResourceOperations(ctx, operationInspectNetwork, options.Networks); operationErr != nil {
+		return nil, operationErr
+	}
 
 	to.mutex.Lock()
 	defer to.mutex.Unlock()
@@ -1269,12 +1312,43 @@ func (to *TestContainerOrchestrator) FailNextCreateContainer(name string, create
 	to.queueOperationError(operationCreateContainer, name, createErr)
 }
 
-func (to *TestContainerOrchestrator) FailNextCreateContainerAfterCreation(name string, createErr error) {
+// BlockAndFailNextCreateContainer fails the next creation of the named container with the specified error, holding
+// that counted attempt until the returned function is called or the attempt is cancelled. A cancelled attempt reports
+// both the injected failure and the cancellation. A nil error selects a default simulated failure.
+func (to *TestContainerOrchestrator) BlockAndFailNextCreateContainer(name string, createErr error) func() {
+	if createErr == nil {
+		createErr = errors.New("simulated container create failure")
+	}
+
+	return to.blockAndFailNextOperation(operationCreateContainer, name, createErr)
+}
+
+// ScheduleContainerCreationWithPostCreateFailure makes the next creation return the created container ID with an injected error.
+// A nil error selects a default simulated failure.
+func (to *TestContainerOrchestrator) ScheduleContainerCreationWithPostCreateFailure(name string, createErr error) {
 	if createErr == nil {
 		createErr = errors.New("simulated post-create container failure")
 	}
 
 	to.queueOperationError(operationPostCreateContainer, name, createErr)
+}
+
+// SetNextCreatedContainerStatus makes the next creation of the named container report the specified runtime status
+// instead of created.
+func (to *TestContainerOrchestrator) SetNextCreatedContainerStatus(name string, status containers.ContainerStatus) {
+	to.mutex.Lock()
+	defer to.mutex.Unlock()
+
+	to.createdContainerStatuses[name] = status
+}
+
+// SetNextCreatedContainerEnv makes the next creation of the named container include the specified image-default
+// environment variables; variables configured for the container replace same-named defaults.
+func (to *TestContainerOrchestrator) SetNextCreatedContainerEnv(name string, env map[string]string) {
+	to.mutex.Lock()
+	defer to.mutex.Unlock()
+
+	to.createdContainerEnvs[name] = std_maps.Clone(env)
 }
 
 func (to *TestContainerOrchestrator) CreateContainerCallCount(name string) int {
@@ -1289,7 +1363,23 @@ func (to *TestContainerOrchestrator) FailNextRemoveContainer(name string, remove
 	to.queueOperationError(operationRemoveContainer, name, removeErr)
 }
 
-// BlockRemoveContainerAfterFailures queues removal failures and blocks subsequent attempts until released.
+// BlockAndFailNextRemoveContainer fails the next removal of the named container with the specified error, holding
+// that counted attempt until the returned function is called or the attempt is cancelled. A cancelled attempt reports
+// both the injected failure and the cancellation. A nil error selects a default simulated failure.
+func (to *TestContainerOrchestrator) BlockAndFailNextRemoveContainer(name string, removeErr error) func() {
+	if removeErr == nil {
+		removeErr = errors.New("simulated container removal failure")
+	}
+
+	return to.blockAndFailNextOperation(operationRemoveContainer, name, removeErr)
+}
+
+// BlockRemoveContainer blocks removal of the named container until the returned function is called.
+func (to *TestContainerOrchestrator) BlockRemoveContainer(name string) func() {
+	return to.BlockRemoveContainerAfterFailures(name)
+}
+
+// BlockRemoveContainerAfterFailures queues the specified removal failures, then blocks subsequent attempts until released.
 func (to *TestContainerOrchestrator) BlockRemoveContainerAfterFailures(name string, failures ...error) func() {
 	queuedFailures := make([]error, len(failures))
 	for index, failure := range failures {
@@ -1306,10 +1396,35 @@ func (to *TestContainerOrchestrator) RemoveContainerCallCount(name string) int {
 	return to.operationCallCount(operationRemoveContainer, name)
 }
 
-func (to *TestContainerOrchestrator) recordRemoveContainerOperationLocked(name string) (chan struct{}, error) {
-	key := testContainerOperationKey{operation: operationRemoveContainer, resourceID: name}
-	to.operationCallCounts[key]++
-	return to.operationBlocks[key], to.nextOperationErrorLocked(key)
+// BlockInspectContainer holds inspections including the container, by name or ID, until released or cancelled.
+func (to *TestContainerOrchestrator) BlockInspectContainer(name string) func() {
+	return to.blockOperation(operationInspectContainer, name)
+}
+
+// FailInspectContainer persistently fails inspection of the container by name or ID until reset.
+// Other containers are still inspected, returning partial results with ErrIncomplete, as Docker and Podman do.
+// A nil error selects a default simulated failure.
+func (to *TestContainerOrchestrator) FailInspectContainer(name string, inspectErr error) func() {
+	if inspectErr == nil {
+		inspectErr = errors.New("simulated container inspection failure")
+	}
+
+	return to.failOperation(operationInspectContainer, name, inspectErr)
+}
+
+// InspectContainerCallCount reports inspection attempts including the container, by name or ID.
+func (to *TestContainerOrchestrator) InspectContainerCallCount(name string) int {
+	return to.operationCallCount(operationInspectContainer, name)
+}
+
+// BlockStopContainers holds stops including the container, by name or ID, until released or cancelled.
+func (to *TestContainerOrchestrator) BlockStopContainers(name string) func() {
+	return to.blockOperation(operationStopContainer, name)
+}
+
+// StopContainerCallCount reports stop attempts including the container, by name or ID.
+func (to *TestContainerOrchestrator) StopContainerCallCount(name string) int {
+	return to.operationCallCount(operationStopContainer, name)
 }
 
 func (to *TestContainerOrchestrator) FailInspectImage(image string, inspectErr error) func() {
@@ -1317,9 +1432,40 @@ func (to *TestContainerOrchestrator) FailInspectImage(image string, inspectErr e
 		inspectErr = errors.New("simulated image inspection failure")
 	}
 
-	key := testContainerOperationKey{operation: operationInspectImage, resourceID: image}
+	return to.failOperation(operationInspectImage, image, inspectErr)
+}
+
+// InspectImageCallCount reports inspection attempts of the image, by requested reference, ID, or tag.
+func (to *TestContainerOrchestrator) InspectImageCallCount(image string) int {
+	return to.operationCallCount(operationInspectImage, image)
+}
+
+func (to *TestContainerOrchestrator) recordInspectImageLocked(reference string) {
+	identifiers := map[string]struct{}{reference: {}}
+	if image, found := to.findImage(reference); found {
+		identifiers[image.id] = struct{}{}
+		for _, tag := range image.tags {
+			identifiers[tag] = struct{}{}
+		}
+	}
+	for identifier := range identifiers {
+		to.operationCallCounts[testContainerOperationKey{operation: operationInspectImage, resourceID: identifier}]++
+	}
+}
+
+// FailNextInspectImage fails the next inspection of the image reference, whether or not the image exists.
+func (to *TestContainerOrchestrator) FailNextInspectImage(image string, inspectErr error) {
+	if inspectErr == nil {
+		inspectErr = errors.New("simulated image inspection failure")
+	}
+
+	to.queueOperationError(operationNextInspectImage, image, inspectErr)
+}
+
+func (to *TestContainerOrchestrator) failOperation(operation testContainerOperation, resourceID string, operationErr error) func() {
+	key := testContainerOperationKey{operation: operation, resourceID: resourceID}
 	to.mutex.Lock()
-	to.operationErrors[key] = []error{inspectErr}
+	to.operationErrors[key] = []error{operationErr}
 	to.mutex.Unlock()
 
 	var clearOnce sync.Once
@@ -1377,6 +1523,32 @@ func (to *TestContainerOrchestrator) OmitBuildImageID(tag string) func() {
 
 func (to *TestContainerOrchestrator) BuildImageCallCount(tag string) int {
 	return to.operationCallCount(operationBuildImage, tag)
+}
+
+// BuildImageOptions returns a snapshot of the latest build attempt for tag, with live output streams omitted.
+func (to *TestContainerOrchestrator) BuildImageOptions(tag string) (containers.BuildImageOptions, bool) {
+	to.mutex.Lock()
+	defer to.mutex.Unlock()
+
+	options, found := to.buildImageOptions[tag]
+	return cloneBuildImageOptions(options), found
+}
+
+func cloneBuildImageOptions(options containers.BuildImageOptions) containers.BuildImageOptions {
+	options.StreamCommandOptions = containers.StreamCommandOptions{}
+	if options.ContainerBuildContext != nil {
+		buildContext := *options.ContainerBuildContext
+		buildContext.Tags = std_slices.Clone(buildContext.Tags)
+		buildContext.Args = std_slices.Clone(buildContext.Args)
+		buildContext.Secrets = std_slices.Clone(buildContext.Secrets)
+		buildContext.Labels = std_maps.Clone(buildContext.Labels)
+		if buildContext.ContextArchive != nil {
+			archive := *buildContext.ContextArchive
+			buildContext.ContextArchive = &archive
+		}
+		options.ContainerBuildContext = &buildContext
+	}
+	return options
 }
 
 func (to *TestContainerOrchestrator) BlockCreateVolume(name string) func() {
@@ -1437,19 +1609,54 @@ func (to *TestContainerOrchestrator) CreateNetworkCallCount(name string) int {
 	return to.operationCallCount(operationCreateNetwork, name)
 }
 
+// BlockInspectNetwork holds inspections including the network, by name or ID, until released or cancelled.
+func (to *TestContainerOrchestrator) BlockInspectNetwork(name string) func() {
+	return to.blockOperation(operationInspectNetwork, name)
+}
+
 // InspectNetworkCallCount reports how many times the network was inspected, by ID or by name.
 func (to *TestContainerOrchestrator) InspectNetworkCallCount(network string) int {
 	return to.operationCallCount(operationInspectNetwork, network)
 }
 
-func (to *TestContainerOrchestrator) recordInspectNetworksOperation(networks []string) {
+func (to *TestContainerOrchestrator) recordResourceOperations(ctx context.Context, operation testContainerOperation, resourceIDs []string) error {
 	to.mutex.Lock()
-	defer to.mutex.Unlock()
-
-	for _, network := range networks {
-		key := testContainerOperationKey{operation: operationInspectNetwork, resourceID: network}
-		to.operationCallCounts[key]++
+	identifiers := make(map[string]struct{})
+	for _, resourceID := range resourceIDs {
+		identifiers[resourceID] = struct{}{}
+		if operation == operationInspectNetwork {
+			for _, network := range to.networks {
+				if network.matches(resourceID) {
+					identifiers[network.Name] = struct{}{}
+					identifiers[network.ID] = struct{}{}
+				}
+			}
+		} else {
+			for _, container := range to.containers {
+				if container.matches(resourceID) {
+					identifiers[container.Name] = struct{}{}
+					identifiers[container.ID] = struct{}{}
+				}
+			}
+		}
 	}
+
+	var blocks []chan struct{}
+	for identifier := range identifiers {
+		key := testContainerOperationKey{operation: operation, resourceID: identifier}
+		to.operationCallCounts[key]++
+		if block := to.operationBlocks[key]; block != nil {
+			blocks = append(blocks, block)
+		}
+	}
+	to.mutex.Unlock()
+
+	for _, block := range blocks {
+		if waitErr := waitForBlockedOperation(ctx, block); waitErr != nil {
+			return waitErr
+		}
+	}
+	return nil
 }
 
 func (to *TestContainerOrchestrator) recordInspectVolumesOperation(volumes []string) {
@@ -1483,6 +1690,16 @@ func (to *TestContainerOrchestrator) blockOperation(operation testContainerOpera
 			close(block)
 		})
 	}
+}
+
+func (to *TestContainerOrchestrator) blockAndFailNextOperation(operation testContainerOperation, resourceID string, operationErr error) func() {
+	key := testContainerOperationKey{operation: operation, resourceID: resourceID}
+	failure := &blockedOperationFailure{release: make(chan struct{}), err: operationErr}
+	to.mutex.Lock()
+	to.blockedOperationFailures[key] = failure
+	to.mutex.Unlock()
+
+	return sync.OnceFunc(func() { close(failure.release) })
 }
 
 func (to *TestContainerOrchestrator) omitOperationResult(operation testContainerOperation, resourceID string) func() {
@@ -1540,17 +1757,29 @@ func (to *TestContainerOrchestrator) nextOperationErrorLocked(key testContainerO
 }
 
 func (to *TestContainerOrchestrator) recordOperation(ctx context.Context, operation testContainerOperation, resourceID string) error {
-	key := testContainerOperationKey{operation: operation, resourceID: resourceID}
 	to.mutex.Lock()
-	to.operationCallCounts[key]++
-	block := to.operationBlocks[key]
-	operationErr := to.nextOperationErrorLocked(key)
+	block, blockedFailure, operationErr := to.recordOperationLocked(testContainerOperationKey{operation: operation, resourceID: resourceID})
 	to.mutex.Unlock()
 
 	if operationErr != nil {
 		return operationErr
 	}
+	if blockedFailure != nil {
+		return waitForBlockedOperationFailure(ctx, blockedFailure)
+	}
 	return waitForBlockedOperation(ctx, block)
+}
+
+// Counts an operation attempt and returns what governs it. A queued error fails the attempt immediately.
+// Otherwise an armed blocked failure holds and then fails the attempt; without one, an operation block holds it until released.
+func (to *TestContainerOrchestrator) recordOperationLocked(key testContainerOperationKey) (chan struct{}, *blockedOperationFailure, error) {
+	to.operationCallCounts[key]++
+	if operationErr := to.nextOperationErrorLocked(key); operationErr != nil {
+		return nil, nil, operationErr
+	}
+	blockedFailure := to.blockedOperationFailures[key]
+	delete(to.blockedOperationFailures, key)
+	return to.operationBlocks[key], blockedFailure, nil
 }
 
 func (to *TestContainerOrchestrator) recordBuildImageOperation(ctx context.Context, tags []string) error {
@@ -1580,7 +1809,20 @@ func waitForBlockedOperation(ctx context.Context, block chan struct{}) error {
 	}
 }
 
+func waitForBlockedOperationFailure(ctx context.Context, failure *blockedOperationFailure) error {
+	if waitErr := waitForBlockedOperation(ctx, failure.release); waitErr != nil {
+		return errors.Join(failure.err, waitErr)
+	}
+	return failure.err
+}
+
 func (to *TestContainerOrchestrator) BuildImage(ctx context.Context, options containers.BuildImageOptions) error {
+	to.mutex.Lock()
+	for _, tag := range options.Tags {
+		to.buildImageOptions[tag] = cloneBuildImageOptions(options)
+	}
+	to.mutex.Unlock()
+
 	if options.StdOutStream != nil {
 		defer func() { _ = options.StdOutStream.Close() }()
 		if _, writeErr := fmt.Fprintln(options.StdOutStream, "Building image"); writeErr != nil {
@@ -1593,8 +1835,8 @@ func (to *TestContainerOrchestrator) BuildImage(ctx context.Context, options con
 			return writeErr
 		}
 	}
-	if err := to.recordBuildImageOperation(ctx, options.Tags); err != nil {
-		return err
+	if operationErr := to.recordBuildImageOperation(ctx, options.Tags); operationErr != nil {
+		return operationErr
 	}
 
 	to.mutex.Lock()
@@ -1665,6 +1907,12 @@ func (to *TestContainerOrchestrator) InspectImages(ctx context.Context, options 
 	var result []containers.InspectedImage
 
 	for _, imageId := range options.Images {
+		to.recordInspectImageLocked(imageId)
+		nextKey := testContainerOperationKey{operation: operationNextInspectImage, resourceID: imageId}
+		if inspectErr := to.nextOperationErrorLocked(nextKey); inspectErr != nil {
+			err = errors.Join(err, inspectErr)
+			continue
+		}
 		image, found := to.findImage(imageId)
 		if !found {
 			err = errors.Join(err, containers.ErrNotFound)
@@ -1724,25 +1972,31 @@ func (to *TestContainerOrchestrator) PullImage(ctx context.Context, options cont
 		return "", to.pullImageErr
 	}
 
-	image, found := to.findImage(options.Image)
+	imageReference := options.Image
+	if options.Digest != "" {
+		imageReference += "@" + options.Digest
+	}
+	_, found := to.findImage(options.Image)
 	if found {
 		key := testContainerOperationKey{operation: operationPullImage, resourceID: options.Image}
 		omitImageID := to.operationResultOmissions[key]
 		if omitImageID {
 			return "", nil
 		}
-		return image.id, nil
+		return imageReference, nil
 	}
 
 	// For now we pretend that all pulls are successful.
 
 	guid := uuid.New().String()
-	image = &testImage{
+	image := &testImage{
 		id:      guid,
 		tags:    []string{options.Image},
 		secrets: map[string]string{},
 	}
-	if options.Digest != "" {
+	if _, embeddedDigest, digested := strings.Cut(options.Image, "@"); digested && options.Digest == "" {
+		image.digest = embeddedDigest
+	} else if options.Digest != "" {
 		image.digest = options.Digest
 	} else {
 		image.digest = toDigest(sha256.Sum256([]byte(guid)))
@@ -1754,7 +2008,7 @@ func (to *TestContainerOrchestrator) PullImage(ctx context.Context, options cont
 	if omitImageID {
 		return "", nil
 	}
-	return image.id, nil
+	return imageReference, nil
 }
 
 func (to *TestContainerOrchestrator) RemoveImages(ctx context.Context, options containers.RemoveImagesOptions) ([]string, error) {
@@ -1812,7 +2066,12 @@ func (to *TestContainerOrchestrator) HasImage(id string) bool {
 }
 
 func (to *TestContainerOrchestrator) findImage(id string) (*testImage, bool) {
+	name, digest, digested := strings.Cut(id, "@")
 	i := slices.IndexFunc(to.images, func(img *testImage) bool {
+		if digested {
+			// A digest-qualified pull is recorded under the reference it was pulled by.
+			return (img.digest == digest && slices.Contains(img.tags, name)) || slices.Contains(img.tags, id)
+		}
 		return img.id == id || slices.Contains(img.tags, id)
 	})
 	if i >= 0 {
@@ -1976,8 +2235,16 @@ func (to *TestContainerOrchestrator) doCreateContainer(ctx context.Context, opti
 		Env:            map[string]string{},
 		Labels:         map[string]string{},
 		healthcheck:    options.Healthcheck,
+		openStdin:      options.OpenStdin,
 		stdoutLog:      testutil.NewBufferWriter(),
 		stderrLog:      testutil.NewBufferWriter(),
+	}
+	if status, found := to.createdContainerStatuses[name]; found {
+		container.Status = status
+		delete(to.createdContainerStatuses, name)
+	}
+	if options.Entrypoint != "" {
+		container.Entrypoint = []string{options.Entrypoint}
 	}
 
 	for _, mount := range options.VolumeMounts {
@@ -2001,6 +2268,10 @@ func (to *TestContainerOrchestrator) doCreateContainer(ctx context.Context, opti
 		}
 	}
 
+	if env, found := to.createdContainerEnvs[name]; found {
+		std_maps.Copy(container.Env, env)
+		delete(to.createdContainerEnvs, name)
+	}
 	for _, env := range options.Env {
 		container.Env[env.Name] = env.Value
 	}
@@ -2170,6 +2441,64 @@ func (to *TestContainerOrchestrator) doStartContainer(ctx context.Context, conta
 	return container.ID, &startEvent, nil
 }
 
+func (to *TestContainerOrchestrator) StartAttachedContainer(ctx context.Context, options containers.StartAttachedContainerOptions) (<-chan int32, error) {
+	if operationErr := to.recordOperation(ctx, operationStartAttachedContainer, options.Container); operationErr != nil {
+		return nil, operationErr
+	}
+	to.mutex.Lock()
+	var events []containers.EventMessage
+	defer func() {
+		to.mutex.Unlock()
+		to.notifyContainerEvents(events)
+	}()
+
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if !to.runtimeHealthy {
+		return nil, errRuntimeUnhealthy
+	}
+
+	var foundContainer *testContainer
+	for _, container := range to.containers {
+		if container.matches(options.Container) {
+			foundContainer = container
+		}
+	}
+	if foundContainer == nil {
+		return nil, containers.ErrNotFound
+	}
+	// Like WSLC, an attached start can relay input only to a container created with OpenStdin.
+	if options.StdInStream != nil && !foundContainer.openStdin {
+		return nil, fmt.Errorf("container %q was not created with OpenStdin, so its attached start cannot accept standard input", options.Container)
+	}
+
+	_, startEvent, startErr := to.doStartContainer(ctx, foundContainer, containers.StreamCommandOptions{})
+	if startErr != nil {
+		return nil, startErr
+	}
+	if startEvent != nil {
+		events = append(events, *startEvent)
+	}
+
+	exitCodeChan := make(chan int32, 1)
+	execution := &containerExec{
+		options:  containers.ExecContainerOptions{Container: foundContainer.ID, StdInStream: options.StdInStream},
+		stdout:   options.StdOutStream,
+		stderr:   options.StdErrStream,
+		exitChan: exitCodeChan,
+	}
+	foundContainer.attachedStarts = append(foundContainer.attachedStarts, execution)
+	execution.stopCancellation = context.AfterFunc(ctx, func() {
+		to.mutex.Lock()
+		defer to.mutex.Unlock()
+		if !execution.exited {
+			execution.finish(process.UnknownExitCode)
+		}
+	})
+	return exitCodeChan, nil
+}
+
 func (to *TestContainerOrchestrator) RunContainer(ctx context.Context, options containers.RunContainerOptions) (string, error) {
 	to.mutex.Lock()
 	var events []containers.EventMessage
@@ -2220,6 +2549,9 @@ func (to *TestContainerOrchestrator) RunContainer(ctx context.Context, options c
 }
 
 func (to *TestContainerOrchestrator) ExecContainer(ctx context.Context, options containers.ExecContainerOptions) (<-chan int32, error) {
+	if operationErr := to.recordOperation(ctx, operationExecContainer, options.Command); operationErr != nil {
+		return nil, operationErr
+	}
 	to.mutex.Lock()
 	defer to.mutex.Unlock()
 
@@ -2241,6 +2573,9 @@ func (to *TestContainerOrchestrator) ExecContainer(ctx context.Context, options 
 	if foundContainer == nil {
 		return nil, containers.ErrNotFound
 	}
+	if foundContainer.Status != containers.ContainerStatusRunning {
+		return nil, fmt.Errorf("container is not running")
+	}
 
 	execKey := fmt.Sprintf("%s:%s", foundContainer.ID, options.Command)
 	if _, found := to.execs[execKey]; found {
@@ -2249,14 +2584,84 @@ func (to *TestContainerOrchestrator) ExecContainer(ctx context.Context, options 
 
 	exitCodeChan := make(chan int32, 1)
 
-	to.execs[fmt.Sprintf("%s:%s", foundContainer.ID, options.Command)] = &containerExec{
+	execution := &containerExec{
+		options:  options,
 		stdout:   options.StdOutStream,
 		stderr:   options.StdErrStream,
 		exited:   false,
 		exitChan: exitCodeChan,
 	}
+	to.execs[execKey] = execution
+	execution.stopCancellation = context.AfterFunc(ctx, func() {
+		to.mutex.Lock()
+		defer to.mutex.Unlock()
+		if !execution.exited {
+			execution.finish(-1)
+		}
+	})
+	if exitCode, complete := to.execExitCodes[options.Command]; complete {
+		delete(to.execExitCodes, options.Command)
+		execution.finish(exitCode)
+	}
 
 	return exitCodeChan, nil
+}
+
+// GetContainerExecOptions returns a copy of the recorded invocation without its input/output streams.
+func (to *TestContainerOrchestrator) GetContainerExecOptions(containerID, command string) (containers.ExecContainerOptions, error) {
+	to.mutex.Lock()
+	defer to.mutex.Unlock()
+	execution, found := to.execs[containerID+":"+command]
+	if !found {
+		return containers.ExecContainerOptions{}, containers.ErrNotFound
+	}
+	options := execution.options
+	options.Args = append([]string(nil), options.Args...)
+	options.Env = append([]containers.EnvVar(nil), options.Env...)
+	options.EnvFiles = append([]string(nil), options.EnvFiles...)
+	options.StdInStream = nil
+	options.StreamCommandOptions = containers.StreamCommandOptions{}
+	return options, nil
+}
+
+// CompleteNextExecContainer completes the next launch before returning its exit channel.
+func (to *TestContainerOrchestrator) CompleteNextExecContainer(command string, exitCode int32) {
+	to.mutex.Lock()
+	defer to.mutex.Unlock()
+	if to.execExitCodes == nil {
+		to.execExitCodes = make(map[string]int32)
+	}
+	to.execExitCodes[command] = exitCode
+}
+
+// BlockExecContainer blocks command launch until released or its context is cancelled.
+func (to *TestContainerOrchestrator) BlockExecContainer(command string) func() {
+	return to.blockOperation(operationExecContainer, command)
+}
+
+// FailNextExecContainer injects a launch failure for the command.
+func (to *TestContainerOrchestrator) FailNextExecContainer(command string, launchErr error) {
+	to.queueOperationError(operationExecContainer, command, launchErr)
+}
+
+// ExecContainerCallCount reports launch attempts for the command.
+func (to *TestContainerOrchestrator) ExecContainerCallCount(command string) int {
+	return to.operationCallCount(operationExecContainer, command)
+}
+
+func (execution *containerExec) finish(exitCode int32) {
+	if execution.stopCancellation != nil {
+		execution.stopCancellation()
+	}
+	if execution.stdout != nil {
+		_ = execution.stdout.Close()
+	}
+	if execution.stderr != nil {
+		_ = execution.stderr.Close()
+	}
+	execution.exited = true
+	execution.exitChan <- exitCode
+	close(execution.exitChan)
 }
 
 // SetContainerAttachHandler installs the handler invoked from AttachContainer.
@@ -2329,7 +2734,19 @@ func (to *TestContainerOrchestrator) AttachContainer(
 	return ptp, nil
 }
 
-func (to *TestContainerOrchestrator) fireAttachExitHandlers(container *testContainer, exitCode int32) {
+func (to *TestContainerOrchestrator) finishContainerExecutions(container *testContainer, execExitCode, attachExitCode int32) {
+	for key, execution := range to.execs {
+		if strings.HasPrefix(key, container.ID+":") && !execution.exited {
+			execution.finish(execExitCode)
+		}
+	}
+	attachedStarts := container.attachedStarts
+	container.attachedStarts = nil
+	for _, execution := range attachedStarts {
+		if !execution.exited {
+			execution.finish(attachExitCode)
+		}
+	}
 	if len(container.terminalProcesses) == 0 {
 		return
 	}
@@ -2341,12 +2758,16 @@ func (to *TestContainerOrchestrator) fireAttachExitHandlers(container *testConta
 			// Already fired by another path (e.g. TestProcessExecutor.StopProcess).
 			continue
 		default:
-			tproc.ExitHandler.OnProcessExited(tproc.Handle.Pid, exitCode, nil)
+			tproc.ExitHandler.OnProcessExited(tproc.Handle.Pid, attachExitCode, nil)
 		}
 	}
 }
 
 func (to *TestContainerOrchestrator) StopContainers(ctx context.Context, options containers.StopContainersOptions) ([]string, error) {
+	if operationErr := to.recordResourceOperations(ctx, operationStopContainer, options.Containers); operationErr != nil {
+		return nil, operationErr
+	}
+
 	to.mutex.Lock()
 	var events []containers.EventMessage
 	defer func() {
@@ -2417,16 +2838,6 @@ func (to *TestContainerOrchestrator) doStopContainer(ctx context.Context, contai
 		return nil, nil
 	}
 
-	for key, exec := range to.execs {
-		if !exec.exited && strings.HasPrefix(key, fmt.Sprintf("%s:", container.ID)) {
-			// If the execution hasn't already been completed, signal that it should be stopped
-			exec.exitChan <- -1
-			_ = exec.stdout.Close()
-			_ = exec.stderr.Close()
-			close(exec.exitChan)
-		}
-	}
-
 	container.Status = containers.ContainerStatusExited
 	container.FinishedAt = time.Now().UTC()
 	container.stdoutLog.Close()
@@ -2434,7 +2845,7 @@ func (to *TestContainerOrchestrator) doStopContainer(ctx context.Context, contai
 
 	// Mirror production: container stopping causes any attach process to exit,
 	// which in turn drives the terminal bridge shutdown.
-	to.fireAttachExitHandlers(container, container.ExitCode)
+	to.finishContainerExecutions(container, -1, container.ExitCode)
 
 	stopEvent := containers.EventMessage{
 		Source: containers.EventSourceContainer,
@@ -2521,13 +2932,22 @@ func (to *TestContainerOrchestrator) removeContainers(ctx context.Context, optio
 			}
 			continue
 		}
-		block, operationErr := to.recordRemoveContainerOperationLocked(container.Name)
+		block, blockedFailure, operationErr := to.recordOperationLocked(
+			testContainerOperationKey{operation: operationRemoveContainer, resourceID: container.Name},
+		)
 		if operationErr != nil {
 			err = errors.Join(err, operationErr)
 			continue
 		}
+		// Other operations must remain available while a test controls removal completion.
+		if blockedFailure != nil {
+			to.mutex.Unlock()
+			failureErr := waitForBlockedOperationFailure(ctx, blockedFailure)
+			to.mutex.Lock()
+			err = errors.Join(err, failureErr)
+			continue
+		}
 		if block != nil {
-			// Other operations must remain available while a test controls removal completion.
 			to.mutex.Unlock()
 			blockErr := waitForBlockedOperation(ctx, block)
 			to.mutex.Lock()
@@ -2555,7 +2975,7 @@ func (to *TestContainerOrchestrator) removeContainers(ctx context.Context, optio
 			events = append(events, stopEvents...)
 		}
 
-		id, removeEvent, removeErr := to.doRemoveContainer(ctx, container)
+		id, removeEvent, removeErr := to.doRemoveContainer(ctx, container, options.Force)
 		if removeErr != nil {
 			err = errors.Join(err, fmt.Errorf("failed to remove container '%s': %w", container.ID, removeErr))
 			continue
@@ -2572,19 +2992,20 @@ func (to *TestContainerOrchestrator) removeContainers(ctx context.Context, optio
 	return results, err
 }
 
-func (to *TestContainerOrchestrator) doRemoveContainer(ctx context.Context, container *testContainer) (string, containers.EventMessage, error) {
+// doRemoveContainer removes a stopped container; forced removal, like the runtimes' forced removal, accepts any status.
+func (to *TestContainerOrchestrator) doRemoveContainer(ctx context.Context, container *testContainer, force bool) (string, containers.EventMessage, error) {
 	if ctx.Err() != nil {
 		return "", containers.EventMessage{}, ctx.Err()
 	}
 
-	if container.Status != containers.ContainerStatusExited && container.Status != containers.ContainerStatusCreated && container.Status != containers.ContainerStatusDead {
+	if !force && container.Status != containers.ContainerStatusExited && container.Status != containers.ContainerStatusCreated && container.Status != containers.ContainerStatusDead {
 		return "", containers.EventMessage{}, fmt.Errorf("container is not in a state to be removed")
 	}
 
 	// Best-effort: if a test removes a container without first stopping it (or
 	// while attach handlers are still recorded), still drive the bridge
 	// shutdown so the terminal teardown path runs.
-	to.fireAttachExitHandlers(container, -1)
+	to.finishContainerExecutions(container, -1, -1)
 
 	delete(to.containers, container.ID)
 
@@ -2693,6 +3114,10 @@ func (to *TestContainerOrchestrator) ListContainers(ctx context.Context, options
 }
 
 func (to *TestContainerOrchestrator) InspectContainers(ctx context.Context, options containers.InspectContainersOptions) ([]containers.InspectedContainer, error) {
+	if operationErr := to.recordResourceOperations(ctx, operationInspectContainer, options.Containers); operationErr != nil {
+		return nil, operationErr
+	}
+
 	to.mutex.Lock()
 	defer to.mutex.Unlock()
 
@@ -2712,10 +3137,22 @@ func (to *TestContainerOrchestrator) InspectContainers(ctx context.Context, opti
 
 	var err error
 	for _, name := range options.Containers {
+		inspectionKey := testContainerOperationKey{operation: operationInspectContainer, resourceID: name}
+		if inspectErr := to.firstOperationErrorLocked(inspectionKey); inspectErr != nil {
+			err = errors.Join(err, inspectErr)
+			continue
+		}
 		var found bool
 		for _, container := range to.containers {
 			if container.matches(name) {
 				found = true
+
+				nameKey := testContainerOperationKey{operation: operationInspectContainer, resourceID: container.Name}
+				idKey := testContainerOperationKey{operation: operationInspectContainer, resourceID: container.ID}
+				if inspectErr := errors.Join(to.firstOperationErrorLocked(nameKey), to.firstOperationErrorLocked(idKey)); inspectErr != nil {
+					err = errors.Join(err, inspectErr)
+					continue
+				}
 
 				inspectedContainerPorts := maps.Map[string, []TestContainerPortConfig, []containers.InspectedContainerHostPortConfig](container.Ports, func(key string, tcp []TestContainerPortConfig) []containers.InspectedContainerHostPortConfig {
 					retval := make([]containers.InspectedContainerHostPortConfig, len(tcp))
@@ -2738,7 +3175,9 @@ func (to *TestContainerOrchestrator) InspectContainers(ctx context.Context, opti
 					Status:      container.Status,
 					ExitCode:    container.ExitCode,
 					Ports:       inspectedContainerPorts,
-					Args:        container.Args,
+					Args:        append(append([]string(nil), container.Entrypoint...), container.Args...),
+					Entrypoint:  append([]string(nil), container.Entrypoint...),
+					Command:     append([]string(nil), container.Args...),
 					Env:         container.Env,
 					Labels:      container.Labels,
 					Mounts:      append([]containers.VolumeMount{}, container.Mounts...),
@@ -2799,54 +3238,12 @@ func (to *TestContainerOrchestrator) CreateFiles(ctx context.Context, options co
 		return containers.ErrNotFound
 	}
 
-	tarWriter := usvc_io.NewTarWriter()
-
-	certificateHashes := []string{}
-	for _, item := range options.Entries {
-		switch item.Type {
-		case containers.FileSystemEntryTypeDir:
-			if addDirectoryErr := containers.AddDirectoryToTar(tarWriter, options.Destination, options.DefaultOwner, options.DefaultGroup, options.Umask, item, options.ModTime, to.log); addDirectoryErr != nil {
-				return addDirectoryErr
-			}
-		case containers.FileSystemEntryTypeSymlink:
-			if addSymlinkErr := containers.AddSymlinkToTar(tarWriter, options.Destination, options.DefaultOwner, options.DefaultGroup, options.Umask, item, options.ModTime, to.log); addSymlinkErr != nil {
-				if item.ContinueOnError {
-					to.log.Error(addSymlinkErr, "Failed to add symlink to tar archive, but continueOnError is set", "SymLink", item)
-				} else {
-					return addSymlinkErr
-				}
-			}
-		case containers.FileSystemEntryTypeOpenSSL:
-			hash, addCertErr := containers.AddCertificateToTar(tarWriter, options.Destination, options.DefaultOwner, options.DefaultGroup, options.Umask, item, options.ModTime, certificateHashes, to.log)
-			if addCertErr != nil {
-				if item.ContinueOnError {
-					to.log.Error(addCertErr, "Failed to add certificate to tar archive, but continueOnError is set", "Certificate", item)
-				} else {
-					return addCertErr
-				}
-			}
-
-			// Keep track of the certificate hashes we've added to this directory so that we can deal with the possibility of collisions
-			certificateHashes = append(certificateHashes, hash)
-		default:
-			if addFileErr := containers.AddFileToTar(tarWriter, options.Destination, options.DefaultOwner, options.DefaultGroup, options.Umask, item, options.ModTime, to.log); addFileErr != nil {
-				if item.ContinueOnError {
-					to.log.Error(addFileErr, "Failed to add file to tar archive, but continueOnError is set", "File", item)
-				} else {
-					return addFileErr
-				}
-			}
-		}
-	}
-
-	if tarWriter.Empty() {
-		// Can happen if all ContinueOnError items fail
-		return nil
-	}
-
-	buffer, bufferErr := tarWriter.Buffer()
+	buffer, bufferErr := containers.CreateFilesArchive(ctx, to.log, options)
 	if bufferErr != nil {
 		return bufferErr
+	}
+	if buffer == nil {
+		return nil
 	}
 
 	to.createFiles[foundContainer.ID] = append(to.createFiles[foundContainer.ID], &containerCreateFile{
@@ -2859,6 +3256,83 @@ func (to *TestContainerOrchestrator) CreateFiles(ctx context.Context, options co
 	})
 
 	return nil
+}
+
+// FailNextCopyFiles fails the next file copy into the named container with the specified error.
+// A nil error selects a default simulated failure.
+func (to *TestContainerOrchestrator) FailNextCopyFiles(name string, copyErr error) {
+	if copyErr == nil {
+		copyErr = errors.New("simulated container file copy failure")
+	}
+
+	to.queueOperationError(operationCopyFiles, name, copyErr)
+}
+
+// BlockCopyFiles holds file copies into the named container until the returned function is called.
+func (to *TestContainerOrchestrator) BlockCopyFiles(name string) func() {
+	return to.blockOperation(operationCopyFiles, name)
+}
+
+// CopyFilesCallCount reports file copy attempts into the named container.
+func (to *TestContainerOrchestrator) CopyFilesCallCount(name string) int {
+	return to.operationCallCount(operationCopyFiles, name)
+}
+
+func (to *TestContainerOrchestrator) CopyFiles(ctx context.Context, options containers.CopyFilesOptions) error {
+	if options.Archive == nil {
+		return fmt.Errorf("container, absolute destination, and archive are required")
+	}
+	closeArchive := sync.OnceValue(options.Archive.Close)
+	defer func() { _ = closeArchive() }()
+
+	if options.Container == "" || !path.IsAbs(options.Destination) {
+		return fmt.Errorf("container, absolute destination, and archive are required")
+	}
+	to.mutex.Lock()
+	name := options.Container
+	for _, container := range to.containers {
+		if container.matches(options.Container) {
+			name = container.Name
+			break
+		}
+	}
+	to.mutex.Unlock()
+	if operationErr := to.recordOperation(ctx, operationCopyFiles, name); operationErr != nil {
+		return operationErr
+	}
+	buffer := &bytes.Buffer{}
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = closeArchive()
+	})
+	_, copyErr := io.Copy(buffer, options.Archive)
+	stopCancel()
+	closeErr := closeArchive()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	archiveErr := copyErr
+	if archiveErr == nil {
+		archiveErr = closeErr
+	} else if closeErr != nil && !errors.Is(closeErr, archiveErr) {
+		archiveErr = errors.Join(archiveErr, closeErr)
+	}
+	if archiveErr != nil {
+		return archiveErr
+	}
+	to.mutex.Lock()
+	defer to.mutex.Unlock()
+	if !to.runtimeHealthy {
+		return errRuntimeUnhealthy
+	}
+	for _, container := range to.containers {
+		if container.matches(options.Container) {
+			to.createFiles[container.ID] = append(to.createFiles[container.ID], &containerCreateFile{
+				Destination: options.Destination, Tar: buffer,
+			})
+			return nil
+		}
+	}
+	return containers.ErrNotFound
 }
 
 func (to *TestContainerOrchestrator) GetCreatedFiles(name string) ([]*containerCreateFile, error) {
@@ -2940,7 +3414,7 @@ func (to *TestContainerOrchestrator) SimulateContainerExit(ctx context.Context, 
 
 			// Mirror production: simulating container exit also drives
 			// terminate of any attached terminal session.
-			to.fireAttachExitHandlers(container, exitCode)
+			to.finishContainerExecutions(container, exitCode, exitCode)
 
 			to.containers[container.ID] = container
 
@@ -3135,11 +3609,7 @@ func (to *TestContainerOrchestrator) SimulateContainerExecExit(ctx context.Conte
 		return fmt.Errorf("command is not running; only running commands can emit logs")
 	}
 
-	matchingCommand.exitChan <- exitCode
-	close(matchingCommand.exitChan)
-	_ = matchingCommand.stdout.Close()
-	_ = matchingCommand.stderr.Close()
-	matchingCommand.exited = true
+	matchingCommand.finish(exitCode)
 
 	return nil
 }

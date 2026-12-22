@@ -9,6 +9,7 @@ import (
 	"math"
 	"strings"
 
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -16,6 +17,43 @@ import (
 
 	"github.com/microsoft/dcp/pkg/commonapi"
 )
+
+// EnvironmentBehavior controls inheritance from the controller process environment.
+// +kubebuilder:validation:Enum=Inherit;DoNotInherit
+type EnvironmentBehavior string
+
+const (
+	// EnvironmentBehaviorInherit includes the controller process environment.
+	EnvironmentBehaviorInherit EnvironmentBehavior = "Inherit"
+	// EnvironmentBehaviorDoNotInherit excludes the controller process environment.
+	EnvironmentBehaviorDoNotInherit EnvironmentBehavior = "DoNotInherit"
+)
+
+// AmbientEnvironment configures inheritance from the controller process environment.
+// +k8s:openapi-gen=true
+type AmbientEnvironment struct {
+	// Behavior controls environment inheritance. Defaults to Inherit.
+	// +kubebuilder:default:=Inherit
+	Behavior EnvironmentBehavior `json:"behavior,omitempty"`
+}
+
+// EffectiveBehavior returns the configured inheritance behavior, defaulting to Inherit.
+func (environment AmbientEnvironment) EffectiveBehavior() EnvironmentBehavior {
+	if environment.Behavior == "" {
+		return EnvironmentBehaviorInherit
+	}
+	return environment.Behavior
+}
+
+func (environment AmbientEnvironment) validate(environmentPath *field.Path) field.ErrorList {
+	switch environment.EffectiveBehavior() {
+	case EnvironmentBehaviorInherit, EnvironmentBehaviorDoNotInherit:
+		return nil
+	default:
+		return field.ErrorList{field.NotSupported(environmentPath.Child("behavior"), environment.Behavior,
+			[]string{string(EnvironmentBehaviorInherit), string(EnvironmentBehaviorDoNotInherit)})}
+	}
+}
 
 // ConditionType identifies a condition reported by a V2 resource.
 type ConditionType string
@@ -129,7 +167,8 @@ func validateRetainedResourceMonitor(
 	return errorList
 }
 
-func validateSameNamespaceResourceReference(
+// ValidateSameNamespaceResourceReference validates a required name or namespace/name reference within the given namespace.
+func ValidateSameNamespaceResourceReference(
 	reference string,
 	namespace string,
 	referencePath *field.Path,
@@ -152,4 +191,13 @@ func validateSameNamespaceResourceReference(
 		errorList = append(errorList, field.Invalid(referencePath, reference, validationMessage))
 	}
 	return errorList
+}
+
+// prepareGenerationForUpdate maintains metadata.generation for a main-resource update: the stored
+// generation is kept, and incremented when the spec changes. Client-supplied generation values are ignored.
+func prepareGenerationForUpdate[S any](objectMeta *metav1.ObjectMeta, oldObjectMeta *metav1.ObjectMeta, spec *S, oldSpec *S) {
+	objectMeta.Generation = oldObjectMeta.Generation
+	if !apiequality.Semantic.DeepEqual(spec, oldSpec) {
+		objectMeta.Generation++
+	}
 }

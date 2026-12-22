@@ -8,20 +8,22 @@ package controllers
 import (
 	"context"
 	"errors"
-	"os"
 	"os/exec"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/process"
+	"github.com/microsoft/dcp/pkg/resiliency"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
@@ -41,44 +43,94 @@ type recordingPhysicalProcessExecutor struct {
 	stopProcessCalls       atomic.Int32
 }
 
+// Verifies that PhysicalProcess environment construction defaults to inheritance, honors explicit
+// inheritance behavior, applies explicit overrides, and excludes inherited and explicit internal variables.
 func TestPhysicalProcessEnvironment(t *testing.T) {
-	t.Setenv("DCP_PHYSICAL_PROCESS_ENV_TEST", "inherited")
+	t.Setenv("PHYSICAL_PROCESS_ENV_TEST", "inherited")
+	t.Setenv("PHYSICAL_PROCESS_AMBIENT_ONLY", "ambient")
+	t.Setenv("DCP_PHYSICAL_PROCESS_INHERITED", "not for child")
+	t.Setenv("DEBUG_SESSION_PHYSICAL_PROCESS_INHERITED", "not for child")
 
-	inheritEnvironment := true
-	doNotInheritEnvironment := false
-	explicitEnvironment := []commonapi.EnvVar{{Name: "EXPLICIT", Value: "configured"}}
+	explicitEnvironment := []commonapi.EnvVar{
+		{Name: "PHYSICAL_PROCESS_ENV_TEST", Value: "configured"},
+		{Name: "DCP_PHYSICAL_PROCESS_DECLARED", Value: "not for child"},
+		{Name: "DEBUG_SESSION_PHYSICAL_PROCESS_DECLARED", Value: "not for child"},
+	}
 	testCases := []struct {
-		name               string
-		inheritEnvironment *bool
-		expected           []string
+		name            string
+		behavior        apiv2.EnvironmentBehavior
+		expectedAmbient []string
 	}{
 		{
-			name:     "defaults to inherited environment",
-			expected: append(os.Environ(), "EXPLICIT=configured"),
+			name:            "defaults to inherited environment",
+			expectedAmbient: []string{"ambient"},
 		},
 		{
-			name:               "inherits environment explicitly",
-			inheritEnvironment: &inheritEnvironment,
-			expected:           append(os.Environ(), "EXPLICIT=configured"),
+			name:            "inherits environment explicitly",
+			behavior:        apiv2.EnvironmentBehaviorInherit,
+			expectedAmbient: []string{"ambient"},
 		},
 		{
-			name:               "does not inherit environment explicitly",
-			inheritEnvironment: &doNotInheritEnvironment,
-			expected:           []string{"EXPLICIT=configured"},
+			name:     "does not inherit environment explicitly",
+			behavior: apiv2.EnvironmentBehaviorDoNotInherit,
 		},
 	}
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			environment := physicalProcessEnvironment(&apiv2.PhysicalProcessConfig{
-				InheritEnvironment: testCase.inheritEnvironment,
+				AmbientEnvironment: apiv2.AmbientEnvironment{Behavior: testCase.behavior},
 				Env:                explicitEnvironment,
 			})
 
-			require.Equal(t, testCase.expected, environment)
-			require.Equal(t, len(environment), cap(environment))
+			var values, ambientValues, internalNames []string
+			for _, entry := range environment {
+				name, value, _ := strings.Cut(entry, "=")
+				switch name {
+				case "PHYSICAL_PROCESS_ENV_TEST":
+					values = append(values, value)
+				case "PHYSICAL_PROCESS_AMBIENT_ONLY":
+					ambientValues = append(ambientValues, value)
+				case "DCP_PHYSICAL_PROCESS_INHERITED", "DEBUG_SESSION_PHYSICAL_PROCESS_INHERITED",
+					"DCP_PHYSICAL_PROCESS_DECLARED", "DEBUG_SESSION_PHYSICAL_PROCESS_DECLARED":
+					internalNames = append(internalNames, name)
+				}
+			}
+			require.Equal(t, []string{"configured"}, values)
+			require.Equal(t, testCase.expectedAmbient, ambientValues)
+			require.Empty(t, internalNames)
 		})
 	}
+	t.Run("does not restore inheritance when all variables are suppressed", func(t *testing.T) {
+		environment := physicalProcessEnvironment(&apiv2.PhysicalProcessConfig{
+			AmbientEnvironment: apiv2.AmbientEnvironment{Behavior: apiv2.EnvironmentBehaviorDoNotInherit},
+			Env:                explicitEnvironment[1:],
+		})
+		require.NotNil(t, environment)
+		require.Empty(t, environment)
+	})
+}
+
+// Verifies that processLaunchEnvironment preserves literal inherited values with explicit overrides,
+// honors disabled inheritance, and excludes internal variables.
+func TestProcessLaunchEnvironment(t *testing.T) {
+	t.Setenv("LOGICAL_PROCESS_AMBIENT_ONLY", "{{literal inherited value}}")
+	t.Setenv("LOGICAL_PROCESS_OVERRIDE", "inherited")
+	t.Setenv("DCP_LOGICAL_PROCESS_INTERNAL", "hidden")
+	t.Setenv("DEBUG_SESSION_LOGICAL_PROCESS_INTERNAL", "hidden")
+	declared := []commonapi.EnvVar{
+		{Name: "LOGICAL_PROCESS_OVERRIDE", Value: "configured"},
+		{Name: "DCP_LOGICAL_PROCESS_INTERNAL", Value: "configured hidden"},
+	}
+	inherited := processLaunchEnvironment(apiv2.AmbientEnvironment{}, declared)
+	require.Contains(t, inherited, commonapi.EnvVar{Name: "LOGICAL_PROCESS_AMBIENT_ONLY", Value: "{{literal inherited value}}"})
+	require.Contains(t, inherited, declared[0])
+	require.NotContains(t, inherited, commonapi.EnvVar{Name: "LOGICAL_PROCESS_OVERRIDE", Value: "inherited"})
+	require.NotContains(t, inherited, declared[1])
+	require.NotContains(t, inherited, commonapi.EnvVar{Name: "DEBUG_SESSION_LOGICAL_PROCESS_INTERNAL", Value: "hidden"})
+	isolated := processLaunchEnvironment(
+		apiv2.AmbientEnvironment{Behavior: apiv2.EnvironmentBehaviorDoNotInherit}, declared)
+	require.Equal(t, declared[:1], isolated)
 }
 
 func (*missingPhysicalProcessExecutor) CheckProcessRunning(process.ProcessHandle) error {
@@ -166,7 +218,9 @@ func TestPhysicalProcessLaunchCanceledBeforeStart(t *testing.T) {
 				nil,
 				logr.Discard(),
 				executor,
+				resiliency.NewWorkQueue(lifetimeCtx, 1),
 			)
+
 			reconciler.processData.Store(physicalProcess.NamespacedName(), stateKey, initialData)
 
 			reconciler.launchPhysicalProcess(
@@ -219,6 +273,7 @@ func TestHandlePhysicalProcessResolveWaitsForRetryDeadline(t *testing.T) {
 		nil,
 		logr.Discard(),
 		executor,
+		resiliency.NewWorkQueue(ctx, 1),
 	)
 
 	change := handlePhysicalProcessResolve(
@@ -288,7 +343,9 @@ func TestPhysicalProcessLaunchResultDoesNotReplaceExistingOwner(t *testing.T) {
 		nil,
 		logr.Discard(),
 		&missingPhysicalProcessExecutor{},
+		resiliency.NewWorkQueue(ctx, 1),
 	)
+
 	launchStateKey := physicalProcessDataKey(launchedProcess)
 	reconciler.processData.Store(launchedProcess.NamespacedName(), launchStateKey, &physicalProcessData{
 		resourceUID:    launchedProcess.UID,
@@ -350,7 +407,9 @@ func TestPhysicalProcessTerminalResultDoesNotRequireHandleOwnership(t *testing.T
 		nil,
 		logr.Discard(),
 		&missingPhysicalProcessExecutor{},
+		resiliency.NewWorkQueue(ctx, 1),
 	)
+
 	launchStateKey := physicalProcessDataKey(launchedProcess)
 	reconciler.processData.Store(launchedProcess.NamespacedName(), launchStateKey, &physicalProcessData{
 		resourceUID:    launchedProcess.UID,
@@ -437,7 +496,9 @@ func TestPhysicalProcessCleanupUncertaintyIsScopedToProcessIdentity(t *testing.T
 				nil,
 				logr.Discard(),
 				&missingPhysicalProcessExecutor{},
+				resiliency.NewWorkQueue(ctx, 1),
 			)
+
 			reconciler.processData.Store(
 				physicalProcess.NamespacedName(),
 				physicalProcessDataKey(physicalProcess),
@@ -463,8 +524,9 @@ func TestPhysicalProcessCleanupUncertaintyIsScopedToProcessIdentity(t *testing.T
 	}
 }
 
-// Verifies that observing a missing process records its terminal state and clears stale inspection diagnostics.
-func TestHandlePhysicalProcessRuntimeClearsFailureWhenProcessIsMissing(t *testing.T) {
+// Verifies that handlePhysicalProcessRunning clears stale diagnostics when the tracked process is gone
+// and reports RuntimeProcessExited without fabricating an exit code.
+func TestHandlePhysicalProcessRunningClearsFailureWhenTrackedProcessExits(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, 30*time.Second)
 	defer cancel()
@@ -479,11 +541,10 @@ func TestHandlePhysicalProcessRuntimeClearsFailureWhenProcessIsMissing(t *testin
 	}
 	data := &physicalProcessData{
 		resourceUID:    physicalProcess.UID,
-		state:          physicalProcessStateInspectFailed,
+		state:          physicalProcessStateRunning,
 		handle:         handle,
 		failureReason:  apiv2.PhysicalProcessReasonStopFailed,
-		failureMessage: "stale inspection failure",
-		retryAfter:     time.Now().Add(-time.Second),
+		failureMessage: "stale failure",
 	}
 	reconciler := NewPhysicalProcessReconciler(
 		ctx,
@@ -491,14 +552,10 @@ func TestHandlePhysicalProcessRuntimeClearsFailureWhenProcessIsMissing(t *testin
 		nil,
 		logr.Discard(),
 		&missingPhysicalProcessExecutor{},
-	)
-	reconciler.processData.Store(
-		physicalProcess.NamespacedName(),
-		physicalProcessHandleDataKey(handle),
-		data.Clone(),
+		resiliency.NewWorkQueue(ctx, 1),
 	)
 
-	change := handlePhysicalProcessRuntime(
+	change := handlePhysicalProcessRunning(
 		ctx,
 		reconciler,
 		physicalProcess,
@@ -508,19 +565,26 @@ func TestHandlePhysicalProcessRuntimeClearsFailureWhenProcessIsMissing(t *testin
 	)
 
 	require.Equal(t, noChange, change)
-	require.Equal(t, physicalProcessStateMissing, data.state)
+	require.Equal(t, physicalProcessStateExited, data.state)
 	require.Empty(t, data.failureReason)
 	require.Empty(t, data.failureMessage)
+	_, _, valid := data.applyTo(physicalProcess)
+	require.True(t, valid)
+	require.Equal(t, apiv2.PhysicalProcessPhaseExited, physicalProcess.Status.Phase)
+	ready := apimeta.FindStatusCondition(physicalProcess.Status.Conditions, string(apiv2.ConditionReady))
+	require.NotNil(t, ready)
+	require.Equal(t, string(apiv2.PhysicalProcessReasonRuntimeProcessExited), ready.Reason)
+	require.Nil(t, physicalProcess.Status.ExitCode)
+	require.False(t, physicalProcess.Status.FinishedAt.IsZero())
 }
 
-// Verifies that runtime inspection failures replace any stale condition reason
-// with RuntimeProcessInspectFailed.
-func TestHandlePhysicalProcessRuntimeSetsInspectionFailureReason(t *testing.T) {
+// Verifies that handlePhysicalProcessRunning keeps a running process Running and Ready when its
+// inspection fails transiently, so the failure is not reported as an indeterminate outcome.
+func TestHandlePhysicalProcessRunningKeepsRunningOnTransientInspectionFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, 30*time.Second)
 	defer cancel()
 
-	inspectionErr := errors.New("inspection failed")
 	handle := process.NewHandle(42, time.Now())
 	physicalProcess := &apiv2.PhysicalProcess{
 		ObjectMeta: metav1.ObjectMeta{
@@ -530,21 +594,20 @@ func TestHandlePhysicalProcessRuntimeSetsInspectionFailureReason(t *testing.T) {
 		},
 	}
 	data := &physicalProcessData{
-		resourceUID:   physicalProcess.UID,
-		state:         physicalProcessStateInspectFailed,
-		handle:        handle,
-		failureReason: apiv2.PhysicalProcessReasonStopFailed,
-		retryAfter:    time.Now().Add(-time.Second),
+		resourceUID: physicalProcess.UID,
+		state:       physicalProcessStateRunning,
+		handle:      handle,
 	}
 	reconciler := NewPhysicalProcessReconciler(
 		ctx,
 		nil,
 		nil,
 		logr.Discard(),
-		&failingPhysicalProcessInspectionExecutor{err: inspectionErr},
+		&failingPhysicalProcessInspectionExecutor{err: errors.New("inspection failed")},
+		resiliency.NewWorkQueue(ctx, 1),
 	)
 
-	change := handlePhysicalProcessRuntime(
+	change := handlePhysicalProcessRunning(
 		ctx,
 		reconciler,
 		physicalProcess,
@@ -554,9 +617,14 @@ func TestHandlePhysicalProcessRuntimeSetsInspectionFailureReason(t *testing.T) {
 	)
 
 	require.Equal(t, noChange, change)
-	require.Equal(t, physicalProcessStateInspectFailed, data.state)
-	require.Equal(t, apiv2.PhysicalProcessReasonRuntimeProcessInspectFailed, data.failureReason)
-	require.Contains(t, data.failureMessage, inspectionErr.Error())
+	require.Equal(t, physicalProcessStateRunning, data.state)
+	require.Empty(t, data.failureReason)
+	_, _, valid := data.applyTo(physicalProcess)
+	require.True(t, valid)
+	require.Equal(t, apiv2.PhysicalProcessPhaseRunning, physicalProcess.Status.Phase)
+	ready := apimeta.FindStatusCondition(physicalProcess.Status.Conditions, string(apiv2.ConditionReady))
+	require.NotNil(t, ready)
+	require.Equal(t, metav1.ConditionTrue, ready.Status)
 }
 
 // Verifies that starting a new stop attempt clears stale failure diagnostics
@@ -587,7 +655,9 @@ func TestSchedulePhysicalProcessStopClearsStaleFailureReason(t *testing.T) {
 		nil,
 		logr.Discard(),
 		&recordingPhysicalProcessExecutor{},
+		resiliency.NewWorkQueue(ctx, 1),
 	)
+
 	reconciler.processData.Store(
 		physicalProcess.NamespacedName(),
 		physicalProcessHandleDataKey(handle),

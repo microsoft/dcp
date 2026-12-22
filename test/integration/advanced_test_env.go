@@ -22,6 +22,7 @@ import (
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
 	"github.com/microsoft/dcp/pkg/concurrency"
 	"github.com/microsoft/dcp/pkg/process"
+	"github.com/microsoft/dcp/pkg/resiliency"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
@@ -86,6 +87,7 @@ func StartAdvancedTestEnvironmentWithOptions(
 	*AdvancedTestEnvironmentInfo,
 	error,
 ) {
+	timing := testReconciliationTiming
 	inclCtrl |= NamespaceController
 	if inclCtrl&ContainerNetworkTunnelProxyController != 0 {
 		inclCtrl |= PhysicalContainerImageController | PhysicalContainerController | PhysicalContainerNetworkController
@@ -127,9 +129,11 @@ func StartAdvancedTestEnvironmentWithOptions(
 		// This avoids a bunch of shutdown errors from the manager.
 		<-managerDone.Wait()
 
-		serverInfo.Dispose()
-		stateStoreCleanup()
+		// Test resources are released before the API server disposal completes, so a completed
+		// shutdown guarantees that they are released, but never while the manager is still running.
 		pe.Dispose()
+		stateStoreCleanup()
+		serverInfo.Dispose()
 	})
 
 	opts := controllers.NewControllerManagerOptions(ctx, serverInfo.Client.Scheme(), log)
@@ -153,6 +157,9 @@ func StartAdvancedTestEnvironmentWithOptions(
 			mgr.GetAPIReader(),
 			log.WithName("NamespaceReconciler"),
 		)
+		if timingErr := namespaceR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure Namespace reconciliation timing: %w", timingErr)
+		}
 		if err = namespaceR.SetupWithManager(mgr, instanceTag+"-NamespaceReconciler"); err != nil {
 			return nil, nil, fmt.Errorf("failed to initialize Namespace reconciler: %w", err)
 		}
@@ -190,11 +197,13 @@ func StartAdvancedTestEnvironmentWithOptions(
 		}
 	}
 
-	if inclCtrl&NetworkController != 0 {
+	harvester := controllers.NewResourceHarvester()
+	if inclCtrl&(NetworkController|LogicalContainerNetworkController) != 0 {
 		// Run the harvester in a separate goroutine to ensure that it does not block controller startup
-		harvester := controllers.NewResourceHarvester()
 		go harvester.Harvest(ctx, serverInfo.ContainerOrchestrator, log.WithName("ResourceCleanup"))
+	}
 
+	if inclCtrl&NetworkController != 0 {
 		networkR := controllers.NewNetworkReconcilerWithConfig(
 			ctx,
 			mgr.GetClient(),
@@ -243,8 +252,61 @@ func StartAdvancedTestEnvironmentWithOptions(
 				StateStore: stateStore, ResourceLeaseOwner: leaseOwner,
 			},
 		)
+		if timingErr := logicalContainerR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure LogicalContainer reconciliation timing: %w", timingErr)
+		}
 		if logicalContainerSetupErr := logicalContainerR.SetupWithManager(mgr, instanceTag+"-LogicalContainerReconciler"); logicalContainerSetupErr != nil {
 			return nil, nil, fmt.Errorf("failed to initialize LogicalContainer reconciler: %w", logicalContainerSetupErr)
+		}
+	}
+
+	if inclCtrl&LogicalContainerNetworkController != 0 {
+		logicalNetworkR := controllers.NewLogicalContainerNetworkReconciler(
+			ctx, mgr.GetClient(), mgr.GetAPIReader(), log.WithName("LogicalContainerNetworkReconciler"),
+			serverInfo.ContainerOrchestrator, harvester,
+			controllers.LogicalContainerNetworkReconcilerConfig{
+				StateStore: stateStore, ResourceLeaseOwner: leaseOwner,
+			},
+		)
+		if timingErr := logicalNetworkR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure LogicalContainerNetwork reconciliation timing: %w", timingErr)
+		}
+		if logicalNetworkSetupErr := logicalNetworkR.SetupWithManager(mgr, instanceTag+"-LogicalContainerNetworkReconciler"); logicalNetworkSetupErr != nil {
+			return nil, nil, fmt.Errorf("failed to initialize LogicalContainerNetwork reconciler: %w", logicalNetworkSetupErr)
+		}
+	}
+
+	outputCleanupQueue := resiliency.NewWorkQueue(ctx, controllers.MaxConcurrentReconciles)
+	if inclCtrl&LogicalProcessController != 0 {
+		logicalProcessR := controllers.NewLogicalProcessReconciler(
+			ctx, mgr.GetClient(), mgr.GetAPIReader(), log.WithName("LogicalProcessReconciler"), pe,
+			outputCleanupQueue,
+			controllers.LogicalProcessReconcilerConfig{
+				StateStore: stateStore, ResourceLeaseOwner: leaseOwner,
+			},
+		)
+		if timingErr := logicalProcessR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure LogicalProcess reconciliation timing: %w", timingErr)
+		}
+		if logicalProcessSetupErr := logicalProcessR.SetupWithManager(mgr, instanceTag+"-LogicalProcessReconciler"); logicalProcessSetupErr != nil {
+			return nil, nil, fmt.Errorf("failed to initialize LogicalProcess reconciler: %w", logicalProcessSetupErr)
+		}
+	}
+
+	if inclCtrl&ProjectController != 0 {
+		projectProcessR := controllers.NewProjectProcessReconciler(ctx, mgr.GetClient(), mgr.GetAPIReader(), log.WithName("ProjectProcessReconciler"), pe)
+		if timingErr := projectProcessR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure ProjectProcess reconciliation timing: %w", timingErr)
+		}
+		if setupErr := projectProcessR.SetupWithManager(mgr, instanceTag+"-ProjectProcessReconciler"); setupErr != nil {
+			return nil, nil, fmt.Errorf("failed to initialize ProjectProcess reconciler: %w", setupErr)
+		}
+		projectContainerR := controllers.NewProjectContainerReconciler(ctx, mgr.GetClient(), mgr.GetAPIReader(), log.WithName("ProjectContainerReconciler"), serverInfo.ContainerOrchestrator.Name())
+		if timingErr := projectContainerR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure ProjectContainer reconciliation timing: %w", timingErr)
+		}
+		if setupErr := projectContainerR.SetupWithManager(mgr, instanceTag+"-ProjectContainerReconciler"); setupErr != nil {
+			return nil, nil, fmt.Errorf("failed to initialize ProjectContainer reconciler: %w", setupErr)
 		}
 	}
 
@@ -255,8 +317,12 @@ func StartAdvancedTestEnvironmentWithOptions(
 			mgr.GetAPIReader(),
 			log.WithName("PhysicalContainerImageReconciler"),
 			serverInfo.ContainerOrchestrator,
+			outputCleanupQueue,
 			controllers.PhysicalContainerImageReconcilerConfig{StateStore: stateStore, ResourceLeaseOwner: leaseOwner},
 		)
+		if timingErr := physicalContainerImageR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure PhysicalContainerImage reconciliation timing: %w", timingErr)
+		}
 		if err = physicalContainerImageR.SetupWithManager(mgr, instanceTag+"-PhysicalContainerImageReconciler"); err != nil {
 			return nil, nil, fmt.Errorf("failed to initialize PhysicalContainerImage reconciler: %w", err)
 		}
@@ -271,6 +337,9 @@ func StartAdvancedTestEnvironmentWithOptions(
 			serverInfo.ContainerOrchestrator,
 			pe,
 		)
+		if timingErr := physicalContainerR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure PhysicalContainer reconciliation timing: %w", timingErr)
+		}
 		if err = physicalContainerR.SetupWithManager(mgr, instanceTag+"-PhysicalContainerReconciler"); err != nil {
 			return nil, nil, fmt.Errorf("failed to initialize PhysicalContainer reconciler: %w", err)
 		}
@@ -284,6 +353,9 @@ func StartAdvancedTestEnvironmentWithOptions(
 			log.WithName("PhysicalContainerNetworkReconciler"),
 			serverInfo.ContainerOrchestrator,
 		)
+		if timingErr := physicalContainerNetworkR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure PhysicalContainerNetwork reconciliation timing: %w", timingErr)
+		}
 		if err = physicalContainerNetworkR.SetupWithManager(mgr, instanceTag+"-PhysicalContainerNetworkReconciler"); err != nil {
 			return nil, nil, fmt.Errorf("failed to initialize PhysicalContainerNetwork reconciler: %w", err)
 		}
@@ -297,6 +369,9 @@ func StartAdvancedTestEnvironmentWithOptions(
 			log.WithName("PhysicalContainerVolumeReconciler"),
 			serverInfo.ContainerOrchestrator,
 		)
+		if timingErr := physicalContainerVolumeR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure PhysicalContainerVolume reconciliation timing: %w", timingErr)
+		}
 		if err = physicalContainerVolumeR.SetupWithManager(mgr, instanceTag+"-PhysicalContainerVolumeReconciler"); err != nil {
 			return nil, nil, fmt.Errorf("failed to initialize PhysicalContainerVolume reconciler: %w", err)
 		}
@@ -309,9 +384,37 @@ func StartAdvancedTestEnvironmentWithOptions(
 			mgr.GetAPIReader(),
 			log.WithName("PhysicalProcessReconciler"),
 			pe,
+			outputCleanupQueue,
 		)
+		if timingErr := physicalProcessR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure PhysicalProcess reconciliation timing: %w", timingErr)
+		}
 		if err = physicalProcessR.SetupWithManager(mgr, instanceTag+"-PhysicalProcessReconciler"); err != nil {
 			return nil, nil, fmt.Errorf("failed to initialize PhysicalProcess reconciler: %w", err)
+		}
+	}
+
+	if inclCtrl&PhysicalContainerExecController != 0 {
+		physicalExecR := controllers.NewPhysicalContainerExecReconciler(
+			ctx, mgr.GetClient(), mgr.GetAPIReader(), log.WithName("PhysicalContainerExecReconciler"), serverInfo.ContainerOrchestrator,
+			outputCleanupQueue,
+		)
+		if timingErr := physicalExecR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure PhysicalContainerExec reconciliation timing: %w", timingErr)
+		}
+		if physicalExecSetupErr := physicalExecR.SetupWithManager(mgr, instanceTag+"-PhysicalContainerExecReconciler"); physicalExecSetupErr != nil {
+			return nil, nil, fmt.Errorf("failed to initialize PhysicalContainerExec reconciler: %w", physicalExecSetupErr)
+		}
+	}
+	if inclCtrl&LogicalContainerExecController != 0 {
+		logicalExecR := controllers.NewLogicalContainerExecReconciler(
+			ctx, mgr.GetClient(), mgr.GetAPIReader(), log.WithName("LogicalContainerExecReconciler"),
+		)
+		if timingErr := logicalExecR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure LogicalContainerExec reconciliation timing: %w", timingErr)
+		}
+		if logicalExecSetupErr := logicalExecR.SetupWithManager(mgr, instanceTag+"-LogicalContainerExecReconciler"); logicalExecSetupErr != nil {
+			return nil, nil, fmt.Errorf("failed to initialize LogicalContainerExec reconciler: %w", logicalExecSetupErr)
 		}
 	}
 
@@ -345,6 +448,15 @@ func StartAdvancedTestEnvironmentWithOptions(
 		}
 	}
 
+	if inclCtrl&LogicalServiceController != 0 {
+		logicalServiceR := controllers.NewLogicalServiceReconciler(ctx, mgr.GetClient(), mgr.GetAPIReader(), log.WithName("LogicalServiceReconciler"), nil)
+		if timingErr := logicalServiceR.ConfigureReconciliationTiming(timing); timingErr != nil {
+			return nil, nil, fmt.Errorf("failed to configure LogicalService reconciliation timing: %w", timingErr)
+		}
+		if setupErr := logicalServiceR.SetupWithManager(mgr, instanceTag+"-LogicalServiceReconciler"); setupErr != nil {
+			return nil, nil, fmt.Errorf("failed to initialize LogicalService reconciler: %w", setupErr)
+		}
+	}
 	if inclCtrl&ServiceController != 0 {
 		serviceR := controllers.NewServiceReconciler(
 			ctx,
@@ -388,8 +500,10 @@ func StartAdvancedTestEnvironmentWithOptions(
 	// Starts the controller manager and all the associated controllers
 	managerDone.Clear()
 	go func() {
-		_ = mgr.Start(ctx)
-		managerDone.Set()
+		defer managerDone.Set()
+		if managerRunErr := controllers.StartControllerManager(ctx, mgr); managerRunErr != nil {
+			log.Error(managerRunErr, "Controller manager failed")
+		}
 	}()
 
 	teInfo := &AdvancedTestEnvironmentInfo{

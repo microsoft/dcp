@@ -17,9 +17,6 @@ import (
 	"github.com/microsoft/dcp/pkg/commonapi"
 )
 
-// EnvVar represents an environment variable present in a Container or Executable.
-// Aliased to the shared type so that other packages can construct environment variables
-// without depending on a specific API version.
 type EnvVar = commonapi.EnvVar
 
 // To get consistent output from gob encoders, we need to introduce types in
@@ -52,6 +49,8 @@ func initializeLifecycleHashEncoder() {
 	_ = initEncoder.Encode(apiv2.CreateFileSystem{})
 	_ = initEncoder.Encode(apiv2.LogicalContainerNetworkConnectionConfig{})
 	_ = initEncoder.Encode(apiv2.LogicalContainerConfig{})
+	_ = initEncoder.Encode(apiv2.LogicalContainerNetworkConfig{})
+	_ = initEncoder.Encode(apiv2.LogicalProcessConfig{})
 }
 
 func init() {

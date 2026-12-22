@@ -6,6 +6,7 @@
 package controllers
 
 import (
+	"fmt"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -30,10 +31,40 @@ const (
 	physicalContainerVolumeStateRemove
 	physicalContainerVolumeStateRemoveRetry
 	physicalContainerVolumeStateRemoved
-	physicalContainerVolumeStateReplaceRetry
-	physicalContainerVolumeStateReplaced
-	physicalContainerVolumeStateResolve
 )
+
+func (state physicalContainerVolumeState) String() string {
+	switch state {
+	case 0:
+		return "Unset"
+	case physicalContainerVolumeStateCreate:
+		return "Create"
+	case physicalContainerVolumeStateCreateFailed:
+		return "CreateFailed"
+	case physicalContainerVolumeStateCreateRetry:
+		return "CreateRetry"
+	case physicalContainerVolumeStateCreated:
+		return "Created"
+	case physicalContainerVolumeStateInspectFailed:
+		return "InspectFailed"
+	case physicalContainerVolumeStateInvalid:
+		return "Invalid"
+	case physicalContainerVolumeStateMissing:
+		return "Missing"
+	case physicalContainerVolumeStateReady:
+		return "Ready"
+	case physicalContainerVolumeStateRemovalAbandoned:
+		return "RemovalAbandoned"
+	case physicalContainerVolumeStateRemove:
+		return "Remove"
+	case physicalContainerVolumeStateRemoveRetry:
+		return "RemoveRetry"
+	case physicalContainerVolumeStateRemoved:
+		return "Removed"
+	default:
+		return fmt.Sprintf("physicalContainerVolumeState(%d)", int(state))
+	}
+}
 
 type physicalContainerVolumeData struct {
 	state          physicalContainerVolumeState
@@ -133,11 +164,6 @@ var physicalContainerVolumeProjections = physicalResourceProjectionTable[physica
 		physicalContainerVolumeStateCreateFailed: {
 			phase: apiv2.PhysicalContainerVolumePhaseFailed, conditionStatus: metav1.ConditionFalse,
 			conditionReason: apiv2.PhysicalContainerVolumeReasonCreateFailed,
-		},
-		physicalContainerVolumeStateReplaceRetry: {
-			phase: apiv2.PhysicalContainerVolumePhasePending, conditionStatus: metav1.ConditionFalse,
-			conditionReason: apiv2.PhysicalContainerVolumeReasonExistingVolumeReplacementFailed,
-			requeue:         true, requeueDelay: LongDelay,
 		},
 		physicalContainerVolumeStateReady: {
 			phase: apiv2.PhysicalContainerVolumePhaseReady, conditionStatus: metav1.ConditionTrue,

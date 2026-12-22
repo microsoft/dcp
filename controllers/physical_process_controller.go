@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -28,7 +30,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
+	"github.com/microsoft/dcp/internal/dcp"
 	"github.com/microsoft/dcp/internal/dcpproc"
+	"github.com/microsoft/dcp/internal/logs"
+	"github.com/microsoft/dcp/pkg/commonapi"
+	"github.com/microsoft/dcp/pkg/logger"
+	"github.com/microsoft/dcp/pkg/maps"
 	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/resiliency"
@@ -45,10 +52,9 @@ var (
 		physicalProcessStateLaunchRetry:   handlePhysicalProcessLaunchState,
 		physicalProcessStateLaunchFailed:  handlePhysicalProcessTerminal,
 		physicalProcessStateLaunchSkipped: handlePhysicalProcessTerminal,
-		physicalProcessStateRunning:       handlePhysicalProcessRuntime,
-		physicalProcessStateMissing:       handlePhysicalProcessRuntime,
-		physicalProcessStateExited:        handlePhysicalProcessRuntime,
-		physicalProcessStateInspectFailed: handlePhysicalProcessRuntime,
+		physicalProcessStateRunning:       handlePhysicalProcessRunning,
+		physicalProcessStateMissing:       handlePhysicalProcessTerminal,
+		physicalProcessStateExited:        handlePhysicalProcessTerminal,
 		physicalProcessStateStop:          handlePhysicalProcessStopState,
 		physicalProcessStateStopRetry:     handlePhysicalProcessStopState,
 		physicalProcessStateInvalid:       handlePhysicalProcessTerminal,
@@ -68,9 +74,10 @@ type physicalProcessDataHandlerFunc = stateInitializerFunc[
 type PhysicalProcessReconciler struct {
 	*ReconcilerBase[apiv2.PhysicalProcess, *apiv2.PhysicalProcess]
 
-	processExecutor process.Executor
-	processData     *ObjectStateMap[physicalProcessDataStateKey, physicalProcessData, *physicalProcessData, *apiv2.PhysicalProcess]
-	operationQueue  *resiliency.WorkQueue
+	processExecutor    process.Executor
+	processData        *ObjectStateMap[physicalProcessDataStateKey, physicalProcessData, *physicalProcessData, *apiv2.PhysicalProcess]
+	operationQueue     *resiliency.WorkQueue
+	outputCleanupQueue *resiliency.WorkQueue
 }
 
 func NewPhysicalProcessReconciler(
@@ -79,12 +86,14 @@ func NewPhysicalProcessReconciler(
 	noCacheClient ctrl_client.Reader,
 	log logr.Logger,
 	processExecutor process.Executor,
+	outputCleanupQueue *resiliency.WorkQueue,
 ) *PhysicalProcessReconciler {
 	return &PhysicalProcessReconciler{
-		ReconcilerBase:  NewReconcilerBase[apiv2.PhysicalProcess](client, noCacheClient, log, lifetimeCtx),
-		processExecutor: processExecutor,
-		processData:     NewObjectStateMap[physicalProcessDataStateKey, physicalProcessData, *physicalProcessData, *apiv2.PhysicalProcess](),
-		operationQueue:  resiliency.NewWorkQueue(lifetimeCtx, MaxConcurrentReconciles),
+		ReconcilerBase:     NewReconcilerBase[apiv2.PhysicalProcess](client, noCacheClient, log, lifetimeCtx),
+		processExecutor:    processExecutor,
+		processData:        NewObjectStateMap[physicalProcessDataStateKey, physicalProcessData, *physicalProcessData, *apiv2.PhysicalProcess](),
+		operationQueue:     resiliency.NewWorkQueue(lifetimeCtx, MaxConcurrentReconciles),
+		outputCleanupQueue: outputCleanupQueue,
 	}
 }
 
@@ -108,6 +117,19 @@ func (r *PhysicalProcessReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	getErr := reader.Get(ctx, req.NamespacedName, &physicalProcess)
 	if getErr != nil {
 		if apierrors.IsNotFound(getErr) {
+			_, missingData := r.processData.BorrowByNamespacedName(req.NamespacedName)
+			if missingData != nil {
+				if missingData.exitWatch != nil {
+					missingData.exitWatch.cancel()
+				}
+				missingProcess := &apiv2.PhysicalProcess{ObjectMeta: metav1.ObjectMeta{UID: missingData.resourceUID}}
+				defer logger.ReleaseResourceLog(missingProcess.GetResourceId())
+				if !missingData.operationInProgress() {
+					_ = missingData.closeOutputLogs(logs.CaptureFileCloseDefault, log)
+					missingData.enqueueOutputCleanup(r.outputCleanupQueue,
+						r.Log.WithValues("PhysicalProcess", req.NamespacedName, "ResourceUID", missingData.resourceUID))
+				}
+			}
 			r.processData.DeleteByNamespacedName(req.NamespacedName)
 			getNotFoundCounter.Add(ctx, 1)
 			return ctrl.Result{}, nil
@@ -117,6 +139,8 @@ func (r *PhysicalProcessReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, getErr
 	}
 	getSucceededCounter.Add(ctx, 1)
+	log = log.WithValues(logger.RESOURCE_LOG_STREAM_ID, physicalProcess.GetResourceId())
+	log = withOwnerResourceLog(log, &physicalProcess, r.Scheme())
 
 	r.processData.RunDeferredOps(req.NamespacedName, &physicalProcess)
 	_, data := r.processData.BorrowByNamespacedName(physicalProcess.NamespacedName())
@@ -125,14 +149,16 @@ func (r *PhysicalProcessReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	var change objectChange
 	reconciliationDelay := StandardDelay
 	if !physicalProcess.DeletionTimestamp.IsZero() && !data.operationInProgress() {
-		change, reconciliationDelay = r.handleDeletionRequest(&physicalProcess, data, log)
+		change, reconciliationDelay = r.handleDeletionRequest(ctx, &physicalProcess, data, log)
 	} else {
 		change = ensureFinalizer(&physicalProcess, physicalProcessFinalizer, log)
 		if change == noChange {
 			change, reconciliationDelay = r.managePhysicalProcess(ctx, &physicalProcess, data, log)
 		}
 	}
-
+	if !hasFinalizer(&physicalProcess, physicalProcessFinalizer) {
+		defer logger.ReleaseResourceLog(physicalProcess.GetResourceId())
+	}
 	return r.SaveChangesWithDelay(
 		ctx,
 		&physicalProcess,
@@ -174,6 +200,15 @@ func (r *PhysicalProcessReconciler) managePhysicalProcess(
 	}
 	handler := getStateInitializer(physicalProcessDataHandlers, data.state, log)
 	change := handler(ctx, r, physicalProcess, data.state, data, log)
+	if physicalProcess.Spec.PID != nil && data.state == physicalProcessStateRunning && data.exitWatch == nil &&
+		!time.Now().Before(data.retryAfter) {
+		r.watchAdoptedPhysicalProcess(physicalProcess, data, log)
+	}
+	if data.exitWatch != nil && (data.state == physicalProcessStateExited || data.state == physicalProcessStateMissing ||
+		data.state == physicalProcessStateInvalid || data.state == physicalProcessStateResolveFailed) {
+		data.exitWatch.cancel()
+		data.exitWatch = nil
+	}
 	stateKey, _ := r.processData.BorrowByNamespacedName(physicalProcess.NamespacedName())
 	_ = r.processData.Update(physicalProcess.NamespacedName(), stateKey, data)
 	dataChange, delay, valid := data.applyTo(physicalProcess)
@@ -182,6 +217,39 @@ func (r *PhysicalProcessReconciler) managePhysicalProcess(
 			"Physical process reached invalid reconciliation state")
 	}
 	return change | dataChange, delay
+}
+
+func (r *PhysicalProcessReconciler) watchAdoptedPhysicalProcess(resource *apiv2.PhysicalProcess, data *physicalProcessData, log logr.Logger) {
+	watchCtx, cancelWatch := context.WithCancel(r.LifetimeCtx)
+	watcher := &physicalProcessExitWatch{cancel: cancelWatch}
+	data.exitWatch = watcher
+	name, uid, handle := resource.NamespacedName(), resource.UID, data.handle
+	go func() {
+		defer cancelWatch()
+		waitErr := r.processExecutor.WaitProcess(watchCtx, handle)
+		if watchCtx.Err() != nil {
+			return
+		}
+		if waitErr != nil {
+			log.Error(waitErr, "Failed to watch adopted physical process", "PID", handle.Pid)
+		}
+		queued := r.processData.QueueDeferredOp(name, func(currentName types.NamespacedName, _ physicalProcessDataStateKey, currentResource *apiv2.PhysicalProcess) {
+			key, current := r.processData.BorrowByNamespacedName(currentName)
+			if currentResource.UID != uid || current == nil || current.resourceUID != uid || current.handle != handle || current.exitWatch != watcher {
+				return
+			}
+			current.exitWatch = nil
+			if waitErr != nil {
+				// A failed watch is not an exit; the Running monitoring requeue keeps observing the process until
+				// the watch is restarted.
+				current.retryAfter = time.Now().Add(r.ReconciliationDelay(LongDelay))
+			}
+			_ = r.processData.Update(currentName, key, current)
+		})
+		if queued {
+			r.ScheduleReconciliation(name)
+		}
+	}()
 }
 
 func handlePhysicalProcessResolve(
@@ -226,7 +294,7 @@ func handlePhysicalProcessLaunchState(
 	return change
 }
 
-func handlePhysicalProcessRuntime(
+func handlePhysicalProcessRunning(
 	ctx context.Context,
 	reconciler *PhysicalProcessReconciler,
 	physicalProcess *apiv2.PhysicalProcess,
@@ -234,19 +302,9 @@ func handlePhysicalProcessRuntime(
 	data *physicalProcessData,
 	log logr.Logger,
 ) objectChange {
-	if data.state == physicalProcessStateExited ||
-		data.state == physicalProcessStateMissing {
-		return noChange
-	}
-	if data.state == physicalProcessStateInspectFailed {
-		if time.Now().Before(data.retryAfter) {
-			return additionalReconciliationNeeded
-		}
-	}
-
 	runningErr := reconciler.processExecutor.CheckProcessRunning(data.handle)
 	if process.IsProcessGoneErr(runningErr) {
-		data.state = physicalProcessStateMissing
+		data.state = physicalProcessStateExited
 		data.finishedAt = time.Now()
 		if data.cleanupUnconfirmed {
 			markDescendantCleanupUnconfirmed(data, descendantCleanupUnconfirmedMessage)
@@ -257,19 +315,16 @@ func handlePhysicalProcessRuntime(
 		return noChange
 	}
 	if runningErr != nil {
-		log.Error(runningErr, "Failed to inspect runtime process", "PID", data.handle.Pid)
-		data.state = physicalProcessStateInspectFailed
-		data.failureReason = apiv2.PhysicalProcessReasonRuntimeProcessInspectFailed
-		data.failureMessage = fmt.Sprintf("Failed to inspect runtime process: %v", runningErr)
-		data.retryAfter = time.Now().Add(delayDurations[LongDelay].Duration)
+		// Like V1 process monitoring, a transient failure keeps the observed outcome; the Running monitoring
+		// requeue retries the inspection.
+		log.Info("Failed to inspect runtime process, retrying later", "PID", data.handle.Pid, "Error", runningErr.Error())
 		return noChange
 	}
 
 	if physicalProcess.Spec.Stop {
-		change, _ := reconciler.schedulePhysicalProcessStop(physicalProcess, data, log)
-		return change
+		data.state = physicalProcessStateStop
+		return additionalReconciliationNeeded
 	}
-
 	data.state = physicalProcessStateRunning
 	if !data.cleanupUnconfirmed {
 		data.failureReason = ""
@@ -286,13 +341,14 @@ func handlePhysicalProcessStopState(
 	data *physicalProcessData,
 	log logr.Logger,
 ) objectChange {
-	if data.state == physicalProcessStateStop {
+	if data.workInProgress {
 		return noChange
 	}
-	if data.state != physicalProcessStateStopRetry {
+	if data.state != physicalProcessStateStop && data.state != physicalProcessStateStopRetry {
 		return handleUnknownPhysicalProcessState(ctx, reconciler, physicalProcess, state, data, log)
 	}
-	return handlePhysicalProcessRuntime(ctx, reconciler, physicalProcess, state, data, log)
+	change, _ := reconciler.schedulePhysicalProcessStop(physicalProcess, data, log)
+	return change
 }
 
 func handlePhysicalProcessTerminal(
@@ -327,7 +383,7 @@ func handleUnknownPhysicalProcessState(
 	return noChange
 }
 
-// establishPhysicalProcessTracking claims a runtime process and updates data with the resulting
+// establishPhysicalProcessTracking claims a process and updates data with the resulting
 // tracking state.
 func (r *PhysicalProcessReconciler) establishPhysicalProcessTracking(
 	physicalProcess *apiv2.PhysicalProcess,
@@ -367,7 +423,7 @@ func (r *PhysicalProcessReconciler) establishPhysicalProcessTracking(
 		if cleanupUnconfirmed {
 			markDescendantCleanupUnconfirmed(data, descendantCleanupUnconfirmedMessage)
 		}
-		// The runtime identity was never claimed, so the state stays keyed by the resource UID.
+		// The process identity was never claimed, so the state stays keyed by the resource UID.
 		return noChange
 	}
 	if probeErr != nil {
@@ -375,20 +431,28 @@ func (r *PhysicalProcessReconciler) establishPhysicalProcessTracking(
 		data.state = physicalProcessStateResolveRetry
 		data.failureReason = apiv2.PhysicalProcessReasonRuntimeProcessInspectFailed
 		data.failureMessage = fmt.Sprintf("Failed to inspect runtime process: %v", probeErr)
-		data.retryAfter = time.Now().Add(delayDurations[LongDelay].Duration)
+		data.retryAfter = time.Now().Add(r.ReconciliationDelay(LongDelay))
 		return noChange
 	}
 	if probedHandle.IdentityTime.IsZero() {
 		data.state = physicalProcessStateResolveRetry
 		data.failureReason = apiv2.PhysicalProcessReasonRuntimeProcessInspectFailed
 		data.failureMessage = "Failed to determine the runtime process identity timestamp."
-		data.retryAfter = time.Now().Add(delayDurations[LongDelay].Duration)
+		data.retryAfter = time.Now().Add(r.ReconciliationDelay(LongDelay))
+		return noChange
+	}
+	if !physicalProcess.Spec.IdentityTimestamp.IsZero() &&
+		!osutil.Within(physicalProcess.Spec.IdentityTimestamp.Time, probedHandle.IdentityTime, process.ProcessIdentityTimeMaximumDifference) {
+		data.state = physicalProcessStateMissing
+		data.finishedAt = time.Now()
+		data.failureReason = apiv2.PhysicalProcessReasonRuntimeProcessMissing
+		data.failureMessage = "The process identity no longer matches the referenced PID."
 		return noChange
 	}
 	return r.claimPhysicalProcessTracking(physicalProcess, data, probedHandle)
 }
 
-// Claims the runtime process identity for this resource, recording a retry when another
+// Claims the process identity for this resource, recording a retry when another
 // PhysicalProcess already owns it.
 func (r *PhysicalProcessReconciler) claimPhysicalProcessTracking(
 	physicalProcess *apiv2.PhysicalProcess,
@@ -405,6 +469,9 @@ func (r *PhysicalProcessReconciler) claimPhysicalProcessTracking(
 	if data.handle == handle && data.cleanupUnconfirmed {
 		markDescendantCleanupUnconfirmed(claimedData, data.failureMessage)
 	}
+	if data.handle == handle {
+		claimedData.exitWatch = data.exitWatch
+	}
 	newStateKey := physicalProcessHandleDataKey(handle)
 	owner, updated := r.processData.UpdateChangingStateKeyIfUnclaimed(
 		physicalProcess.NamespacedName(),
@@ -420,7 +487,7 @@ func (r *PhysicalProcessReconciler) claimPhysicalProcessTracking(
 		data.handle = handle
 		data.failureReason = apiv2.PhysicalProcessReasonRuntimeProcessAlreadyTracked
 		data.failureMessage = fmt.Sprintf("Runtime process is already tracked by PhysicalProcess %q.", owner.String())
-		data.retryAfter = time.Now().Add(delayDurations[LongDelay].Duration)
+		data.retryAfter = time.Now().Add(r.ReconciliationDelay(LongDelay))
 		return noChange
 	}
 	*data = *claimedData.Clone()
@@ -455,6 +522,7 @@ func (r *PhysicalProcessReconciler) schedulePhysicalProcessLaunch(
 	data := &physicalProcessData{
 		resourceUID: physicalProcess.UID,
 		state:       physicalProcessStateLaunch, workInProgress: true,
+		stdout: currentData.stdout, stderr: currentData.stderr,
 	}
 	if !r.processData.Update(physicalProcess.NamespacedName(), stateKey, data) {
 		return additionalReconciliationNeeded, StandardDelay
@@ -470,7 +538,7 @@ func (r *PhysicalProcessReconciler) schedulePhysicalProcessLaunch(
 		failedData.state = physicalProcessStateLaunchRetry
 		failedData.workInProgress = false
 		failedData.failureMessage = fmt.Sprintf("Failed to queue physical process launch: %v", enqueueErr)
-		failedData.retryAfter = time.Now().Add(delayDurations[LongDelay].Duration)
+		failedData.retryAfter = time.Now().Add(r.ReconciliationDelay(LongDelay))
 		currentData.UpdateFrom(failedData)
 		return noChange, StandardDelay
 	}
@@ -486,18 +554,33 @@ func (r *PhysicalProcessReconciler) launchPhysicalProcess(
 ) {
 	processConfig := physicalProcess.Spec.Process
 	if operationErr := operationCtx.Err(); operationErr != nil {
+		_ = data.closeOutputLogs(logs.CaptureFileCloseDefault, log)
 		data.state = physicalProcessStateLaunchRetry
 		data.failureMessage = fmt.Sprintf("Physical process launch canceled before starting: %v", operationErr)
-		data.retryAfter = time.Now().Add(delayDurations[LongDelay].Duration)
+		data.retryAfter = time.Now().Add(r.ReconciliationDelay(LongDelay))
 		r.queuePhysicalProcessDataResult(physicalProcess, stateKey, data)
 		return
 	}
 
+	captureErr := data.ensureOutputLogs(physicalProcess)
+	if captureErr != nil {
+		log.Error(captureErr, "Failed to prepare process output capture")
+		data.state = physicalProcessStateLaunchFailed
+		data.failureMessage = captureErr.Error()
+		r.queuePhysicalProcessDataResult(physicalProcess, stateKey, data)
+		return
+	}
 	cmd := exec.Command(processConfig.ExecutablePath, processConfig.Args...)
 	cmd.Dir = processConfig.WorkingDirectory
 	cmd.Env = physicalProcessEnvironment(processConfig)
 	if osutil.IsWindows() {
 		process.ForkFromParent(cmd)
+	}
+	if processConfig.RetainRuntimeProcess {
+		cmd.Stdout, cmd.Stderr = data.stdout.DirectFile, data.stderr.DirectFile
+	} else {
+		cmd.Stdout, cmd.Stderr = data.stdout.Writer, data.stderr.Writer
+		cmd.WaitDelay = 2 * time.Second
 	}
 
 	processCtx := operationCtx
@@ -513,6 +596,7 @@ func (r *PhysicalProcessReconciler) launchPhysicalProcess(
 	// belong to no tracked process and are dropped.
 	var launchedHandle atomic.Pointer[process.ProcessHandle]
 	exitHandler := process.ProcessExitHandlerFunc(func(pid process.Pid_t, exitCode int32, exitErr error) {
+		_ = data.closeOutputLogs(logs.CaptureFileCloseDefault, log)
 		expectedHandle := launchedHandle.Load()
 		if expectedHandle == nil {
 			return
@@ -520,19 +604,23 @@ func (r *PhysicalProcessReconciler) launchPhysicalProcess(
 		r.processExited(physicalProcess.NamespacedName(), physicalProcess.UID, *expectedHandle, pid, exitCode, exitErr)
 	})
 	handle, startWaitForExit, startErr := r.processExecutor.StartProcess(processCtx, cmd, exitHandler, creationFlags, nil)
+	if processConfig.RetainRuntimeProcess || startErr != nil {
+		// Retained children inherit their own file handles; no DCP pipe or open descriptor is needed.
+		_ = data.closeOutputLogs(logs.CaptureFileCloseDefault, log)
+	}
 	if startErr != nil {
-		data.state = physicalProcessStateLaunchRetry
+		data.state = physicalProcessStateLaunchFailed
 		data.failureMessage = fmt.Sprintf("Failed to launch physical process: %v", startErr)
-		data.retryAfter = time.Now().Add(delayDurations[LongDelay].Duration)
+		data.retryAfter = time.Time{}
+		log.Error(startErr, "Failed to launch physical process")
 		if errors.Is(startErr, process.ErrProcessStartUncertain) {
-			data.state = physicalProcessStateLaunchFailed
-			data.retryAfter = time.Time{}
 			log.Error(startErr, "Process cleanup is unconfirmed; launch will not be retried")
 		}
 		r.queuePhysicalProcessDataResult(physicalProcess, stateKey, data)
 		return
 	}
 	if handleErr := handle.Validate(); handleErr != nil {
+		_ = data.closeOutputLogs(logs.CaptureFileCloseDefault, log)
 		data.state = physicalProcessStateLaunchFailed
 		data.handle = process.ProcessHandle{}
 		data.retryAfter = time.Time{}
@@ -603,9 +691,18 @@ func (r *PhysicalProcessReconciler) queuePhysicalProcessDataResult(
 			currentData.handle == result.handle &&
 			currentData.cleanupUnconfirmed &&
 			!result.cleanupUnconfirmed
-		if preserveExitCode || preserveFinishedAt || preserveObservedExit || preserveCleanupUnconfirmed {
+		preserveOutputCompletion := currentData != nil && currentData.handle == result.handle &&
+			currentData.outputComplete && !result.outputComplete
+		preserveExitWatch := currentData != nil && currentData.handle == result.handle && currentData.exitWatch != result.exitWatch
+		if preserveExitCode || preserveFinishedAt || preserveObservedExit || preserveCleanupUnconfirmed || preserveOutputCompletion || preserveExitWatch {
 			// Root exit notifications can arrive while a tree stop is still producing its result.
 			resultToStore = result.Clone()
+			if preserveExitWatch {
+				resultToStore.exitWatch = currentData.exitWatch
+			}
+			if preserveOutputCompletion {
+				resultToStore.outputComplete = true
+			}
 			if preserveExitCode {
 				resultToStore.exitCode = cloneInt32Pointer(currentData.exitCode)
 			}
@@ -635,7 +732,7 @@ func (r *PhysicalProcessReconciler) queuePhysicalProcessDataResult(
 				conflictedResult.state = physicalProcessStateResolveRetry
 				conflictedResult.failureReason = apiv2.PhysicalProcessReasonRuntimeProcessAlreadyTracked
 				conflictedResult.failureMessage = fmt.Sprintf("Runtime process is already tracked by PhysicalProcess %q.", owner.String())
-				conflictedResult.retryAfter = time.Now().Add(delayDurations[LongDelay].Duration)
+				conflictedResult.retryAfter = time.Now().Add(r.ReconciliationDelay(LongDelay))
 				_ = r.processData.Update(name, currentStateKey, conflictedResult)
 			}
 		} else {
@@ -671,6 +768,7 @@ func (r *PhysicalProcessReconciler) processExited(
 			}
 		}
 		currentData.finishedAt = time.Now()
+		currentData.outputComplete = true
 		if exitErr == nil && exitCode != process.UnknownExitCode {
 			currentData.exitCode = &exitCode
 		}
@@ -711,7 +809,7 @@ func (r *PhysicalProcessReconciler) schedulePhysicalProcessStop(
 		stoppingData.workInProgress = false
 		stoppingData.failureReason = apiv2.PhysicalProcessReasonStopFailed
 		stoppingData.failureMessage = fmt.Sprintf("Failed to queue physical process termination: %v", enqueueErr)
-		stoppingData.retryAfter = time.Now().Add(delayDurations[LongDelay].Duration)
+		stoppingData.retryAfter = time.Now().Add(r.ReconciliationDelay(LongDelay))
 		data.UpdateFrom(stoppingData)
 		return noChange, StandardDelay
 	}
@@ -757,7 +855,7 @@ func (r *PhysicalProcessReconciler) stopPhysicalProcess(
 				errors.Join(stopErr, rootRunningErr),
 			)
 		}
-		data.retryAfter = time.Now().Add(delayDurations[LongDelay].Duration)
+		data.retryAfter = time.Now().Add(r.ReconciliationDelay(LongDelay))
 		r.queuePhysicalProcessDataResult(physicalProcess, stateKey, data)
 		return
 	}
@@ -767,7 +865,7 @@ func (r *PhysicalProcessReconciler) stopPhysicalProcess(
 		data.cleanupUnconfirmed = true
 		data.failureReason = apiv2.PhysicalProcessReasonStopFailed
 		data.failureMessage = fmt.Sprintf("Failed to stop physical process: %v", stopErr)
-		data.retryAfter = time.Now().Add(delayDurations[LongDelay].Duration)
+		data.retryAfter = time.Now().Add(r.ReconciliationDelay(LongDelay))
 		r.queuePhysicalProcessDataResult(physicalProcess, stateKey, data)
 		return
 	}
@@ -791,6 +889,7 @@ func (r *PhysicalProcessReconciler) stopPhysicalProcess(
 }
 
 func (r *PhysicalProcessReconciler) handleDeletionRequest(
+	ctx context.Context,
 	physicalProcess *apiv2.PhysicalProcess,
 	data *physicalProcessData,
 	log logr.Logger,
@@ -831,11 +930,37 @@ func (r *PhysicalProcessReconciler) handleDeletionRequest(
 	if data == nil || data.handle.Pid <= 0 || retain ||
 		data.state == physicalProcessStateExited ||
 		data.state == physicalProcessStateMissing {
+		if data != nil && data.handle.Pid > 0 && data.stdout != nil &&
+			data.stdout.DirectFile == nil && !data.outputComplete {
+			return additionalReconciliationNeeded, StandardDelay
+		}
+		option := logs.CaptureFileDisposeOnClose
+		if retain && data != nil && data.handle.Pid > 0 &&
+			data.state != physicalProcessStateExited && data.state != physicalProcessStateMissing {
+			option = logs.CaptureFileCloseDefault
+		}
+		if data != nil {
+			// Output removal is best effort; a reader must not keep the process resource alive.
+			_ = data.closeOutputLogs(logs.CaptureFileCloseDefault, log)
+			if option == logs.CaptureFileDisposeOnClose {
+				data.enqueueOutputCleanup(r.outputCleanupQueue,
+					r.Log.WithValues("PhysicalProcess", physicalProcess.NamespacedName(), "ResourceUID", physicalProcess.UID))
+			}
+		}
+		if physicalProcess.Spec.PID != nil && data != nil &&
+			(data.state == physicalProcessStateExited || data.state == physicalProcessStateMissing) {
+			enqueueProcessOutputCleanup(r.outputCleanupQueue,
+				r.Log.WithValues("PhysicalProcess", physicalProcess.NamespacedName(), "ResourceUID", physicalProcess.UID),
+				physicalProcess.Spec.StdoutFile, physicalProcess.Spec.StderrFile)
+		}
 		if data != nil {
 			dataChange, _, valid := data.applyTo(physicalProcess)
 			if !valid || dataChange&statusChanged != 0 {
 				return dataChange | additionalReconciliationNeeded, StandardDelay
 			}
+		}
+		if data != nil && data.exitWatch != nil {
+			data.exitWatch.cancel()
 		}
 		r.processData.DeleteByNamespacedName(physicalProcess.NamespacedName())
 		data = nil
@@ -879,14 +1004,43 @@ func handlePIDString(handle process.ProcessHandle) string {
 }
 
 func physicalProcessEnvironment(processConfig *apiv2.PhysicalProcessConfig) []string {
-	inheritedEnvironment := []string(nil)
-	if processConfig.InheritEnvironment == nil || *processConfig.InheritEnvironment {
-		inheritedEnvironment = os.Environ()
+	values := processLaunchEnvironment(processConfig.AmbientEnvironment, processConfig.Env)
+	environment := make([]string, len(values))
+	for index, variable := range values {
+		environment[index] = variable.Name + "=" + variable.Value
 	}
-	environment := make([]string, 0, len(inheritedEnvironment)+len(processConfig.Env))
-	environment = append(environment, inheritedEnvironment...)
-	for _, envVar := range processConfig.Env {
-		environment = append(environment, envVar.Name+"="+envVar.Value)
+	return environment
+}
+
+func processLaunchEnvironment(ambient apiv2.AmbientEnvironment, declared []commonapi.EnvVar) []commonapi.EnvVar {
+	mode := maps.StringMapModeCaseSensitive
+	if osutil.IsWindows() {
+		mode = maps.StringMapModeCaseInsensitive
 	}
+	merged := maps.NewStringKeyMap[string](mode)
+	if ambient.EffectiveBehavior() == apiv2.EnvironmentBehaviorInherit {
+		for _, entry := range os.Environ() {
+			start := 0
+			// Windows drive-directory entries have names beginning with '='.
+			if strings.HasPrefix(entry, "=") {
+				start = 1
+			}
+			if separator := strings.IndexByte(entry[start:], '='); separator >= 0 {
+				separator += start
+				merged.Override(entry[:separator], entry[separator+1:])
+			}
+		}
+	}
+	for _, envVar := range declared {
+		merged.Override(envVar.Name, envVar.Value)
+	}
+	for _, prefix := range dcp.SuppressedEnvVarPrefixes {
+		merged.DeletePrefix(prefix)
+	}
+	var environment []commonapi.EnvVar
+	for name, value := range merged.Data() {
+		environment = append(environment, commonapi.EnvVar{Name: name, Value: value})
+	}
+	slices.SortFunc(environment, func(left, right commonapi.EnvVar) int { return strings.Compare(left.Name, right.Name) })
 	return environment
 }

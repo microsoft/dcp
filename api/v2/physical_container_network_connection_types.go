@@ -102,9 +102,18 @@ func (connection *PhysicalContainerNetworkConnection) Validate(ctx context.Conte
 	}
 
 	errorList = append(errorList, commonapi.ValidateAnnotationsSize(connection.Annotations, field.NewPath("metadata", "annotations"))...)
-	errorList = append(errorList, validateSameNamespaceResourceReference(connection.Spec.ContainerRef, connection.Namespace, specPath.Child("containerRef"))...)
-	errorList = append(errorList, validateSameNamespaceResourceReference(connection.Spec.NetworkRef, connection.Namespace, specPath.Child("networkRef"))...)
+	errorList = append(errorList, ValidateSameNamespaceResourceReference(connection.Spec.ContainerRef, connection.Namespace, specPath.Child("containerRef"))...)
+	errorList = append(errorList, ValidateSameNamespaceResourceReference(connection.Spec.NetworkRef, connection.Namespace, specPath.Child("networkRef"))...)
 	return errorList
+}
+
+func (connection *PhysicalContainerNetworkConnection) PrepareForCreate(_ context.Context) {
+	connection.Generation = 1
+}
+
+func (connection *PhysicalContainerNetworkConnection) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*PhysicalContainerNetworkConnection)
+	prepareGenerationForUpdate(&connection.ObjectMeta, &oldResource.ObjectMeta, &connection.Spec, &oldResource.Spec)
 }
 
 func (connection *PhysicalContainerNetworkConnection) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
@@ -153,3 +162,5 @@ var _ commonapi.ListWithObjectItems[PhysicalContainerNetworkConnection, *Physica
 var _ apiserver_resourcerest.ShortNamesProvider = (*PhysicalContainerNetworkConnection)(nil)
 var _ apiserver_resourcestrategy.Validater = (*PhysicalContainerNetworkConnection)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*PhysicalContainerNetworkConnection)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*PhysicalContainerNetworkConnection)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*PhysicalContainerNetworkConnection)(nil)

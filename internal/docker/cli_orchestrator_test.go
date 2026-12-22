@@ -10,8 +10,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +23,7 @@ import (
 	ct "github.com/microsoft/dcp/internal/containers"
 	"github.com/microsoft/dcp/internal/pubsub"
 	internal_testutil "github.com/microsoft/dcp/internal/testutil"
+	"github.com/microsoft/dcp/internal/testutil/commandstreams"
 	"github.com/microsoft/dcp/pkg/concurrency"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/maps"
@@ -36,6 +37,44 @@ const (
 	actionPoll      = 200 * time.Millisecond
 	pollImmediately = true // Don't wait before polling for the first time
 )
+
+// Verifies that Docker copies tar streams to the selected container destination,
+// closes the archive, and surfaces command launch failures.
+func TestCopyFilesArchive(t *testing.T) {
+	t.Parallel()
+	commandstreams.VerifyTarCopy(t, []string{"docker"}, func(ctx context.Context, executor process.Executor, archive io.ReadCloser) error {
+		orchestrator := NewDockerCliOrchestrator(testr.New(t), executor)
+		return orchestrator.CopyFiles(ctx, ct.CopyFilesOptions{Container: "pinned-id", Destination: "/workspace", Archive: archive})
+	})
+}
+
+// Verifies that Docker exec forwards caller-owned stdin without a TTY, preserves raw duplex IO,
+// keeps stderr separate and retains its existing completion, cancellation and startup-failure behavior.
+func TestExecContainerStreams(t *testing.T) {
+	t.Parallel()
+	commandstreams.VerifyCommandStreams(t, []string{"docker", "exec"}, true, []string{"pinned-id", "adapter", "--flag"},
+		func(ctx context.Context, executor process.Executor, stdin io.Reader, stdout, stderr io.WriteCloser) (<-chan int32, error) {
+			orchestrator := NewDockerCliOrchestrator(testr.New(t), executor)
+			return orchestrator.ExecContainer(ctx, ct.ExecContainerOptions{
+				Container: "pinned-id", Command: "adapter", Args: []string{"--flag"}, StdInStream: stdin,
+				StreamCommandOptions: ct.StreamCommandOptions{StdOutStream: stdout, StdErrStream: stderr},
+			})
+		})
+}
+
+// Verifies that Docker attached start forwards caller-owned stdin with --interactive only when supplied, keeps stderr
+// separate, and reports completion, cancellation and startup failure like other attached commands.
+func TestStartAttachedContainerStreams(t *testing.T) {
+	t.Parallel()
+	commandstreams.VerifyCommandStreams(t, []string{"docker", "container", "start", "--attach"}, true, []string{"pinned-id"},
+		func(ctx context.Context, executor process.Executor, stdin io.Reader, stdout, stderr io.WriteCloser) (<-chan int32, error) {
+			orchestrator := NewDockerCliOrchestrator(testr.New(t), executor)
+			return orchestrator.StartAttachedContainer(ctx, ct.StartAttachedContainerOptions{
+				Container: "pinned-id", StdInStream: stdin,
+				StreamCommandOptions: ct.StreamCommandOptions{StdOutStream: stdout, StdErrStream: stderr},
+			})
+		})
+}
 
 func TestExpectStringsSingleLine(t *testing.T) {
 	b := bytes.Buffer{}
@@ -109,14 +148,20 @@ func TestExpectStringsMultiline(t *testing.T) {
 	b.Reset()
 }
 
-func TestUnmarshalContainerNormalizesName(t *testing.T) {
+// Verifies that unmarshalContainer normalizes runtime names and preserves separate entrypoint,
+// command, and environment values while retaining combined arguments for existing consumers.
+func TestUnmarshalContainerPreservesLaunchConfiguration(t *testing.T) {
 	t.Parallel()
 
 	inspected := ct.InspectedContainer{}
-	err := unmarshalContainer([]byte(`{"Id":"container-id","Name":"/container-name"}`), &inspected)
+	err := unmarshalContainer([]byte(`{"Id":"container-id","Name":"/container-name","Config":{"Entrypoint":["entrypoint","--entrypoint-arg"],"Cmd":["command","--command-arg"],"Env":["RUNTIME=value"]}}`), &inspected)
 
 	require.NoError(t, err)
 	require.Equal(t, "container-name", inspected.Name)
+	require.Equal(t, []string{"entrypoint", "--entrypoint-arg"}, inspected.Entrypoint)
+	require.Equal(t, []string{"command", "--command-arg"}, inspected.Command)
+	require.Equal(t, []string{"entrypoint", "--entrypoint-arg", "command", "--command-arg"}, inspected.Args)
+	require.Equal(t, map[string]string{"RUNTIME": "value"}, inspected.Env)
 }
 
 func TestInspectedContainerDeserialization(t *testing.T) {
@@ -178,6 +223,78 @@ func TestInspectedContainerDeserialization(t *testing.T) {
 			"com.docker.compose.version": "2.13.0",
 			"com.docker.compose.volume":  "sql-data",
 		}, vols[1].Labels)
+}
+
+// Verifies that InspectVolumes recognizes local and Swarm missing-volume errors,
+// preserves diagnostics, and leaves unrelated failures unmatched.
+func TestInspectVolumesClassifiesMissingVolumeErrors(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name     string
+		stderr   string
+		notFound bool
+	}{
+		{
+			name:     "local volume",
+			stderr:   "Error response from daemon: get missing-volume: no such volume\n",
+			notFound: true,
+		},
+		{
+			name:     "Swarm volume",
+			stderr:   "Error response from daemon: volume missing-volume not found\n",
+			notFound: true,
+		},
+		{
+			name:     "case insensitive",
+			stderr:   "Error response from daemon: Volume missing-volume NOT FOUND\n",
+			notFound: true,
+		},
+		{
+			name:   "unrelated failure",
+			stderr: "Error response from daemon: volume driver unavailable\n",
+		},
+		{
+			name:   "unrelated missing resource",
+			stderr: "Error response from daemon: network missing-network not found\n",
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx, cancel := testutil.GetTestContext(t, 0)
+			defer cancel()
+			executor := internal_testutil.NewTestProcessExecutor(ctx)
+			t.Cleanup(func() {
+				require.NoError(t, executor.Close())
+			})
+			inspectCommand := []string{"docker", "volume", "inspect", "--format", "{{json .}}", "missing-volume"}
+			executor.InstallAutoExecution(internal_testutil.AutoExecution{
+				Condition: internal_testutil.ProcessSearchCriteria{Command: inspectCommand},
+				RunCommand: func(execution *internal_testutil.ProcessExecution) int32 {
+					_, writeErr := execution.Cmd.Stderr.Write([]byte(testCase.stderr))
+					require.NoError(t, writeErr)
+					return 1
+				},
+			})
+			orchestrator := NewDockerCliOrchestrator(testr.New(t), executor)
+
+			volumes, inspectErr := orchestrator.InspectVolumes(ctx, ct.InspectVolumesOptions{Volumes: []string{"missing-volume"}})
+
+			require.Empty(t, volumes)
+			require.ErrorContains(t, inspectErr, testCase.stderr)
+			require.ErrorIs(t, inspectErr, ct.ErrIncomplete)
+			if testCase.notFound {
+				require.ErrorIs(t, inspectErr, ct.ErrNotFound)
+				require.NotErrorIs(t, inspectErr, ct.ErrUnmatched)
+			} else {
+				require.NotErrorIs(t, inspectErr, ct.ErrNotFound)
+				require.ErrorIs(t, inspectErr, ct.ErrUnmatched)
+			}
+		})
+	}
 }
 
 func TestReportsContainerEvents(t *testing.T) {
@@ -634,9 +751,8 @@ func TestBuildImageUsesIIDFile(t *testing.T) {
 	require.Len(t, executor.FindAll(expectedCommand, "", nil), 1)
 }
 
-// Verifies that PullImage captures human-readable output and retries transient identity inspection
-// failures without repeating the successful pull.
-func TestPullImageStreamsOutputAndRetriesInspection(t *testing.T) {
+// Verifies that PullImage captures human-readable output and returns the pulled reference without inspection.
+func TestPullImageStreamsOutputWithoutInspection(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := testutil.GetTestContext(t, 20*time.Second)
@@ -659,20 +775,6 @@ func TestPullImageStreamsOutputAndRetriesInspection(t *testing.T) {
 		},
 	})
 	inspectCommand := []string{"docker", "image", "inspect", "--format", "{{json .}}", "example.test/test/image:latest"}
-	var inspectionAttempts atomic.Int32
-	executor.InstallAutoExecution(internal_testutil.AutoExecution{
-		Condition: internal_testutil.ProcessSearchCriteria{Command: inspectCommand},
-		RunCommand: func(execution *internal_testutil.ProcessExecution) int32 {
-			if inspectionAttempts.Add(1) <= 2 {
-				_, stderrErr := execution.Cmd.Stderr.Write([]byte("Error: No such image: example.test/test/image:latest\n"))
-				require.NoError(t, stderrErr)
-				return 1
-			}
-			_, writeErr := execution.Cmd.Stdout.Write([]byte("{\"Id\":\"sha256:image-id\"}\n"))
-			require.NoError(t, writeErr)
-			return 0
-		},
-	})
 	var output bytes.Buffer
 	orchestrator := NewDockerCliOrchestrator(testr.New(t), executor)
 	imageID, pullErr := orchestrator.PullImage(ctx, ct.PullImageOptions{
@@ -681,9 +783,9 @@ func TestPullImageStreamsOutputAndRetriesInspection(t *testing.T) {
 	})
 
 	require.NoError(t, pullErr)
-	require.Equal(t, "sha256:image-id", imageID)
+	require.Equal(t, "example.test/test/image:latest", imageID)
 	require.Equal(t, "layer: Pull complete\n", output.String())
-	require.Len(t, executor.FindAll(inspectCommand, "", nil), 3)
+	require.Empty(t, executor.FindAll(inspectCommand, "", nil))
 	require.Len(t, executor.FindAll(expectedCommand, "", nil), 1)
 }
 

@@ -69,17 +69,32 @@ func (mode LogicalContainerMode) ShouldCreateIfMissing() bool {
 type LogicalContainerPhase string
 
 const (
+	// LogicalContainerReasonStarting qualifies Pending while prerequisites and startup are in progress.
+	LogicalContainerReasonStarting ConditionReason = "Starting"
+	// LogicalContainerReasonRunning indicates that the backing container is running.
+	LogicalContainerReasonRunning ConditionReason = "Running"
+	// LogicalContainerReasonPaused indicates that the backing container is paused.
+	LogicalContainerReasonPaused ConditionReason = "Paused"
+	// LogicalContainerReasonCompleted indicates that the backing container exited on its own.
+	LogicalContainerReasonCompleted ConditionReason = "Completed"
+	// LogicalContainerReasonStopping indicates that container termination has been requested.
+	LogicalContainerReasonStopping ConditionReason = "Stopping"
+	// LogicalContainerReasonStopped indicates that container termination has completed.
+	LogicalContainerReasonStopped ConditionReason = "Stopped"
+	// LogicalContainerReasonFailedToStart indicates that startup could not complete.
+	LogicalContainerReasonFailedToStart ConditionReason = "FailedToStart"
+	// LogicalContainerReasonMissing indicates that a previously running physical resource is unavailable or no longer owned.
+	LogicalContainerReasonMissing ConditionReason = "Missing"
+	// LogicalContainerReasonLookupFailed indicates that current state cannot be confirmed.
+	LogicalContainerReasonLookupFailed ConditionReason = "LookupFailed"
+)
+
+const (
 	// LogicalContainerPhasePending indicates that the container is waiting for prerequisites or startup.
 	LogicalContainerPhasePending LogicalContainerPhase = "Pending"
 
-	// LogicalContainerPhaseRunning indicates that the container is running.
+	// LogicalContainerPhaseRunning indicates that startup succeeded, including while paused or stopping.
 	LogicalContainerPhaseRunning LogicalContainerPhase = "Running"
-
-	// LogicalContainerPhasePaused indicates that the container is paused.
-	LogicalContainerPhasePaused LogicalContainerPhase = "Paused"
-
-	// LogicalContainerPhaseStopping indicates that stop is requested and has not completed.
-	LogicalContainerPhaseStopping LogicalContainerPhase = "Stopping"
 
 	// LogicalContainerPhaseExited indicates that the container has exited.
 	LogicalContainerPhaseExited LogicalContainerPhase = "Exited"
@@ -110,6 +125,10 @@ type LogicalContainerSpec struct {
 	// and forbidden for existing mode.
 	Container *LogicalContainerConfig `json:"container,omitempty"`
 
+	// Ports declares service-backed container endpoints in all lifecycle modes.
+	// +listType=atomic
+	Ports []LogicalContainerPort `json:"ports,omitempty"`
+
 	// MonitorPID optionally scopes a persistent container to another process lifetime.
 	// When set, monitorTimestamp must also be set. The container is stopped but not removed when that process exits.
 	MonitorPID *int64 `json:"monitorPID,omitempty"`
@@ -131,12 +150,16 @@ func (cs LogicalContainerSpec) EffectiveMode() LogicalContainerMode {
 
 // GetLifecycleKey returns the explicit lifecycle key, or computes one from the desired configuration.
 // The second result is true when the key is computed. Build-content identity comes only from the supplied build digest.
-func (cs *LogicalContainerSpec) GetLifecycleKey() (string, bool, error) {
+// runtimePorts must contain the resolved physical port settings for every declared logical port.
+func (cs *LogicalContainerSpec) GetLifecycleKey(runtimePorts []ContainerPort) (string, bool, error) {
 	if cs.LifecycleKey != "" {
 		return cs.LifecycleKey, false, nil
 	}
 	if cs.Container == nil {
 		return "", false, errors.New("container configuration is required to compute a lifecycle key")
+	}
+	if len(runtimePorts) != len(cs.Ports) {
+		return "", false, errors.New("resolved runtime ports must be supplied for every declared logical port")
 	}
 
 	desired := cs.Container.DeepCopy()
@@ -176,22 +199,27 @@ func (cs *LogicalContainerSpec) GetLifecycleKey() (string, bool, error) {
 	slices.SortStableFunc(desired.CreateFiles, func(left, right CreateFileSystem) int {
 		return strings.Compare(left.Destination, right.Destination)
 	})
-	for i := range desired.Ports {
-		desired.Ports[i].RangeSize = desired.Ports[i].EffectiveRangeSize()
-		if desired.Ports[i].Protocol == "" {
-			desired.Ports[i].Protocol = commonapi.PortProtocolTCP
-		}
-	}
-	slices.SortStableFunc(desired.Ports, func(left, right ContainerPort) int {
-		if protocolOrder := strings.Compare(string(left.Protocol), string(right.Protocol)); protocolOrder != 0 {
-			return protocolOrder
-		}
-		return cmp.Compare(left.HostPort, right.HostPort)
-	})
-
 	fnvHash := fnv.New128()
 	encoder := gob.NewEncoder(fnvHash)
 	hashErr := encoder.Encode(desired)
+	if len(runtimePorts) > 0 {
+		ports := slices.Clone(runtimePorts)
+		for portIndex := range ports {
+			ports[portIndex].RangeSize = ports[portIndex].EffectiveRangeSize()
+			if ports[portIndex].Protocol == "" {
+				ports[portIndex].Protocol = commonapi.PortProtocolTCP
+			}
+		}
+		slices.SortStableFunc(ports, func(left, right ContainerPort) int {
+			if protocolOrder := strings.Compare(string(left.Protocol), string(right.Protocol)); protocolOrder != 0 {
+				return protocolOrder
+			}
+			return cmp.Compare(left.HostPort, right.HostPort)
+		})
+		for _, port := range ports {
+			hashErr = errors.Join(hashErr, encoder.Encode(port))
+		}
+	}
 	if cs.MonitorPID != nil {
 		hashErr = errors.Join(hashErr, encoder.Encode(*cs.MonitorPID), encoder.Encode(cs.MonitorTimestamp.Time))
 	}
@@ -216,14 +244,15 @@ type LogicalContainerConfig struct {
 	// +listType=atomic
 	Command []string `json:"command,omitempty"`
 
+	// RunArgs contains additional container runtime arguments passed before the image name.
+	// Arguments are passed literally and in order, without shell parsing or template expansion.
+	// +listType=atomic
+	RunArgs []string `json:"runArgs,omitempty"`
+
 	// Env contains environment variables to set in the container.
 	// +listType=map
 	// +listMapKey=name
 	Env []commonapi.EnvVar `json:"env,omitempty"`
-
-	// Ports describes ports to expose from the container.
-	// +listType=atomic
-	Ports []ContainerPort `json:"ports,omitempty"`
 
 	// VolumeMounts describes volume and bind mounts for the container.
 	// +listType=atomic
@@ -261,18 +290,36 @@ type LogicalContainerNetworkConnectionConfig struct {
 // LogicalContainerStatus describes the observed logical container and its physical dependencies.
 // +k8s:openapi-gen=true
 type LogicalContainerStatus struct {
+	// EffectiveCommand contains the container command reported by runtime inspection, separately from its entrypoint.
+	// +listType=atomic
+	EffectiveCommand []string `json:"effectiveCommand,omitempty"`
+
+	// EffectiveEntrypoint contains the container entrypoint reported by runtime inspection.
+	// +listType=atomic
+	EffectiveEntrypoint []string `json:"effectiveEntrypoint,omitempty"`
+
+	// EffectiveEnv contains environment variables reported by runtime inspection, including image and environment-file values.
+	// +listType=map
+	// +listMapKey=name
+	EffectiveEnv []commonapi.EnvVar `json:"effectiveEnv,omitempty"`
+
+	// Ports describes service selection and the listening address/port for each logical port.
+	// +listType=map
+	// +listMapKey=name
+	Ports []LogicalPortStatus `json:"ports,omitempty"`
+
 	// StartupLogs identifies output from the physical image dependency.
 	StartupLogs *LogSource `json:"startupLogs,omitempty"`
 
-	// RuntimeLogs identifies output from the backing physical container.
+	// RuntimeLogs identifies output from the physical container.
 	RuntimeLogs *LogSource `json:"runtimeLogs,omitempty"`
 
 	// Phase summarizes the container lifecycle.
-	// +kubebuilder:validation:Enum=Pending;Running;Paused;Stopping;Exited;Unknown;Failed
+	// +kubebuilder:validation:Enum=Pending;Running;Exited;Unknown;Failed
 	// +optional
 	Phase LogicalContainerPhase `json:"phase,omitempty"`
 
-	// PhysicalContainerRef identifies the backing PhysicalContainer using <name> or <namespace>/<name>.
+	// PhysicalContainerRef identifies the PhysicalContainer using <name> or <namespace>/<name>.
 	// Cross-namespace references are not supported.
 	PhysicalContainerRef string `json:"physicalContainerRef,omitempty"`
 
@@ -289,7 +336,7 @@ type LogicalContainerStatus struct {
 	// Image is the resolved runtime image reference.
 	Image string `json:"image,omitempty"`
 
-	// LifecycleKey is the supplied or calculated key applied to the runtime container.
+	// LifecycleKey is the supplied or calculated key for the desired container configuration.
 	LifecycleKey string `json:"lifecycleKey,omitempty"`
 
 	// CreatedAt is the runtime container creation timestamp.
@@ -305,6 +352,7 @@ type LogicalContainerStatus struct {
 	ExitCode *int32 `json:"exitCode,omitempty"`
 
 	// PortMappings are the observed host bindings for runtime container ports.
+	// They are published only while the runtime container is running or paused.
 	// +listType=atomic
 	PortMappings []PhysicalContainerPortMapping `json:"portMappings,omitempty"`
 
@@ -341,9 +389,27 @@ func (c *LogicalContainer) GetResourceId() string {
 	return fmt.Sprintf("logicalcontainer-%s", c.UID)
 }
 
-// GetLogSource describes the runtime capture observed for the backing physical container.
+// GetLogSource describes the runtime capture observed for the physical container.
 func (c *LogicalContainer) GetLogSource() *LogSource {
 	return c.Status.RuntimeLogs
+}
+
+// GetLogStreams treats startup as complete when no inline image acquisition is owned, the container has started,
+// or the container finished without publishing an owned image capture.
+func (c *LogicalContainer) GetLogStreams() LogStreams {
+	terminal := c.Status.Phase == LogicalContainerPhaseExited || c.Status.Phase == LogicalContainerPhaseFailed
+	streams := LogStreams{
+		OutputSupported: true, StartupSupported: true,
+		Runtime: c.Status.RuntimeLogs, Startup: c.Status.StartupLogs,
+	}
+	if streams.Runtime == nil && terminal {
+		streams.Runtime = &LogSource{Complete: true}
+	}
+	if streams.Startup == nil && (c.Spec.Container == nil || c.Spec.Container.Image == nil ||
+		!c.Status.StartedAt.IsZero() || terminal) {
+		streams.Startup = &LogSource{Complete: true}
+	}
+	return streams
 }
 
 func (*LogicalContainer) GenericSubResources() []apiserver_resource.GenericSubResource {
@@ -431,6 +497,7 @@ func (c *LogicalContainer) Validate(ctx context.Context) field.ErrorList {
 		errorList = append(errorList, field.Invalid(specPath.Child("containerName"), c.Spec.ContainerName, fmt.Sprintf("containerName must match regex '%s'", validContainerName)))
 	}
 	errorList = append(errorList, validateRetainedResourceMonitor(mode == LogicalContainerModePersistent, c.Spec.MonitorPID, c.Spec.MonitorTimestamp, specPath)...)
+	errorList = append(errorList, validateLogicalContainerPorts(c.Spec.Ports, c.Namespace, c.Name, specPath.Child("ports"))...)
 
 	if c.Spec.Container != nil {
 		errorList = append(errorList, c.Spec.Container.Validate(c.Namespace, specPath.Child("container"))...)
@@ -448,19 +515,27 @@ func (ct *LogicalContainerConfig) Validate(namespace string, containerPath *fiel
 		errorList = append(errorList, field.Forbidden(containerPath.Child("image"), "image cannot be set when imageRef is set"))
 	}
 	if ct.ImageRef != "" {
-		errorList = append(errorList, validateSameNamespaceResourceReference(ct.ImageRef, namespace, containerPath.Child("imageRef"))...)
+		errorList = append(errorList, ValidateSameNamespaceResourceReference(ct.ImageRef, namespace, containerPath.Child("imageRef"))...)
 	}
 	if ct.Image != nil {
 		errorList = append(errorList, ct.Image.Validate(containerPath.Child("image"))...)
 	}
 	for i, network := range ct.Networks {
-		errorList = append(errorList, validateSameNamespaceResourceReference(network.NetworkRef, namespace, containerPath.Child("networks").Index(i).Child("networkRef"))...)
+		errorList = append(errorList, ValidateSameNamespaceResourceReference(network.NetworkRef, namespace, containerPath.Child("networks").Index(i).Child("networkRef"))...)
 	}
 	errorList = append(errorList, ValidateVolumeMounts(ct.VolumeMounts, namespace, containerPath.Child("volumeMounts"))...)
-	errorList = append(errorList, ValidateContainerPorts(ct.Ports, containerPath.Child("ports"))...)
 	errorList = append(errorList, validateLabels(ct.Labels, containerPath.Child("labels"))...)
 	errorList = append(errorList, validateCreateFiles(ct.CreateFiles, containerPath.Child("createFiles"))...)
 	return errorList
+}
+
+func (c *LogicalContainer) PrepareForCreate(_ context.Context) {
+	c.Generation = 1
+}
+
+func (c *LogicalContainer) PrepareForUpdate(_ context.Context, old runtime.Object) {
+	oldResource := old.(*LogicalContainer)
+	prepareGenerationForUpdate(&c.ObjectMeta, &oldResource.ObjectMeta, &c.Spec, &oldResource.Spec)
 }
 
 func (c *LogicalContainer) ValidateUpdate(ctx context.Context, old runtime.Object) field.ErrorList {
@@ -510,6 +585,7 @@ func init() {
 }
 
 var _ apiserver_resource.Object = (*LogicalContainer)(nil)
+var _ LogStreamingResource = (*LogicalContainer)(nil)
 var _ apiserver_resource.ObjectWithGenericSubResource = (*LogicalContainer)(nil)
 var _ apiserver_resource.GenericSubResource = (*LogicalContainerLogResource)(nil)
 var _ apiserver_resource.ObjectWithStatusSubResource = (*LogicalContainer)(nil)
@@ -519,3 +595,5 @@ var _ commonapi.ListWithObjectItems[LogicalContainer, *LogicalContainer] = (*Log
 var _ apiserver_resourcerest.ShortNamesProvider = (*LogicalContainer)(nil)
 var _ apiserver_resourcestrategy.Validater = (*LogicalContainer)(nil)
 var _ apiserver_resourcestrategy.ValidateUpdater = (*LogicalContainer)(nil)
+var _ apiserver_resourcestrategy.PrepareForCreater = (*LogicalContainer)(nil)
+var _ apiserver_resourcestrategy.PrepareForUpdater = (*LogicalContainer)(nil)

@@ -23,6 +23,10 @@ import (
 	"github.com/microsoft/dcp/pkg/slices"
 )
 
+// TestContainerOrchestratorClient is a container orchestrator connected to the socket of a test container orchestrator.
+// The socket serves only RemoteContainerOrchestrator operations. Other operations return an error that wraps
+// errors.ErrUnsupported, so a controller host can use the client only if its controllers do not need
+// any container runtime resources (for example, in controller host lifecycle tests).
 type TestContainerOrchestratorClient struct {
 	log        logr.Logger
 	httpClient *http.Client
@@ -184,7 +188,7 @@ func (c *TestContainerOrchestratorClient) copyStream(
 		}
 
 		n, readErr := source.Read(buf)
-		if readErr != nil {
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			requestLog.Error(readErr, "Could not read from log stream source")
 			return totalWritten, readErr
 		}
@@ -221,6 +225,12 @@ func (c *TestContainerOrchestratorClient) copyStream(
 				"DesiredBytes", len(content),
 			)
 			return totalWritten, errInvalidWrite
+		}
+		if readErr != nil {
+			requestLog.V(1).Info("Done copying log stream",
+				"TotalBytesWritten", totalWritten,
+			)
+			return totalWritten, nil
 		}
 	}
 }

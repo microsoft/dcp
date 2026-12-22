@@ -19,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/containers"
@@ -243,20 +244,27 @@ func TestV2NamespaceImmediateDeletionCleansPrecreatedResources(t *testing.T) {
 
 func createActiveV2Namespace(t *testing.T, ctx context.Context, name string) *apiv2.Namespace {
 	t.Helper()
+	return createActiveV2NamespaceEx(t, ctx, client, name)
+}
+
+func createActiveV2NamespaceEx(t *testing.T, ctx context.Context, apiClient ctrl_client.Client, name string) *apiv2.Namespace {
+	t.Helper()
 
 	namespace := &apiv2.Namespace{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name,
 		},
 	}
-	require.NoError(t, client.Create(ctx, namespace))
+	require.NoError(t, apiClient.Create(ctx, namespace))
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), defaultIntegrationTestTimeout)
 		defer cleanupCancel()
-		_ = client.Delete(cleanupCtx, namespace)
+		_ = apiClient.Delete(cleanupCtx, namespace)
 	})
 
-	return waitV2NamespaceActive(t, ctx, name)
+	return waitObjectAssumesStateEx(t, ctx, apiClient, types.NamespacedName{Name: name}, func(current *apiv2.Namespace) (bool, error) {
+		return current.Status.Phase == apiv2.NamespacePhaseActive, nil
+	})
 }
 
 func waitV2NamespaceActive(t *testing.T, ctx context.Context, name string) *apiv2.Namespace {
@@ -288,6 +296,18 @@ func createReadyV2PhysicalContainerImage(
 	imageRef string,
 ) *apiv2.PhysicalContainerImage {
 	t.Helper()
+	return createReadyV2PhysicalContainerImageEx(t, ctx, client, namespace, name, imageRef)
+}
+
+func createReadyV2PhysicalContainerImageEx(
+	t *testing.T,
+	ctx context.Context,
+	apiClient ctrl_client.Client,
+	namespace string,
+	name string,
+	imageRef string,
+) *apiv2.PhysicalContainerImage {
+	t.Helper()
 
 	image := &apiv2.PhysicalContainerImage{
 		ObjectMeta: metav1.ObjectMeta{
@@ -296,9 +316,11 @@ func createReadyV2PhysicalContainerImage(
 		},
 		Spec: apiv2.PhysicalContainerImageSpec{Image: &apiv2.PhysicalContainerImageConfig{Image: imageRef}},
 	}
-	require.NoError(t, client.Create(ctx, image))
+	require.NoError(t, apiClient.Create(ctx, image))
 
-	return waitPhysicalContainerImagePhase(t, ctx, image.NamespacedName(), apiv2.PhysicalContainerImagePhaseReady)
+	return waitObjectAssumesStateEx(t, ctx, apiClient, image.NamespacedName(), func(current *apiv2.PhysicalContainerImage) (bool, error) {
+		return current.Status.Phase == apiv2.PhysicalContainerImagePhaseReady, nil
+	})
 }
 
 func waitPhysicalContainerImagePhase(
@@ -316,9 +338,14 @@ func waitPhysicalContainerImagePhase(
 
 func waitContainerMissing(t *testing.T, ctx context.Context, containerID string) {
 	t.Helper()
+	waitContainerMissingEx(t, ctx, containerOrchestrator, containerID)
+}
+
+func waitContainerMissingEx(t *testing.T, ctx context.Context, orchestrator containers.ContainerOrchestrator, containerID string) {
+	t.Helper()
 
 	err := wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(ctx context.Context) (bool, error) {
-		_, inspectErr := containerOrchestrator.InspectContainers(ctx, containers.InspectContainersOptions{
+		_, inspectErr := orchestrator.InspectContainers(ctx, containers.InspectContainersOptions{
 			Containers: []string{containerID},
 		})
 		if inspectErr == nil {

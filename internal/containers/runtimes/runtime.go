@@ -132,7 +132,8 @@ func recordSelectedRuntime(log logr.Logger, availableRuntime *runtimeSupport) (c
 	return availableRuntime.orchestrator, nil
 }
 
-func FindContainerRuntime(ctx context.Context, runtimeName string, log logr.Logger, executor process.Executor) (containers.ContainerOrchestrator, error) {
+// NewContainerRuntime creates the orchestrator for an already selected runtime without checking its status.
+func NewContainerRuntime(runtimeName string, log logr.Logger, executor process.Executor) (containers.ContainerOrchestrator, error) {
 	runtimeName = strings.TrimSpace(strings.ToLower(runtimeName))
 	if runtimeName == "" {
 		return nil, fmt.Errorf("container runtime name cannot be empty")
@@ -143,7 +144,15 @@ func FindContainerRuntime(ctx context.Context, runtimeName string, log logr.Logg
 		return nil, fmt.Errorf("container runtime %q is not supported", runtimeName)
 	}
 
-	orchestrator := orchestratorFactory(log, executor)
+	return orchestratorFactory(log, executor), nil
+}
+
+func FindContainerRuntime(ctx context.Context, runtimeName string, log logr.Logger, executor process.Executor) (containers.ContainerOrchestrator, error) {
+	orchestrator, runtimeErr := NewContainerRuntime(runtimeName, log, executor)
+	if runtimeErr != nil {
+		return nil, runtimeErr
+	}
+
 	status := orchestrator.CheckStatus(ctx, containers.IgnoreCachedRuntimeStatus)
 	log.V(1).Info("Runtime status", "Runtime", orchestrator.Name(), "Status", status)
 

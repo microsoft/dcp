@@ -34,17 +34,26 @@ var (
 		&Namespace{},
 		&LogicalContainer{},
 		&LogicalContainerNetwork{},
+		&LogicalContainerTunnelProxy{},
+		&LogicalProcess{},
+		&LogicalContainerExec{},
+		&LogicalService{},
+		&ServiceEndpoint{},
+		&ProjectProcess{},
+		&ProjectContainer{},
 		&PhysicalContainerImage{},
 		&PhysicalContainer{},
 		&PhysicalContainerNetwork{},
 		&PhysicalContainerNetworkConnection{},
 		&PhysicalContainerVolume{},
 		&PhysicalProcess{},
+		&PhysicalContainerExec{},
 	}
 
 	// Types that must be recognizable by the API server, but are not persisted.
 	AdditionalTypes = []apiserver_resource.Object{
 		&ResourceLogOptions{},
 		&ResourceLogResponse{},
+		&ProjectDebugOptions{},
 	}
 )

@@ -11,6 +11,11 @@
 package v2
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in AmbientEnvironment) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.AmbientEnvironment"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ContainerBuildContext) OpenAPIModelName() string {
 	return "github.com/microsoft/dcp/api/v2.ContainerBuildContext"
 }
@@ -23,6 +28,26 @@ func (in ContainerBuildContextArchive) OpenAPIModelName() string {
 // OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ContainerBuildSecret) OpenAPIModelName() string {
 	return "github.com/microsoft/dcp/api/v2.ContainerBuildSecret"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ContainerCopyFileContext) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ContainerCopyFileContext"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ContainerDebugAdapterConfig) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ContainerDebugAdapterConfig"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ContainerExecConfig) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ContainerExecConfig"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ContainerExecStatus) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ContainerExecStatus"
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
@@ -41,6 +66,16 @@ func (in CreateFileSystem) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in DebugAdapterConfig) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.DebugAdapterConfig"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in DebugAdapterTCPConfig) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.DebugAdapterTCPConfig"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in FileSystemEntry) OpenAPIModelName() string {
 	return "github.com/microsoft/dcp/api/v2.FileSystemEntry"
 }
@@ -51,6 +86,11 @@ func (in LogSource) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogStreams) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogStreams"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in LogicalContainer) OpenAPIModelName() string {
 	return "github.com/microsoft/dcp/api/v2.LogicalContainer"
 }
@@ -58,6 +98,31 @@ func (in LogicalContainer) OpenAPIModelName() string {
 // OpenAPIModelName returns the OpenAPI model name for this type.
 func (in LogicalContainerConfig) OpenAPIModelName() string {
 	return "github.com/microsoft/dcp/api/v2.LogicalContainerConfig"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalContainerExec) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalContainerExec"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalContainerExecList) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalContainerExecList"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalContainerExecLogResource) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalContainerExecLogResource"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalContainerExecSpec) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalContainerExecSpec"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalContainerExecStatus) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalContainerExecStatus"
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
@@ -91,6 +156,11 @@ func (in LogicalContainerNetworkList) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalContainerNetworkLogResource) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalContainerNetworkLogResource"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in LogicalContainerNetworkSpec) OpenAPIModelName() string {
 	return "github.com/microsoft/dcp/api/v2.LogicalContainerNetworkSpec"
 }
@@ -101,6 +171,11 @@ func (in LogicalContainerNetworkStatus) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalContainerPort) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalContainerPort"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in LogicalContainerSpec) OpenAPIModelName() string {
 	return "github.com/microsoft/dcp/api/v2.LogicalContainerSpec"
 }
@@ -108,6 +183,111 @@ func (in LogicalContainerSpec) OpenAPIModelName() string {
 // OpenAPIModelName returns the OpenAPI model name for this type.
 func (in LogicalContainerStatus) OpenAPIModelName() string {
 	return "github.com/microsoft/dcp/api/v2.LogicalContainerStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalContainerTunnel) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalContainerTunnel"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalContainerTunnelProxy) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalContainerTunnelProxy"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalContainerTunnelProxyList) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalContainerTunnelProxyList"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalContainerTunnelProxyLogResource) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalContainerTunnelProxyLogResource"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalContainerTunnelProxySpec) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalContainerTunnelProxySpec"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalContainerTunnelProxyStatus) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalContainerTunnelProxyStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalContainerTunnelStatus) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalContainerTunnelStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalPortStatus) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalPortStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalProcess) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalProcess"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalProcessConfig) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalProcessConfig"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalProcessList) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalProcessList"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalProcessLogResource) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalProcessLogResource"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalProcessPort) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalProcessPort"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalProcessSpec) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalProcessSpec"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalProcessStatus) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalProcessStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalService) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalService"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalServiceBinding) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalServiceBinding"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalServiceList) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalServiceList"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalServiceSpec) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalServiceSpec"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalServiceStatus) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalServiceStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in LogicalServiceTemplate) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.LogicalServiceTemplate"
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
@@ -133,6 +313,31 @@ func (in PhysicalContainer) OpenAPIModelName() string {
 // OpenAPIModelName returns the OpenAPI model name for this type.
 func (in PhysicalContainerConfig) OpenAPIModelName() string {
 	return "github.com/microsoft/dcp/api/v2.PhysicalContainerConfig"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in PhysicalContainerExec) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.PhysicalContainerExec"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in PhysicalContainerExecList) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.PhysicalContainerExecList"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in PhysicalContainerExecLogResource) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.PhysicalContainerExecLogResource"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in PhysicalContainerExecSpec) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.PhysicalContainerExecSpec"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in PhysicalContainerExecStatus) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.PhysicalContainerExecStatus"
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
@@ -206,6 +411,11 @@ func (in PhysicalContainerNetworkList) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in PhysicalContainerNetworkLogResource) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.PhysicalContainerNetworkLogResource"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in PhysicalContainerNetworkSpec) OpenAPIModelName() string {
 	return "github.com/microsoft/dcp/api/v2.PhysicalContainerNetworkSpec"
 }
@@ -233,11 +443,6 @@ func (in PhysicalContainerStatus) OpenAPIModelName() string {
 // OpenAPIModelName returns the OpenAPI model name for this type.
 func (in PhysicalContainerVolume) OpenAPIModelName() string {
 	return "github.com/microsoft/dcp/api/v2.PhysicalContainerVolume"
-}
-
-// OpenAPIModelName returns the OpenAPI model name for this type.
-func (in PhysicalContainerVolumeConfig) OpenAPIModelName() string {
-	return "github.com/microsoft/dcp/api/v2.PhysicalContainerVolumeConfig"
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
@@ -271,6 +476,11 @@ func (in PhysicalProcessList) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in PhysicalProcessLogResource) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.PhysicalProcessLogResource"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in PhysicalProcessSpec) OpenAPIModelName() string {
 	return "github.com/microsoft/dcp/api/v2.PhysicalProcessSpec"
 }
@@ -278,6 +488,121 @@ func (in PhysicalProcessSpec) OpenAPIModelName() string {
 // OpenAPIModelName returns the OpenAPI model name for this type.
 func (in PhysicalProcessStatus) OpenAPIModelName() string {
 	return "github.com/microsoft/dcp/api/v2.PhysicalProcessStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectCommonSpec) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectCommonSpec"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectCommonStatus) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectCommonStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectContainer) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectContainer"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectContainerList) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectContainerList"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectContainerSource) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectContainerSource"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectContainerSpec) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectContainerSpec"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectContainerStatus) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectContainerStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectContainerTemplate) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectContainerTemplate"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectDebugClientSessionStatus) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectDebugClientSessionStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectDebugExecutionStatus) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectDebugExecutionStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectDebugOptions) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectDebugOptions"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectDebugOptionsList) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectDebugOptionsList"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectDebugProcessObservation) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectDebugProcessObservation"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectDebugProcessStatus) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectDebugProcessStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectDebugSessionProgress) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectDebugSessionProgress"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectDebugSessionStatus) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectDebugSessionStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectDebugStatus) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectDebugStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectLogResource) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectLogResource"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectProcess) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectProcess"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectProcessList) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectProcessList"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectProcessSpec) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectProcessSpec"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectProcessStatus) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectProcessStatus"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ProjectProcessTemplate) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ProjectProcessTemplate"
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
@@ -298,6 +623,26 @@ func (in ResourceLogResponse) OpenAPIModelName() string {
 // OpenAPIModelName returns the OpenAPI model name for this type.
 func (in ResourceLogResponseList) OpenAPIModelName() string {
 	return "github.com/microsoft/dcp/api/v2.ResourceLogResponseList"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ServiceAddress) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ServiceAddress"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ServiceEndpoint) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ServiceEndpoint"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ServiceEndpointList) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ServiceEndpointList"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ServiceEndpointSpec) OpenAPIModelName() string {
+	return "github.com/microsoft/dcp/api/v2.ServiceEndpointSpec"
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.

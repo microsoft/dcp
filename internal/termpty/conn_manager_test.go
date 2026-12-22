@@ -477,6 +477,77 @@ func TestConnManager_ReusableAcrossSequentialConnections(t *testing.T) {
 	}
 }
 
+// readNotifyingPty sends a notification on reads each time a read of the wrapped PTY starts,
+// dropping notifications that the buffer of reads cannot hold.
+type readNotifyingPty struct {
+	PTY
+	reads chan struct{}
+}
+
+func (p *readNotifyingPty) Read(b []byte) (int, error) {
+	select {
+	case p.reads <- struct{}{}:
+	default:
+	}
+	return p.PTY.Read(b)
+}
+
+// Verifies that ConnManager delivers PTY output read after a viewer disconnects to the next viewer,
+// in the order the process produced it.
+func TestConnManager_NextViewerReceivesOutputReadAfterDisconnect(t *testing.T) {
+	t.Parallel()
+	ctx, ptp, pty, socketPath := newConnMgrFixture(t)
+	readsStarted := make(chan struct{}, 16)
+	ptp.PTY = &readNotifyingPty{PTY: pty, reads: readsStarted}
+	log := testutil.NewLogForTesting(t.Name())
+
+	cm, err := NewConnManager(ctx, ptp, socketPath, SocketModeListen, 0, 0, log)
+	require.NoError(t, err)
+
+	pushOutput := func(output string) {
+		t.Helper()
+		select {
+		case pty.Inbound <- []byte(output):
+		case <-ctx.Done():
+			t.Fatalf("timed out pushing %q to the PTY", output)
+		}
+	}
+	requireOutput := func(conn net.Conn, expected string) {
+		t.Helper()
+		ft, payload := readHmp1Frame(t, ctx, conn)
+		require.Equal(t, Hmp1FrameOutput, ft)
+		require.Equal(t, expected, string(payload))
+	}
+
+	first := dialConnMgr(t, ctx, socketPath)
+	drainHelloAndStateSync(t, ctx, first)
+	pushOutput("one")
+	requireOutput(first, "one")
+	// The PTY read issued after "one" is pending when the first viewer leaves.
+	for range 2 {
+		select {
+		case <-readsStarted:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for the PTY read that follows the first output")
+		}
+	}
+	require.NoError(t, first.Close())
+
+	second := dialConnMgr(t, ctx, socketPath)
+	drainHelloAndStateSync(t, ctx, second)
+	pushOutput("two")
+	pushOutput("three")
+	requireOutput(second, "two")
+	requireOutput(second, "three")
+
+	ptp.ExitHandler.OnProcessExited(ptp.Handle.Pid, 0, nil)
+	select {
+	case <-cm.Done():
+	case <-ctx.Done():
+		t.Fatal("ConnManager did not become dormant after process exit")
+	}
+}
+
 func TestConnManager_OnlyOneClientServedAtATime(t *testing.T) {
 	t.Parallel()
 	ctx, ptp, pty, socketPath := newConnMgrFixture(t)

@@ -19,15 +19,18 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/controllers"
 	"github.com/microsoft/dcp/internal/containers"
+	"github.com/microsoft/dcp/internal/testutil/containertest"
 	ctrl_testutil "github.com/microsoft/dcp/internal/testutil/ctrlutil"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
 
+// Verifies that PhysicalContainerVolume creates retained volumes with authoritative runtime labels by default.
 func TestV2PhysicalContainerVolumeControllerCreatesRetainedVolumeByDefault(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -40,15 +43,13 @@ func TestV2PhysicalContainerVolumeControllerCreatesRetainedVolumeByDefault(t *te
 	volume := &apiv2.PhysicalContainerVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: "created-volume", Namespace: namespace.Name},
 		Spec: apiv2.PhysicalContainerVolumeSpec{
-			Volume: &apiv2.PhysicalContainerVolumeConfig{
-				VolumeName: volumeName,
-				Labels: []commonapi.Label{
-					{Key: "test-label", Value: "test-value"},
-					{Key: "com.microsoft.developer.usvc-dev.uid", Value: "caller-value"},
-					{Key: controllers.PersistentLabel, Value: "caller-value"},
-					{Key: controllers.CreatorProcessIdLabel, Value: "caller-value"},
-					{Key: controllers.CreatorProcessStartTimeLabel, Value: "caller-value"},
-				},
+			VolumeName: volumeName,
+			Labels: []commonapi.Label{
+				{Key: "test-label", Value: "test-value"},
+				{Key: "com.microsoft.developer.usvc-dev.uid", Value: "caller-value"},
+				{Key: controllers.PersistentLabel, Value: "caller-value"},
+				{Key: controllers.CreatorProcessIdLabel, Value: "caller-value"},
+				{Key: controllers.CreatorProcessStartTimeLabel, Value: "caller-value"},
 			},
 		},
 	}
@@ -72,7 +73,8 @@ func TestV2PhysicalContainerVolumeControllerCreatesRetainedVolumeByDefault(t *te
 	require.NotEqual(t, "caller-value", inspectedVolume.Labels[controllers.CreatorProcessStartTimeLabel])
 }
 
-func TestV2PhysicalContainerVolumeControllerRetainsReferencedVolume(t *testing.T) {
+// Verifies that PhysicalContainerVolume retains reused volumes by default.
+func TestV2PhysicalContainerVolumeControllerRetainsExistingVolumeByDefault(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
@@ -84,7 +86,7 @@ func TestV2PhysicalContainerVolumeControllerRetainsReferencedVolume(t *testing.T
 
 	volume := &apiv2.PhysicalContainerVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: "tracked-volume", Namespace: namespace.Name},
-		Spec:       apiv2.PhysicalContainerVolumeSpec{VolumeID: volumeName},
+		Spec:       apiv2.PhysicalContainerVolumeSpec{VolumeName: volumeName},
 	}
 	require.NoError(t, client.Create(ctx, volume))
 
@@ -97,6 +99,7 @@ func TestV2PhysicalContainerVolumeControllerRetainsReferencedVolume(t *testing.T
 	require.NotNil(t, inspectRuntimeVolume(t, ctx, volumeName))
 }
 
+// Verifies that PhysicalContainerVolume honors the configured cleanup policy for created volumes.
 func TestV2PhysicalContainerVolumeControllerHonorsCreatedVolumeCleanupPolicy(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -113,10 +116,8 @@ func TestV2PhysicalContainerVolumeControllerHonorsCreatedVolumeCleanupPolicy(t *
 		volume := &apiv2.PhysicalContainerVolume{
 			ObjectMeta: metav1.ObjectMeta{Name: name + "-volume", Namespace: namespace.Name},
 			Spec: apiv2.PhysicalContainerVolumeSpec{
-				Volume: &apiv2.PhysicalContainerVolumeConfig{
-					VolumeName:                  volumeName,
-					RemoveRuntimeVolumeOnDelete: removeRuntimeVolumeOnDelete,
-				},
+				VolumeName:                  volumeName,
+				RemoveRuntimeVolumeOnDelete: removeRuntimeVolumeOnDelete,
 			},
 		}
 		require.NoError(t, client.Create(ctx, volume))
@@ -133,6 +134,7 @@ func TestV2PhysicalContainerVolumeControllerHonorsCreatedVolumeCleanupPolicy(t *
 	}
 }
 
+// Verifies that PhysicalContainerVolume waits for an in-use runtime volume to become removable.
 func TestV2PhysicalContainerVolumeControllerWaitsForInUseVolume(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -181,6 +183,7 @@ func TestV2PhysicalContainerVolumeControllerWaitsForInUseVolume(t *testing.T) {
 	waitRuntimeVolumeMissing(t, ctx, volumeName)
 }
 
+// Verifies that PhysicalContainerVolume removes configured runtime volumes during namespace deletion.
 func TestV2PhysicalContainerVolumeControllerCleansUpOnNamespaceDeletion(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -209,18 +212,18 @@ func TestV2PhysicalContainerVolumeControllerBoundsNamespaceDeletionWhileInUse(t 
 	ctx, cancel := testutil.GetTestContext(t, 2*defaultIntegrationTestTimeout)
 	defer cancel()
 
-	namespace := createActiveV2Namespace(t, ctx, "v2-pcv-ns-in-use-deadline")
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-pcv-ns-in-use-deadline"))
 	volumeName := namespace.Name + "-runtime"
 	removeRuntimeVolumeOnCleanup(t, volumeName)
 	volume := &apiv2.PhysicalContainerVolume{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "in-use-volume", Namespace: namespace.Name,
-			Finalizers: []string{controllers.LogicalBackingFinalizer},
+			Finalizers: []string{physicalObservationFinalizer},
 		},
 		Spec: newRemovablePhysicalContainerVolumeSpec(volumeName),
 	}
 	require.NoError(t, client.Create(ctx, volume))
-	removeDependencyHoldOnCleanup(t, ctx, volume, controllers.LogicalBackingFinalizer)
+	removeDependencyHoldOnCleanup(t, ctx, volume, physicalObservationFinalizer)
 	waitPhysicalContainerVolumePhase(t, ctx, volume.NamespacedName(), apiv2.PhysicalContainerVolumePhaseReady)
 	containerID, createErr := containerOrchestrator.CreateContainer(ctx, containers.CreateContainerOptions{
 		Name: namespace.Name + "-consumer", Image: "in-use-image",
@@ -244,18 +247,20 @@ func TestV2PhysicalContainerVolumeControllerBoundsNamespaceDeletionWhileInUse(t 
 	requireReadyCondition(t, abandoned.Status.Conditions, metav1.ConditionFalse,
 		apiv2.PhysicalContainerVolumeReasonRuntimeVolumeRemovalAbandoned)
 	released := waitObjectAssumesState(t, ctx, volume.NamespacedName(), func(current *apiv2.PhysicalContainerVolume) (bool, error) {
-		return len(current.Finalizers) == 1 && current.Finalizers[0] == controllers.LogicalBackingFinalizer, nil
+		return len(current.Finalizers) == 1 && current.Finalizers[0] == physicalObservationFinalizer, nil
 	})
 	removalAttempts := containerOrchestrator.RemoveVolumeCallCount(volumeName)
 	require.Greater(t, removalAttempts, 1, "the controller must retry failed removal before abandoning it")
 
-	require.NoError(t, controllers.ReleaseLogicalBackingFinalizer(ctx, client, released))
+	controllerutil.RemoveFinalizer(released, physicalObservationFinalizer)
+	require.NoError(t, client.Update(ctx, released))
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, volume)
 	ctrl_testutil.WaitObjectDeleted(t, ctx, client, namespace)
 	require.Equal(t, removalAttempts, containerOrchestrator.RemoveVolumeCallCount(volumeName),
 		"the controller must stop attempting removal after abandoning the volume")
 }
 
+// Verifies that PhysicalContainerVolume does not duplicate an in-flight runtime volume creation.
 func TestV2PhysicalContainerVolumeControllerDoesNotDuplicateCreate(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -286,25 +291,25 @@ func TestV2PhysicalContainerVolumeControllerDoesNotDuplicateCreate(t *testing.T)
 }
 
 // Verifies that PhysicalContainerVolume settles in-flight creation and publishes runtime removal
-// before removing its cleanup finalizer, without waiting for the logical hold to be released.
+// before removing its cleanup finalizer, while a test-owned finalizer retains the API object.
 func TestV2PhysicalContainerVolumeControllerWaitsForCreateBeforeDeletion(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
 
-	namespace := createActiveV2Namespace(t, ctx, "v2-pcv-delete-during-create")
-	volumeName := "v2-pcv-delete-during-create-runtime"
+	namespace := createActiveV2Namespace(t, ctx, containertest.UniqueName(t, "v2-pcv-delete-during-create"))
+	volumeName := namespace.Name + "-runtime"
 	removeRuntimeVolumeOnCleanup(t, volumeName)
 	releaseCreate := containerOrchestrator.BlockCreateVolume(volumeName)
 	defer releaseCreate()
 
 	volume := &apiv2.PhysicalContainerVolume{
 		ObjectMeta: metav1.ObjectMeta{Name: "delete-during-create-volume", Namespace: namespace.Name,
-			Finalizers: []string{controllers.LogicalBackingFinalizer}},
+			Finalizers: []string{physicalObservationFinalizer}},
 		Spec: newRemovablePhysicalContainerVolumeSpec(volumeName),
 	}
 	require.NoError(t, client.Create(ctx, volume))
-	removeDependencyHoldOnCleanup(t, ctx, volume, controllers.LogicalBackingFinalizer)
+	removeDependencyHoldOnCleanup(t, ctx, volume, physicalObservationFinalizer)
 	waitCreateVolumeCallCount(t, ctx, volumeName, 1)
 	require.NoError(t, client.Delete(ctx, volume))
 
@@ -324,16 +329,19 @@ func TestV2PhysicalContainerVolumeControllerWaitsForCreateBeforeDeletion(t *test
 
 	releaseCreate()
 	cleaned := waitObjectAssumesState(t, ctx, volume.NamespacedName(), func(current *apiv2.PhysicalContainerVolume) (bool, error) {
-		return len(current.Finalizers) == 1 && current.Finalizers[0] == controllers.LogicalBackingFinalizer, nil
+		return len(current.Finalizers) == 1 && current.Finalizers[0] == physicalObservationFinalizer, nil
 	})
 	requireReadyCondition(t, cleaned.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerVolumeReasonRuntimeVolumeRemoved)
 	waitRuntimeVolumeMissing(t, ctx, volumeName)
-	require.NoError(t, controllers.ReleaseLogicalBackingFinalizer(ctx, client, cleaned))
+	controllerutil.RemoveFinalizer(cleaned, physicalObservationFinalizer)
+	require.NoError(t, client.Update(ctx, cleaned))
 	ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainerVolume](t, ctx, client, volume)
 	require.Equal(t, 1, containerOrchestrator.CreateVolumeCallCount(volumeName))
 	require.Equal(t, 1, containerOrchestrator.RemoveVolumeCallCount(volumeName))
 }
 
+// Verifies that a volume create error is reported before inspection and that reconciliation
+// subsequently resolves the volume without issuing another create.
 func TestV2PhysicalContainerVolumeControllerAdoptsVolumeAfterUncertainCreateFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -350,217 +358,149 @@ func TestV2PhysicalContainerVolumeControllerAdoptsVolumeAfterUncertainCreateFail
 	}
 	require.NoError(t, client.Create(ctx, volume))
 
+	failedAttempt := waitObjectAssumesState(t, ctx, volume.NamespacedName(), func(current *apiv2.PhysicalContainerVolume) (bool, error) {
+		ready := apimeta.FindStatusCondition(current.Status.Conditions, string(apiv2.ConditionReady))
+		return current.Status.Phase == apiv2.PhysicalContainerVolumePhasePending &&
+			ready != nil && ready.Reason == string(apiv2.PhysicalContainerVolumeReasonCreateFailed), nil
+	})
+	require.Contains(t, failedAttempt.Status.Conditions[0].Message, "simulated lost create response")
+	require.Equal(t, 1, containerOrchestrator.InspectVolumeCallCount(volumeName))
 	waitPhysicalContainerVolumePhase(t, ctx, volume.NamespacedName(), apiv2.PhysicalContainerVolumePhaseReady)
 	require.Equal(t, 1, containerOrchestrator.CreateVolumeCallCount(volumeName))
 }
 
-func TestV2PhysicalContainerVolumeControllerReportsTerminalNameCollision(t *testing.T) {
+// Verifies that PhysicalContainerVolume reuses in-use volumes without changing their labels or
+// recreating them, retaining them by default and honoring explicit non-forced deletion.
+func TestV2PhysicalContainerVolumeControllerReusesExistingVolume(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-
-	namespace := createActiveV2Namespace(t, ctx, "v2-pcv-collision")
-	volumeName := "v2-pcv-collision-runtime"
-	require.NoError(t, containerOrchestrator.CreateVolume(ctx, containers.CreateVolumeOptions{Name: volumeName}))
-	removeRuntimeVolumeOnCleanup(t, volumeName)
-	initialRemoveCount := containerOrchestrator.RemoveVolumeCallCount(volumeName)
-
-	volume := &apiv2.PhysicalContainerVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "collision-volume", Namespace: namespace.Name},
-		Spec:       newRemovablePhysicalContainerVolumeSpec(volumeName),
+	for _, removeOnDelete := range []bool{false, true} {
+		name := "retained"
+		if removeOnDelete {
+			name = "removed"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+			defer cancel()
+			namespace := createActiveV2Namespace(t, ctx, "v2-pcv-reuse-"+name)
+			volumeName := namespace.Name + "-runtime"
+			require.NoError(t, containerOrchestrator.CreateVolume(ctx, containers.CreateVolumeOptions{
+				Name: volumeName, Labels: map[string]string{"owner": "external"},
+			}))
+			removeRuntimeVolumeOnCleanup(t, volumeName)
+			original := inspectRuntimeVolume(t, ctx, volumeName)
+			containerID, createErr := containerOrchestrator.CreateContainer(ctx, containers.CreateContainerOptions{
+				Name: namespace.Name + "-consumer", Image: "existing-volume-image",
+				VolumeMounts: []containers.CreateContainerVolumeMount{{
+					Type: containers.NamedVolumeMount, Source: volumeName, Target: "/data",
+				}},
+			})
+			require.NoError(t, createErr)
+			removeRuntimeContainerOnCleanup(t, containerID)
+			volume := &apiv2.PhysicalContainerVolume{
+				ObjectMeta: metav1.ObjectMeta{Name: "volume", Namespace: namespace.Name},
+				Spec: apiv2.PhysicalContainerVolumeSpec{
+					VolumeName: volumeName, RemoveRuntimeVolumeOnDelete: removeOnDelete,
+					Labels: []commonapi.Label{{Key: "owner", Value: "requested"}},
+				},
+			}
+			require.NoError(t, client.Create(ctx, volume))
+			ready := waitPhysicalContainerVolumePhase(t, ctx, volume.NamespacedName(), apiv2.PhysicalContainerVolumePhaseReady)
+			require.Equal(t, volumeName, ready.Status.VolumeID)
+			require.Equal(t, original, inspectRuntimeVolume(t, ctx, volumeName))
+			require.Equal(t, 1, containerOrchestrator.CreateVolumeCallCount(volumeName))
+			require.Zero(t, containerOrchestrator.RemoveVolumeCallCount(volumeName))
+			require.Len(t, inspectRuntimeContainers(t, ctx, containerID), 1)
+			require.NoError(t, client.Delete(ctx, volume))
+			if removeOnDelete {
+				waitPhysicalContainerVolumeReason(t, ctx, volume.NamespacedName(), apiv2.PhysicalContainerVolumeReasonRuntimeVolumeRemoveFailed)
+				require.Equal(t, original, inspectRuntimeVolume(t, ctx, volumeName))
+				require.Len(t, inspectRuntimeContainers(t, ctx, containerID), 1)
+			} else {
+				ctrl_testutil.WaitObjectDeleted(t, ctx, client, volume)
+				require.Equal(t, original, inspectRuntimeVolume(t, ctx, volumeName))
+				require.Zero(t, containerOrchestrator.RemoveVolumeCallCount(volumeName))
+			}
+			_, removeErr := containerOrchestrator.RemoveContainers(ctx, containers.RemoveContainersOptions{
+				Containers: []string{containerID}, Force: true,
+			})
+			require.NoError(t, removeErr)
+			if removeOnDelete {
+				ctrl_testutil.WaitObjectDeleted(t, ctx, client, volume)
+				waitRuntimeVolumeMissing(t, ctx, volumeName)
+			}
+		})
 	}
-	require.NoError(t, client.Create(ctx, volume))
-
-	failedVolume := waitPhysicalContainerVolumePhase(t, ctx, volume.NamespacedName(), apiv2.PhysicalContainerVolumePhaseFailed)
-	requireReadyCondition(t, failedVolume.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerVolumeReasonCreateFailed)
-	require.Never(t, func() bool {
-		return containerOrchestrator.CreateVolumeCallCount(volumeName) > 2
-	}, 3*time.Second, 250*time.Millisecond)
-	require.Equal(t, initialRemoveCount, containerOrchestrator.RemoveVolumeCallCount(volumeName))
-	require.NotNil(t, inspectRuntimeVolume(t, ctx, volumeName))
 }
 
-func TestV2PhysicalContainerVolumeControllerReplacesAndPersistsExistingVolume(t *testing.T) {
+// Verifies that PhysicalContainerVolume retries failed deletion without recreating the volume.
+func TestV2PhysicalContainerVolumeControllerRetriesTransientRemovalFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
 
-	namespace := createActiveV2Namespace(t, ctx, "v2-pcv-replace")
-	volumeName := "v2-pcv-replace-runtime"
-	require.NoError(t, containerOrchestrator.CreateVolume(ctx, containers.CreateVolumeOptions{Name: volumeName}))
-	removeRuntimeVolumeOnCleanup(t, volumeName)
-
-	volume := &apiv2.PhysicalContainerVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "replacement-volume", Namespace: namespace.Name},
-		Spec: apiv2.PhysicalContainerVolumeSpec{
-			Volume: &apiv2.PhysicalContainerVolumeConfig{
-				VolumeName:      volumeName,
-				ReplaceExisting: true,
-			},
-		},
-	}
-	require.NoError(t, client.Create(ctx, volume))
-
-	readyVolume := waitPhysicalContainerVolumePhase(t, ctx, volume.NamespacedName(), apiv2.PhysicalContainerVolumePhaseReady)
-	require.Equal(t, volumeName, readyVolume.Status.VolumeID)
-	require.Equal(t, 2, containerOrchestrator.CreateVolumeCallCount(volumeName))
-	require.Equal(t, 1, containerOrchestrator.RemoveVolumeCallCount(volumeName))
-	replacement := inspectRuntimeVolume(t, ctx, volumeName)
-	require.Equal(t, string(readyVolume.UID), replacement.Labels["com.microsoft.developer.usvc-dev.uid"])
-	require.Equal(t, "true", replacement.Labels[controllers.PersistentLabel])
-
-	require.NoError(t, client.Delete(ctx, volume))
-	ctrl_testutil.WaitObjectDeleted[apiv2.PhysicalContainerVolume](t, ctx, client, volume)
-	require.NotNil(t, inspectRuntimeVolume(t, ctx, volumeName))
-}
-
-func TestV2PhysicalContainerVolumeControllerRetriesInUseReplacementWithoutRemovingContainer(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-
-	namespace := createActiveV2Namespace(t, ctx, "v2-pcv-replace-in-use")
-	volumeName := "v2-pcv-replace-in-use-runtime"
-	require.NoError(t, containerOrchestrator.CreateVolume(ctx, containers.CreateVolumeOptions{Name: volumeName}))
-	removeRuntimeVolumeOnCleanup(t, volumeName)
-	containerID, createContainerErr := containerOrchestrator.CreateContainer(ctx, containers.CreateContainerOptions{
-		Name:  "v2-pcv-replace-in-use-container",
-		Image: "v2-pcv-replace-in-use-image",
-		VolumeMounts: []containers.CreateContainerVolumeMount{{
-			Type:   containers.NamedVolumeMount,
-			Source: volumeName,
-			Target: "/data",
-		}},
-	})
-	require.NoError(t, createContainerErr)
-	removeRuntimeContainerOnCleanup(t, containerID)
-
-	volume := &apiv2.PhysicalContainerVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "in-use-replacement-volume", Namespace: namespace.Name},
-		Spec: apiv2.PhysicalContainerVolumeSpec{
-			Volume: &apiv2.PhysicalContainerVolumeConfig{
-				VolumeName:      volumeName,
-				ReplaceExisting: true,
-			},
-		},
-	}
-	require.NoError(t, client.Create(ctx, volume))
-	failedVolume := waitPhysicalContainerVolumeReason(t, ctx, volume.NamespacedName(), apiv2.PhysicalContainerVolumeReasonExistingVolumeReplacementFailed)
-	require.Equal(t, apiv2.PhysicalContainerVolumePhasePending, failedVolume.Status.Phase)
-	requireReadyCondition(t, failedVolume.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerVolumeReasonExistingVolumeReplacementFailed)
-	require.NotNil(t, inspectRuntimeVolume(t, ctx, volumeName))
-	require.Len(t, inspectRuntimeContainers(t, ctx, containerID), 1)
-	require.Equal(t, 1, containerOrchestrator.CreateVolumeCallCount(volumeName))
-
-	_, removeContainerErr := containerOrchestrator.RemoveContainers(ctx, containers.RemoveContainersOptions{
-		Containers: []string{containerID},
-		Force:      true,
-	})
-	require.NoError(t, removeContainerErr)
-	readyVolume := waitPhysicalContainerVolumePhase(t, ctx, volume.NamespacedName(), apiv2.PhysicalContainerVolumePhaseReady)
-	require.Equal(t, string(readyVolume.UID), inspectRuntimeVolume(t, ctx, volumeName).Labels["com.microsoft.developer.usvc-dev.uid"])
-}
-
-func TestV2PhysicalContainerVolumeControllerToleratesReplacementRemovalRace(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-
-	namespace := createActiveV2Namespace(t, ctx, "v2-pcv-replace-race")
-	volumeName := "v2-pcv-replace-race-runtime"
-	require.NoError(t, containerOrchestrator.CreateVolume(ctx, containers.CreateVolumeOptions{Name: volumeName}))
-	removeRuntimeVolumeOnCleanup(t, volumeName)
-	containerOrchestrator.FailNextRemoveVolumeAfterRemoval(
-		volumeName,
-		errors.Join(containers.ErrNotFound, containers.ErrIncomplete),
-	)
-
-	volume := &apiv2.PhysicalContainerVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "replacement-race-volume", Namespace: namespace.Name},
-		Spec: apiv2.PhysicalContainerVolumeSpec{
-			Volume: &apiv2.PhysicalContainerVolumeConfig{
-				VolumeName:      volumeName,
-				ReplaceExisting: true,
-			},
-		},
-	}
-	require.NoError(t, client.Create(ctx, volume))
-	readyVolume := waitPhysicalContainerVolumePhase(t, ctx, volume.NamespacedName(), apiv2.PhysicalContainerVolumePhaseReady)
-	require.Equal(t, string(readyVolume.UID), inspectRuntimeVolume(t, ctx, volumeName).Labels["com.microsoft.developer.usvc-dev.uid"])
-	require.Equal(t, 2, containerOrchestrator.CreateVolumeCallCount(volumeName))
-}
-
-func TestV2PhysicalContainerVolumeControllerRetriesTransientReplacementRemovalFailure(t *testing.T) {
-	t.Parallel()
-	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
-	defer cancel()
-
-	namespace := createActiveV2Namespace(t, ctx, "v2-pcv-replace-remove-retry")
-	volumeName := "v2-pcv-replace-remove-retry-runtime"
-	require.NoError(t, containerOrchestrator.CreateVolume(ctx, containers.CreateVolumeOptions{Name: volumeName}))
+	namespace := createActiveV2Namespace(t, ctx, "v2-pcv-remove-retry")
+	volumeName := namespace.Name + "-runtime"
 	removeRuntimeVolumeOnCleanup(t, volumeName)
 	containerOrchestrator.FailNextRemoveVolume(volumeName, errors.New("simulated transient removal failure"))
 
 	volume := &apiv2.PhysicalContainerVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "replacement-remove-retry-volume", Namespace: namespace.Name},
-		Spec: apiv2.PhysicalContainerVolumeSpec{
-			Volume: &apiv2.PhysicalContainerVolumeConfig{
-				VolumeName:      volumeName,
-				ReplaceExisting: true,
-			},
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: "volume", Namespace: namespace.Name},
+		Spec:       newRemovablePhysicalContainerVolumeSpec(volumeName),
 	}
 	require.NoError(t, client.Create(ctx, volume))
-	failedVolume := waitPhysicalContainerVolumeReason(t, ctx, volume.NamespacedName(), apiv2.PhysicalContainerVolumeReasonExistingVolumeReplacementFailed)
+	waitPhysicalContainerVolumePhase(t, ctx, volume.NamespacedName(), apiv2.PhysicalContainerVolumePhaseReady)
+	require.NoError(t, client.Delete(ctx, volume))
+	failedVolume := waitPhysicalContainerVolumeReason(t, ctx, volume.NamespacedName(), apiv2.PhysicalContainerVolumeReasonRuntimeVolumeRemoveFailed)
 	require.Equal(t, apiv2.PhysicalContainerVolumePhasePending, failedVolume.Status.Phase)
-	requireReadyCondition(t, failedVolume.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerVolumeReasonExistingVolumeReplacementFailed)
 	require.NotNil(t, inspectRuntimeVolume(t, ctx, volumeName))
-
-	readyVolume := waitPhysicalContainerVolumePhase(t, ctx, volume.NamespacedName(), apiv2.PhysicalContainerVolumePhaseReady)
-	require.Equal(t, string(readyVolume.UID), inspectRuntimeVolume(t, ctx, volumeName).Labels["com.microsoft.developer.usvc-dev.uid"])
+	ctrl_testutil.WaitObjectDeleted(t, ctx, client, volume)
+	waitRuntimeVolumeMissing(t, ctx, volumeName)
+	require.Equal(t, 1, containerOrchestrator.CreateVolumeCallCount(volumeName))
 	require.GreaterOrEqual(t, containerOrchestrator.RemoveVolumeCallCount(volumeName), 2)
 }
 
-func TestV2PhysicalContainerVolumeControllerRetriesTransientReplacementInspectionFailure(t *testing.T) {
+// Verifies that PhysicalContainerVolume retries initial lookup failures and reuses the existing
+// volume once inspection recovers without creating or replacing it.
+func TestV2PhysicalContainerVolumeControllerRetriesInitialInspectionFailure(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	serverInfo, _, startupErr := StartTestEnvironment(t, ctx, NamespaceController|PhysicalContainerVolumeController, t.Name(), NoSeparateWorkingDir)
+	// SetRuntimeHealth changes runtime-wide health and would disrupt parallel shared-environment tests.
+	serverInfo, _, startupErr := StartTestEnvironment(t, ctx, NamespaceController|PhysicalContainerVolumeController,
+		containertest.UniqueName(t, "v2-pcv-inspection-recovery"), NoSeparateWorkingDir)
 	require.NoError(t, startupErr)
 
 	testOrchestrator, isTestOrchestrator := serverInfo.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
 	require.True(t, isTestOrchestrator)
-	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-pcv-replace-inspect-retry"}}
+	defer testOrchestrator.SetRuntimeHealth(true)
+	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-pcv-inspect-retry"}}
 	require.NoError(t, serverInfo.Client.Create(ctx, namespace))
 	waitObjectAssumesStateEx(t, ctx, serverInfo.Client, types.NamespacedName{Name: namespace.Name}, func(updated *apiv2.Namespace) (bool, error) {
 		return updated.Status.Phase == apiv2.NamespacePhaseActive, nil
 	})
 
-	volumeName := "v2-pcv-replace-inspect-retry-runtime"
+	volumeName := namespace.Name + "-runtime"
 	require.NoError(t, testOrchestrator.CreateVolume(ctx, containers.CreateVolumeOptions{Name: volumeName}))
 	testOrchestrator.SetRuntimeHealth(false)
 	volume := &apiv2.PhysicalContainerVolume{
-		ObjectMeta: metav1.ObjectMeta{Name: "replacement-inspect-retry-volume", Namespace: namespace.Name},
-		Spec: apiv2.PhysicalContainerVolumeSpec{
-			Volume: &apiv2.PhysicalContainerVolumeConfig{
-				VolumeName:      volumeName,
-				ReplaceExisting: true,
-			},
-		},
+		ObjectMeta: metav1.ObjectMeta{Name: "volume", Namespace: namespace.Name},
+		Spec:       apiv2.PhysicalContainerVolumeSpec{VolumeName: volumeName},
 	}
 	require.NoError(t, serverInfo.Client.Create(ctx, volume))
-	failedVolume := waitPhysicalContainerVolumeReasonEx(t, ctx, serverInfo.Client, volume.NamespacedName(), apiv2.PhysicalContainerVolumeReasonExistingVolumeReplacementFailed)
+	failedVolume := waitPhysicalContainerVolumeReasonEx(t, ctx, serverInfo.Client, volume.NamespacedName(), apiv2.PhysicalContainerVolumeReasonCreateFailed)
 	require.Equal(t, apiv2.PhysicalContainerVolumePhasePending, failedVolume.Status.Phase)
-	requireReadyCondition(t, failedVolume.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerVolumeReasonExistingVolumeReplacementFailed)
 
 	testOrchestrator.SetRuntimeHealth(true)
 	readyVolume := waitPhysicalContainerVolumePhaseEx(t, ctx, serverInfo.Client, volume.NamespacedName(), apiv2.PhysicalContainerVolumePhaseReady)
 	inspectedVolumes, inspectErr := testOrchestrator.InspectVolumes(ctx, containers.InspectVolumesOptions{Volumes: []string{volumeName}})
 	require.NoError(t, inspectErr)
 	require.Len(t, inspectedVolumes, 1)
-	require.Equal(t, string(readyVolume.UID), inspectedVolumes[0].Labels["com.microsoft.developer.usvc-dev.uid"])
+	require.Equal(t, volumeName, readyVolume.Status.VolumeID)
+	require.Empty(t, inspectedVolumes[0].Labels)
 }
 
+// Verifies that PhysicalContainerVolume reuses a volume from an earlier attempt without another create.
 func TestV2PhysicalContainerVolumeControllerAdoptsSameResourceVolumeAfterStateLoss(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -588,9 +528,10 @@ func TestV2PhysicalContainerVolumeControllerAdoptsSameResourceVolumeAfterStateLo
 	waitV2NamespaceActive(t, ctx, namespaceName)
 	readyVolume := waitPhysicalContainerVolumePhase(t, ctx, volume.NamespacedName(), apiv2.PhysicalContainerVolumePhaseReady)
 	require.Equal(t, string(readyVolume.UID), inspectRuntimeVolume(t, ctx, volumeName).Labels["com.microsoft.developer.usvc-dev.uid"])
-	require.Equal(t, 2, containerOrchestrator.CreateVolumeCallCount(volumeName))
+	require.Equal(t, 1, containerOrchestrator.CreateVolumeCallCount(volumeName))
 }
 
+// Verifies that PhysicalContainerVolume reports external removal without recreating its runtime volume.
 func TestV2PhysicalContainerVolumeControllerReportsExternalRemovalWithoutRecreating(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -617,15 +558,19 @@ func TestV2PhysicalContainerVolumeControllerReportsExternalRemovalWithoutRecreat
 	require.Equal(t, createCount, containerOrchestrator.CreateVolumeCallCount(volumeName))
 }
 
-func TestV2PhysicalContainerVolumeControllerRecoversFromRuntimeAndCreateFailures(t *testing.T) {
+// Verifies that PhysicalContainerVolume recovers from runtime outages before and after creation without changing its identity.
+func TestV2PhysicalContainerVolumeControllerRecoversFromRuntimeOutages(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
-	serverInfo, _, startupErr := StartTestEnvironment(t, ctx, NamespaceController|PhysicalContainerVolumeController, t.Name(), NoSeparateWorkingDir)
+	// SetRuntimeHealth changes runtime-wide health and would disrupt parallel shared-environment tests.
+	serverInfo, _, startupErr := StartTestEnvironment(t, ctx, NamespaceController|PhysicalContainerVolumeController,
+		containertest.UniqueName(t, "v2-pcv-runtime-outages"), NoSeparateWorkingDir)
 	require.NoError(t, startupErr)
 
 	testOrchestrator, isTestOrchestrator := serverInfo.ContainerOrchestrator.(*ctrl_testutil.TestContainerOrchestrator)
 	require.True(t, isTestOrchestrator)
+	defer testOrchestrator.SetRuntimeHealth(true)
 	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "v2-pcv-recovery"}}
 	require.NoError(t, serverInfo.Client.Create(ctx, namespace))
 	waitObjectAssumesStateEx(t, ctx, serverInfo.Client, types.NamespacedName{Name: namespace.Name}, func(updated *apiv2.Namespace) (bool, error) {
@@ -643,7 +588,6 @@ func TestV2PhysicalContainerVolumeControllerRecoversFromRuntimeAndCreateFailures
 	require.Equal(t, apiv2.PhysicalContainerVolumePhasePending, failedVolume.Status.Phase)
 	requireReadyCondition(t, failedVolume.Status.Conditions, metav1.ConditionFalse, apiv2.PhysicalContainerVolumeReasonCreateFailed)
 
-	waitInspectVolumeCallCount(t, ctx, testOrchestrator, volumeName, testOrchestrator.InspectVolumeCallCount(volumeName)+2)
 	testOrchestrator.SetRuntimeHealth(true)
 	recoveredVolume := waitPhysicalContainerVolumePhaseEx(t, ctx, serverInfo.Client, volume.NamespacedName(), apiv2.PhysicalContainerVolumePhaseReady)
 	requireReadyCondition(t, recoveredVolume.Status.Conditions, metav1.ConditionTrue, apiv2.PhysicalContainerVolumeReasonVolumeAvailable)
@@ -654,9 +598,12 @@ func TestV2PhysicalContainerVolumeControllerRecoversFromRuntimeAndCreateFailures
 	failedVolume = waitPhysicalContainerVolumeReasonEx(t, ctx, serverInfo.Client, volume.NamespacedName(), apiv2.PhysicalContainerVolumeReasonRuntimeVolumeInspectFailed)
 	require.Equal(t, apiv2.PhysicalContainerVolumePhaseUnknown, failedVolume.Status.Phase)
 	testOrchestrator.SetRuntimeHealth(true)
-	waitPhysicalContainerVolumePhaseEx(t, ctx, serverInfo.Client, volume.NamespacedName(), apiv2.PhysicalContainerVolumePhaseReady)
+	recoveredAgain := waitPhysicalContainerVolumePhaseEx(t, ctx, serverInfo.Client, volume.NamespacedName(), apiv2.PhysicalContainerVolumePhaseReady)
+	require.Equal(t, recoveredVolume.Status.VolumeID, recoveredAgain.Status.VolumeID)
+	require.Equal(t, recoveredVolume.Status.CreatedAt, recoveredAgain.Status.CreatedAt)
 }
 
+// Verifies that PhysicalContainerVolume waits for its namespace before creating a runtime volume.
 func TestV2PhysicalContainerVolumeControllerWaitsForNamespace(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -717,10 +664,8 @@ func waitPhysicalContainerVolumeReasonEx(
 
 func newRemovablePhysicalContainerVolumeSpec(volumeName string) apiv2.PhysicalContainerVolumeSpec {
 	return apiv2.PhysicalContainerVolumeSpec{
-		Volume: &apiv2.PhysicalContainerVolumeConfig{
-			VolumeName:                  volumeName,
-			RemoveRuntimeVolumeOnDelete: true,
-		},
+		VolumeName:                  volumeName,
+		RemoveRuntimeVolumeOnDelete: true,
 	}
 }
 
@@ -741,20 +686,6 @@ func waitCreateVolumeCallCount(t *testing.T, ctx context.Context, volumeName str
 	t.Helper()
 	waitErr := wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(ctx context.Context) (bool, error) {
 		return containerOrchestrator.CreateVolumeCallCount(volumeName) >= expected, nil
-	})
-	require.NoError(t, waitErr)
-}
-
-func waitInspectVolumeCallCount(
-	t *testing.T,
-	ctx context.Context,
-	orchestrator *ctrl_testutil.TestContainerOrchestrator,
-	volumeName string,
-	expected int,
-) {
-	t.Helper()
-	waitErr := wait.PollUntilContextCancel(ctx, waitPollInterval, pollImmediately, func(ctx context.Context) (bool, error) {
-		return orchestrator.InspectVolumeCallCount(volumeName) >= expected, nil
 	})
 	require.NoError(t, waitErr)
 }
