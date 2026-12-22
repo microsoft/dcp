@@ -177,6 +177,18 @@ func StartApiServerWithOptions(
 		// CLI subprocesses or executor OS handles that must be released.
 		pe.Dispose()
 
+		// The executor reports the process exit asynchronously, so disposing it does not guarantee that
+		// the exit handler has run. Join it before releasing the logs and session files.
+		if info.ApiServerPID != 0 {
+			exitHandlerTimer := time.NewTimer(10 * time.Second)
+			select {
+			case <-info.ApiServerExited.Wait():
+			case <-exitHandlerTimer.C:
+				log.Error(context.DeadlineExceeded, "Timed out waiting for API server process exit after stopping it")
+			}
+			exitHandlerTimer.Stop()
+		}
+
 		logger.ReleaseResourceLogsInFolder(sessionFolder)
 
 		// Try a few times because it may not succeed immediately (e.g. AV software may be scanning the folder).
