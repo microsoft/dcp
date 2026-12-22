@@ -25,6 +25,10 @@ const (
 
 	// Lets the command outlive the service context; Run returns when the context is cancelled.
 	CommandServiceRunOptionDontTerminate CommandServiceRunOptions = 0x2
+
+	// Used with CommandServiceRunOptionDontTerminate: after the service context is cancelled, Run waits for the process
+	// to exit on its own instead of returning immediately. The caller is responsible for asking the process to exit.
+	CommandServiceRunOptionWaitForExit CommandServiceRunOptions = 0x4
 )
 
 const (
@@ -124,7 +128,12 @@ func (s *CommandService) Run(ctx context.Context) error {
 			s.awaitOutputForwarding(stderrForwarded)
 			return s.recordExit(ctx, exitInfo)
 		case <-ctx.Done():
-			return nil
+			if (s.options & CommandServiceRunOptionWaitForExit) == 0 {
+				return nil
+			}
+			exitInfo := <-pic
+			s.awaitOutputForwarding(stderrForwarded)
+			return s.recordExit(ctx, exitInfo)
 		}
 	} else {
 		// Context cancel will force the process to exit, so we only need to wait for the latter
