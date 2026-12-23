@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/joho/godotenv"
@@ -23,8 +24,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 	controller "sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 
 	apiv1 "github.com/microsoft/dcp/api/v1"
 	"github.com/microsoft/dcp/internal/dcp"
@@ -157,10 +160,17 @@ func NewExecutableReconcilerWithConfig(
 }
 
 func (r *ExecutableReconciler) SetupWithManager(mgr ctrl.Manager, name string) error {
+	if indexErr := setupServiceProducerIndex(mgr, &apiv1.Executable{}); indexErr != nil {
+		r.Log.Error(indexErr, "Failed to create index for Executable", "IndexField", serviceProducerServicesKey)
+		return indexErr
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
 		WithOptions(controller.Options{MaxConcurrentReconciles: MaxConcurrentReconciles}).
 		For(&apiv1.Executable{}).
 		Owns(&apiv1.Endpoint{}).
+		Watches(&apiv1.Service{}, handler.EnqueueRequestsFromMapFunc(requestServiceProducers(r.Client, &apiv1.ExecutableList{}, r.Log)),
+			builder.WithPredicates(serviceCreated)).
 		WatchesRawSource(r.GetReconciliationEventSource()).
 		Named(name).
 		Complete(r)
@@ -217,7 +227,11 @@ func (r *ExecutableReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		change = r.manageExecutable(ctx, &exe, log)
 	}
 
-	result, err := r.SaveChanges(ctx, &exe, patch, change, nil, log)
+	delay := StandardDelay
+	if _, runInfo := r.runs.BorrowByNamespacedName(req.NamespacedName); runInfo != nil && time.Now().Before(runInfo.portReservationRetryAfter) {
+		delay = LongDelay
+	}
+	result, err := r.SaveChangesWithDelay(ctx, &exe, patch, change, delay, nil, log)
 	if exe.Done() {
 		log.V(1).Info("Executable reached done state")
 	}
@@ -251,6 +265,7 @@ func (r *ExecutableReconciler) handleDeletionRequest(ctx context.Context, exe *a
 		}
 
 		log.V(1).Info("Executable is being deleted (deleting finalizer only)...")
+		releaseWorkloadPortReservations(ctx, exe.UID, log)
 		return deleteFinalizer(exe, executableFinalizer, log)
 
 	case runInfo.ExeState == apiv1.ExecutableStateStopping || runInfo.ExeState == apiv1.ExecutableStateStarting:
@@ -313,7 +328,9 @@ func handleNewExecutable(
 	reuseExisting := effectiveMode.ShouldReuseExisting()
 	createIfMissing := effectiveMode.ShouldCreateIfMissing()
 
-	if runInfo == nil {
+	// Run data created by this pass is not stored until startup begins, so values it evaluates do not survive a retry.
+	unsavedRunInfo := runInfo == nil
+	if unsavedRunInfo {
 		runInfo = NewRunInfo(exe)
 		runInfo.ExeState = apiv1.ExecutableStateStarting
 		runInfo.RunID = getStartingRunID(exe.NamespacedName())
@@ -389,6 +406,10 @@ func handleNewExecutable(
 			} else {
 				computed, environmentChange := r.computeExecutableEnvironment(ctx, exe, log, runInfo, false)
 				if !computed {
+					if unsavedRunInfo {
+						// The next pass evaluates the templates again, so ports allocated by this pass would only accumulate.
+						releaseWorkloadPortReservations(ctx, exe.UID, log)
+					}
 					return environmentChange
 				}
 
@@ -551,10 +572,8 @@ func ensureExecutableFinalState(
 
 	change |= runInfo.ApplyTo(exe, log) // Ensure the status matches the current state.
 	r.disableEndpointsAndHealthProbes(ctx, exe, runInfo, log)
-	if desiredState == apiv1.ExecutableStateFinished || desiredState == apiv1.ExecutableStateTerminated ||
-		desiredState == apiv1.ExecutableStateFailedToStart {
-		releaseWorkloadPortReservations(ctx, exe.UID, log)
-	}
+	// Claims express intended use, so a final state releases them even when process cleanup was not confirmed.
+	releaseWorkloadPortReservations(ctx, exe.UID, log)
 	return change
 }
 
@@ -1057,10 +1076,6 @@ func (r *ExecutableReconciler) releaseExecutableResources(
 	log logr.Logger,
 ) {
 	r.releaseExecutableControllerResources(ctx, exe, log)
-	if runInfo != nil && (runInfo.ExeState == apiv1.ExecutableStateFinished || runInfo.ExeState == apiv1.ExecutableStateTerminated ||
-		runInfo.ExeState == apiv1.ExecutableStateFailedToStart) {
-		releaseWorkloadPortReservations(ctx, exe.UID, log)
-	}
 	if !r.runnerOwnsOutputDeletion(ctx, exe, runInfo, log) {
 		r.deleteOutputFiles(exe, log)
 	}
@@ -1103,8 +1118,11 @@ func (r *ExecutableReconciler) runnerOwnsOutputDeletion(
 	return true
 }
 
+// releaseExecutableControllerResources releases what the controller holds for an Executable whose finalizer is being removed,
+// including port claims, which a retained persistent process does not keep.
 func (r *ExecutableReconciler) releaseExecutableControllerResources(ctx context.Context, exe *apiv1.Executable, log logr.Logger) {
 	r.disableEndpointsAndHealthProbes(ctx, exe, nil, log)
+	releaseWorkloadPortReservations(ctx, exe.UID, log)
 	logger.ReleaseResourceLog(exe.GetResourceId())
 }
 
@@ -1214,23 +1232,22 @@ func (r *ExecutableReconciler) createEndpoints(
 	existingEndpoints []*apiv1.Endpoint,
 	ecc executableEndpointContext,
 	log logr.Logger,
-) ([]*apiv1.Endpoint, objectChange, error) {
+) ([]*apiv1.Endpoint, error) {
 	endpointName, _, err := MakeUniqueName(owner.GetName())
 	if err != nil {
 		log.Error(err, "Could not generate unique name for Endpoint object")
-		return nil, noChange, err
+		return nil, err
 	}
 
 	if !networking.IsValidPort(int(serviceProducer.Port)) {
-		return nil, noChange, fmt.Errorf("information about the port to expose the service is missing; service-producer annotation is invalid")
+		return nil, fmt.Errorf("information about the port to expose the service is missing; service-producer annotation is invalid")
 	}
 
-	change := noChange
 	if ecc.claimProducerPorts {
-		var reservationErr error
-		change, reservationErr = reserveServiceProducerEndpointPort(ctx, r, owner, serviceProducer, serviceProducer.Address, serviceProducer.Port, log)
+		// The producer is already running, so a failed claim affects only coordination with other DCP instances.
+		reservationErr := reserveServiceProducerEndpointPort(ctx, r, owner, serviceProducer, serviceProducer.Address, serviceProducer.Port, log)
 		if reservationErr != nil {
-			return nil, change, reservationErr
+			log.Info("Could not reserve running Executable producer port", "Cause", reservationErr.Error())
 		}
 	}
 
@@ -1254,7 +1271,7 @@ func (r *ExecutableReconciler) createEndpoints(
 			ep.Spec.Port == serviceProducer.Port
 	})
 	if endpointExists {
-		return nil, change, nil
+		return nil, nil
 	}
 
 	// Otherwise, create a new Endpoint object.
@@ -1271,7 +1288,7 @@ func (r *ExecutableReconciler) createEndpoints(
 		},
 	}
 
-	return []*apiv1.Endpoint{endpoint}, change, nil
+	return []*apiv1.Endpoint{endpoint}, nil
 }
 
 func (r *ExecutableReconciler) validateExistingEndpoints(
@@ -1414,12 +1431,26 @@ func (r *ExecutableReconciler) computeExecutableEnvironment(
 		markExecutableFailed()
 		return false, statusChanged
 	}
+	deleting := exe.DeletionTimestamp != nil && !exe.DeletionTimestamp.IsZero()
+	if claimFixedProducerPorts && time.Now().Before(ri.portReservationRetryAfter) {
+		if deleting {
+			markExecutableFailed()
+			return false, statusChanged
+		}
+		return false, additionalReconciliationNeeded
+	}
 	for _, producer := range producers {
 		if !claimFixedProducerPorts || producer.Port == 0 {
 			continue
 		}
 		// A missing Service must not prevent startup; its protocol is reserved once available.
-		_, reserveErr := reserveServiceProducerEndpointPort(ctx, r.NoCacheClient, exe, producer, producer.Address, producer.Port, log)
+		reserveErr := reserveServiceProducerEndpointPort(ctx, r.NoCacheClient, exe, producer, producer.Address, producer.Port, log)
+		if errors.Is(reserveErr, statestore.ErrPortReservationHeld) && !deleting {
+			log.Info("Fixed Executable producer port is reserved by another DCP instance, retrying startup", "Cause", reserveErr.Error())
+			// Another instance usually holds the port for a while, so retry no sooner than the long reconciliation delay.
+			ri.portReservationRetryAfter = time.Now().Add(r.ReconciliationDelay(LongDelay))
+			return false, r.setExecutableState(exe, apiv1.ExecutableStateStarting) | additionalReconciliationNeeded
+		}
 		if reserveErr != nil {
 			log.Error(reserveErr, "Could not reserve fixed Executable producer port before startup")
 			markExecutableFailed()

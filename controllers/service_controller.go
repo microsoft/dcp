@@ -38,7 +38,6 @@ import (
 	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/logger"
 	"github.com/microsoft/dcp/pkg/pointers"
-	"github.com/microsoft/dcp/pkg/ports"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/slices"
 	"github.com/microsoft/dcp/pkg/syncmap"
@@ -484,13 +483,12 @@ func allocateServiceProxies(
 			proxyPort = lastPort
 		}
 		if requestedPort != 0 {
-			reservationIP, reservationIPErr := portReservationIP(proxyInstanceAddress)
-			if reservationIPErr != nil {
-				portAllocationErr = errors.Join(portAllocationErr, reservationIPErr)
+			bindings, bindingsErr := portReservationBindings(protocol, proxyInstanceAddress, requestedPort)
+			if bindingsErr != nil {
+				portAllocationErr = errors.Join(portAllocationErr, bindingsErr)
 				continue
 			}
-			if reserveErr := reservations.Reserve(lifetimeCtx,
-				ports.Binding{Protocol: string(protocol), IP: reservationIP, Port: requestedPort}, log); reserveErr != nil {
+			if reserveErr := reservations.Reserve(lifetimeCtx, log, bindings...); reserveErr != nil {
 				portAllocationErr = errors.Join(portAllocationErr, reserveErr)
 				continue
 			}

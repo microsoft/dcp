@@ -36,10 +36,12 @@ import (
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/containers"
 	"github.com/microsoft/dcp/internal/dcpproc"
+	"github.com/microsoft/dcp/internal/networking"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/logger"
 	"github.com/microsoft/dcp/pkg/osutil"
+	"github.com/microsoft/dcp/pkg/ports"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/resiliency"
 	"github.com/microsoft/dcp/pkg/slices"
@@ -62,6 +64,7 @@ var (
 		physicalContainerStateDependencies:           handlePhysicalContainerPrepare,
 		physicalContainerStateDependencyFailed:       handlePhysicalContainerPrepare,
 		physicalContainerStateDependencyLookupFailed: handlePhysicalContainerPrepare,
+		physicalContainerStatePortReservationRetry:   handlePhysicalContainerPrepare,
 		physicalContainerStateCreate:                 handlePhysicalContainerCreating,
 		physicalContainerStateCreated:                handlePhysicalContainerCreated,
 		physicalContainerStateCreateRetry:            handlePhysicalContainerRecoverableCreateFailed,
@@ -282,6 +285,7 @@ func (r *PhysicalContainerReconciler) Reconcile(ctx context.Context, req ctrl.Re
 			log.V(1).Info("PhysicalContainer not found, nothing to do...")
 			_, missingData := r.containerData.BorrowByNamespacedName(req.NamespacedName)
 			if missingData != nil {
+				releasePhysicalContainerHostPorts(ctx, missingData.resourceUID, log)
 				missing := &apiv2.PhysicalContainer{ObjectMeta: metav1.ObjectMeta{UID: missingData.resourceUID}}
 				defer logger.ReleaseResourceLog(missing.GetResourceId())
 			}
@@ -346,6 +350,11 @@ func (r *PhysicalContainerReconciler) managePhysicalContainer(
 	}
 	initializer := getStateInitializer(physicalContainerDataInitializers, data.state, log)
 	change := initializer(ctx, r, container, data.state, data, log)
+	if projection, valid := physicalContainerProjections.project(data.state); valid &&
+		(projection.phase == apiv2.PhysicalContainerPhaseExited || projection.phase == apiv2.PhysicalContainerPhaseFailed) {
+		// Claims express intended use, so a settled outcome releases them even when cleanup was not confirmed.
+		releasePhysicalContainerHostPorts(ctx, container.UID, log)
+	}
 	stateKey, _ := r.containerData.BorrowByNamespacedName(container.NamespacedName())
 	_ = r.containerData.Update(container.NamespacedName(), stateKey, data)
 	dataChange, delay, valid := data.applyTo(container)
@@ -439,6 +448,12 @@ func handlePhysicalContainerPrepare(
 	if data.state == physicalContainerStateDependencyFailed {
 		return noChange
 	}
+	if data.state == physicalContainerStatePortReservationRetry && !container.Spec.Stop {
+		if time.Now().Before(data.retryAfter) {
+			return noChange
+		}
+		data.retryAfter = time.Time{}
+	}
 	if container.Spec.Stop && container.Spec.Container.ReplaceExisting {
 		data.state = physicalContainerStateResolve
 		return additionalReconciliationNeeded
@@ -447,6 +462,16 @@ func handlePhysicalContainerPrepare(
 		data.state = physicalContainerStateCreationSkipped
 		data.failureMessage = ""
 		data.retryAfter = time.Time{}
+		return noChange
+	}
+
+	// Claim fixed host ports before waiting on dependencies, which can take long enough for automatic allocation
+	// to hand the ports to another workload.
+	if reserveErr := reconciler.reservePhysicalContainerHostPorts(ctx, container, log); reserveErr != nil {
+		log.Info("Could not reserve fixed host ports for the physical container, retrying", "Cause", reserveErr.Error())
+		data.state = physicalContainerStatePortReservationRetry
+		data.failureMessage = fmt.Sprintf("Waiting to reserve fixed host ports: %v", reserveErr)
+		data.retryAfter = time.Now().Add(reconciler.ReconciliationDelay(LongDelay))
 		return noChange
 	}
 
@@ -1701,6 +1726,7 @@ func (r *PhysicalContainerReconciler) handleDeletionRequest(
 		return connectionChange | dataChange | additionalReconciliationNeeded, delay
 	}
 
+	releasePhysicalContainerHostPorts(ctx, container.UID, log)
 	r.discardPhysicalContainerData(container.NamespacedName(), container.UID, data, log)
 	data = nil
 	defer logger.ReleaseResourceLog(container.GetResourceId())
@@ -1795,6 +1821,41 @@ func (r *PhysicalContainerReconciler) discardPhysicalContainerData(
 	r.containerData.DeleteByNamespacedName(name)
 	if r.ContainerWatcher != nil && resourceUID != "" {
 		r.ReleaseContainerWatchForResource(resourceUID, log)
+	}
+}
+
+// reservePhysicalContainerHostPorts claims every fixed host port the runtime container will publish, together or not at all.
+// The claims are retained under the PhysicalContainer UID until releasePhysicalContainerHostPorts.
+func (r *PhysicalContainerReconciler) reservePhysicalContainerHostPorts(
+	ctx context.Context, container *apiv2.PhysicalContainer, log logr.Logger,
+) error {
+	var bindings []ports.Binding
+	for _, port := range physicalPortsToCreateContainerPorts(container.Spec.Container.Ports) {
+		if port.HostPort == 0 {
+			continue
+		}
+		address := port.HostIP
+		if address == "" {
+			// Container orchestrators publish ports without a host IP on IPv4 loopback.
+			address = networking.IPv4LocalhostDefaultAddress
+		}
+		portBindings, bindingsErr := portReservationBindings(commonapi.PortProtocol(port.Protocol), address, port.HostPort)
+		if bindingsErr != nil {
+			return bindingsErr
+		}
+		bindings = append(bindings, portBindings...)
+	}
+	if len(bindings) == 0 {
+		return nil
+	}
+	reservations, _ := workloadPortReservations.LoadOrStore(container.UID, &networking.PortReservationSet{})
+	return reservations.Reserve(ctx, log, bindings...)
+}
+
+// releasePhysicalContainerHostPorts releases the fixed host ports claimed for a PhysicalContainer.
+func releasePhysicalContainerHostPorts(ctx context.Context, uid types.UID, log logr.Logger) {
+	if reservations, found := workloadPortReservations.LoadAndDelete(uid); found {
+		reservations.Release(ctx, log)
 	}
 }
 

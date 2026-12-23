@@ -141,10 +141,7 @@ func (r *ProjectContainerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	getErr := reader.Get(ctx, req.NamespacedName, &resource)
 	if getErr != nil {
 		if apierrors.IsNotFound(getErr) {
-			uid, data := r.projects.BorrowByNamespacedName(req.NamespacedName)
-			if data != nil {
-				releaseLogicalPortReservations(ctx, data.ports, log)
-			}
+			uid, _ := r.projects.BorrowByNamespacedName(req.NamespacedName)
 			r.projects.DeleteByNamespacedName(req.NamespacedName)
 			logger.ReleaseResourceLog((&apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{UID: uid}}).GetResourceId())
 			return ctrl.Result{}, nil
@@ -155,16 +152,12 @@ func (r *ProjectContainerReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	log = log.WithValues(logger.RESOURCE_LOG_STREAM_ID, resource.GetResourceId())
 	if !resource.DeletionTimestamp.IsZero() && !hasFinalizer(&resource, projectContainerFinalizer) {
-		if _, retained := r.projects.BorrowByNamespacedName(req.NamespacedName); retained != nil {
-			releaseLogicalPortReservations(ctx, retained.ports, log)
-		}
 		r.projects.DeleteByNamespacedName(req.NamespacedName)
 		logger.ReleaseResourceLog(resource.GetResourceId())
 		return ctrl.Result{}, nil
 	}
 	stateKey, data := r.projects.BorrowByNamespacedName(req.NamespacedName)
 	if data != nil && stateKey != resource.UID {
-		releaseLogicalPortReservations(ctx, data.ports, log)
 		logger.ReleaseResourceLog((&apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{UID: stateKey}}).GetResourceId())
 		r.projects.DeleteByNamespacedName(req.NamespacedName)
 		data = nil
@@ -207,7 +200,6 @@ func (r *ProjectContainerReconciler) manageProject(
 		data.enterStopping()
 		change |= additionalReconciliationNeeded
 	}
-	data.releaseSettledPorts(ctx, log)
 	_ = r.projects.Update(resource.NamespacedName(), resource.UID, data)
 	projectionChange, delay, valid := data.applyTo(resource)
 	if !valid {
@@ -692,7 +684,6 @@ func (r *ProjectContainerReconciler) handleDeletionRequest(
 
 	defer func() {
 		if data != nil {
-			data.releaseSettledPorts(ctx, log)
 			_ = r.projects.Update(resource.NamespacedName(), resource.UID, data)
 			projectionChange, _, valid := data.applyTo(resource)
 			change |= projectionChange
@@ -721,18 +712,17 @@ func (r *ProjectContainerReconciler) handleDeletionRequest(
 		return cleanupChange | additionalReconciliationNeeded, delay
 	}
 
-	r.discardProjectData(ctx, resource.NamespacedName())
+	r.discardProjectData(resource.NamespacedName())
 	data = nil
 	return deleteFinalizer(resource, projectContainerFinalizer, log), delay
 }
 
 // discardProjectData removes controller state for a Project whose deletion has completed.
-func (r *ProjectContainerReconciler) discardProjectData(ctx context.Context, name types.NamespacedName) {
+func (r *ProjectContainerReconciler) discardProjectData(name types.NamespacedName) {
 	uid, data := r.projects.BorrowByNamespacedName(name)
 	if data == nil {
 		return
 	}
-	releaseLogicalPortReservations(ctx, data.ports, r.Log)
 	defer logger.ReleaseResourceLog((&apiv2.ProjectContainer{ObjectMeta: metav1.ObjectMeta{UID: uid}}).GetResourceId())
 	r.projects.DeleteByNamespacedName(name)
 }

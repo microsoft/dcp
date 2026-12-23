@@ -25,8 +25,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 	controller "sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 
 	apiv1 "github.com/microsoft/dcp/api/v1"
 	"github.com/microsoft/dcp/internal/containers"
@@ -44,7 +46,6 @@ import (
 	"github.com/microsoft/dcp/pkg/maps"
 	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/pointers"
-	"github.com/microsoft/dcp/pkg/ports"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/resiliency"
 	"github.com/microsoft/dcp/pkg/slices"
@@ -204,12 +205,18 @@ func (r *ContainerReconciler) SetupWithManager(mgr ctrl.Manager, name string) er
 		r.Log.Error(err, "Failed to create index for ContainerNetworkConnection", "IndexField", ownerKey)
 		return err
 	}
+	if indexErr := setupServiceProducerIndex(mgr, &apiv1.Container{}); indexErr != nil {
+		r.Log.Error(indexErr, "Failed to create index for Container", "IndexField", serviceProducerServicesKey)
+		return indexErr
+	}
 
 	return ctrl.NewControllerManagedBy(mgr).
 		WithOptions(controller.Options{MaxConcurrentReconciles: MaxConcurrentReconciles}).
 		For(&apiv1.Container{}).
 		Owns(&apiv1.Endpoint{}).
 		Owns(&apiv1.ContainerNetworkConnection{}).
+		Watches(&apiv1.Service{}, handler.EnqueueRequestsFromMapFunc(requestServiceProducers(r.Client, &apiv1.ContainerList{}, r.Log)),
+			builder.WithPredicates(serviceCreated)).
 		WatchesRawSource(r.GetReconciliationEventSource()).
 		Named(name).
 		Complete(r)
@@ -269,6 +276,9 @@ func (r *ContainerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	additionalReconcileDelay := StandardDelay
 	if container.Status.State == apiv1.ContainerStateRuntimeUnhealthy {
 		additionalReconcileDelay = LongDelay
+	} else if _, rcd := r.runningContainers.BorrowByNamespacedName(container.NamespacedName()); rcd != nil &&
+		errors.Is(rcd.startupError, statestore.ErrPortReservationHeld) {
+		additionalReconcileDelay = LongDelay
 	}
 
 	result, saveErr := r.SaveChangesWithDelay(ctx, &container, patch, change, additionalReconcileDelay, nil, log)
@@ -310,6 +320,7 @@ func (r *ContainerReconciler) handleDeletionRequest(ctx context.Context, contain
 		}
 
 		log.V(1).Info("Container is being deleted (deleting finalizer only)...")
+		releaseWorkloadPortReservations(ctx, container.UID, log)
 		change = deleteFinalizer(container, containerFinalizer, log)
 
 	case rcd.containerState == apiv1.ContainerStateBuilding || rcd.containerState == apiv1.ContainerStateStarting || rcd.containerState == apiv1.ContainerStateStopping:
@@ -604,8 +615,10 @@ func ensureContainerStartingState(
 		r.scheduleContainerCreation(ctx, container, rcd, log, startupWithNoDelay)
 		change |= statusChanged
 
-	case templating.IsTransientTemplateError(rcd.startupError), errors.Is(rcd.startupError, statestore.ErrResourceLeaseHeld), errors.Is(rcd.startupError, errInitialContainerNetworksNotReady):
-		// Retry startup after a transient error or while another DCP instance is creating the persistent container.
+	case templating.IsTransientTemplateError(rcd.startupError), errors.Is(rcd.startupError, statestore.ErrResourceLeaseHeld),
+		errors.Is(rcd.startupError, errInitialContainerNetworksNotReady), errors.Is(rcd.startupError, statestore.ErrPortReservationHeld):
+		// Retry startup after a transient error, while another DCP instance is creating the persistent container,
+		// or while another DCP instance holds a fixed host port.
 
 		if !container.DeletionTimestamp.IsZero() {
 			log.Info("Container is being deleted while waiting for startup dependencies, aborting startup", "Cause", rcd.startupError.Error())
@@ -615,11 +628,22 @@ func ensureContainerStartingState(
 			break
 		}
 
+		retryDelay := startupRetryDelay
+		if errors.Is(rcd.startupError, statestore.ErrPortReservationHeld) {
+			// Another instance usually holds the port for a while, so retry no sooner than the long reconciliation delay.
+			if time.Now().Before(rcd.startAttemptFinishedAt.Add(r.ReconciliationDelay(LongDelay))) {
+				change |= additionalReconciliationNeeded
+				break
+			}
+			log.Info("Retrying Container startup after a fixed host port was reserved by another DCP instance", "Cause", rcd.startupError.Error())
+			retryDelay = startupWithNoDelay
+		}
+
 		rcd.startupError = nil
 		rcd.startAttemptFinishedAt = metav1.MicroTime{}
 		rcd.containerName = ""
 
-		r.scheduleContainerCreation(ctx, container, rcd, log, startupRetryDelay)
+		r.scheduleContainerCreation(ctx, container, rcd, log, retryDelay)
 		change |= statusChanged
 
 	}
@@ -804,6 +828,8 @@ func ensureContainerUnknownState(
 	// and do best-effort clean up of orchestrator-managed resources when the Container object is deleted,
 	// or when DCP is shutting down.
 	r.cleanupDcpContainerResources(ctx, container, log)
+	// Claims express intended use, so an undetermined container releases them like any other final state.
+	releaseWorkloadPortReservations(ctx, container.UID, log)
 	if rcd != nil {
 		rcd.containerState = apiv1.ContainerStateUnknown
 		rcd.closeStartupLogFiles(log)
@@ -1360,16 +1386,15 @@ func (r *ContainerReconciler) startContainerWithOrchestrator(container *apiv1.Co
 				}
 				address := port.HostIP
 				if address == "" {
-					address = networking.IPv4AllInterfaceAddress
+					// Container orchestrators publish ports without a host IP on IPv4 loopback.
+					address = networking.IPv4LocalhostDefaultAddress
 				}
-				ip, ipErr := portReservationIP(address)
-				if ipErr != nil {
-					return ipErr
+				bindings, bindingsErr := portReservationBindings(port.Protocol, address, port.HostPort)
+				if bindingsErr != nil {
+					return bindingsErr
 				}
 				reservations, _ := workloadPortReservations.LoadOrStore(container.UID, &networking.PortReservationSet{})
-				if reserveErr := reservations.Reserve(startupCtx, ports.Binding{
-					Protocol: string(port.Protocol), IP: ip, Port: port.HostPort,
-				}, log); reserveErr != nil {
+				if reserveErr := reservations.Reserve(startupCtx, log, bindings...); reserveErr != nil {
 					return fmt.Errorf("reserve fixed container host port: %w", reserveErr)
 				}
 			}
@@ -1473,7 +1498,8 @@ func (r *ContainerReconciler) startContainerWithOrchestrator(container *apiv1.Co
 			return nil
 		}()
 
-		retryableErr := templating.IsTransientTemplateError(err) || errors.Is(err, statestore.ErrResourceLeaseHeld) || errors.Is(err, errInitialContainerNetworksNotReady)
+		retryableErr := templating.IsTransientTemplateError(err) || errors.Is(err, statestore.ErrResourceLeaseHeld) ||
+			errors.Is(err, errInitialContainerNetworksNotReady) || errors.Is(err, statestore.ErrPortReservationHeld)
 		if !retryableErr && !errors.Is(err, statestore.ErrResourceLeaseNotHeld) {
 			releaseErr := r.releasePersistentContainerResourceLease(context.WithoutCancel(startupCtx), container, log, false)
 			err = errors.Join(err, releaseErr)
@@ -2038,24 +2064,19 @@ func (r *ContainerReconciler) deleteContainer(ctx context.Context, container *ap
 
 	if !rcd.hasValidContainerID() {
 		log.V(1).Info("Container resource was never created, nothing to remove...")
-		releaseWorkloadPortReservations(ctx, container.UID, log)
 		return
 	}
 
 	// We want to stop the container first to give it a chance to clean up
-	removeErr := r.removeExistingContainer(ctx, rcd.containerID, nil, log)
-	if removeErr == nil || errors.Is(removeErr, containers.ErrNotFound) {
-		releaseWorkloadPortReservations(ctx, container.UID, log)
-	}
+	_ = r.removeExistingContainer(ctx, rcd.containerID, nil, log)
 }
 
 // Removes all resources associated with the Container object, both DCP-managed, as well as orchestrator-managed,
 // including the running container.
 func (r *ContainerReconciler) cleanupContainerResources(ctx context.Context, container *apiv1.Container, rcd *runningContainerData, log logr.Logger) {
 	r.cleanupDcpContainerResources(ctx, container, log)
-	if rcd.containerState == apiv1.ContainerStateExited || rcd.containerState == apiv1.ContainerStateFailedToStart {
-		releaseWorkloadPortReservations(ctx, container.UID, log)
-	}
+	// The finalizer is removed after cleanup, so claims are released even for retained or unremovable containers.
+	releaseWorkloadPortReservations(ctx, container.UID, log)
 	r.removeContainerNetworkConnections(ctx, container, log)
 	r.deleteContainer(ctx, container, rcd, log)
 	logger.ReleaseResourceLog(container.GetResourceId())
@@ -2552,29 +2573,29 @@ func (r *ContainerReconciler) createEndpoints(
 	existingEndpoints []*apiv1.Endpoint,
 	ecc containerEndpointContext,
 	log logr.Logger,
-) ([]*apiv1.Endpoint, objectChange, error) {
+) ([]*apiv1.Endpoint, error) {
 	endpointName, _, err := MakeUniqueName(owner.GetName())
 	if err != nil {
 		log.Error(err, "Could not generate unique name for Endpoint object")
-		return nil, noChange, err
+		return nil, err
 	}
 
 	bindAddress, hostPort, err := getHostBindAddressAndPortForPorts(
 		v1PortsToCreateContainerPorts(owner.(*apiv1.Container).Spec.Ports), serviceProducer.Port, ecc.inspected, log)
 	if err != nil {
 		log.Error(err, "Could not determine host address and port for container port")
-		return nil, noChange, err
+		return nil, err
 	}
 	hostAddress := normalizeHostAddress(bindAddress)
-	change := noChange
 	if ecc.claimHostPorts {
 		if bindAddress == "" {
-			bindAddress = networking.IPv4AllInterfaceAddress
+			// Container orchestrators publish ports without a host IP on IPv4 loopback.
+			bindAddress = networking.IPv4LocalhostDefaultAddress
 		}
-		var reservationErr error
-		change, reservationErr = reserveServiceProducerEndpointPort(ctx, r, owner, serviceProducer, bindAddress, hostPort, log)
+		// The container already publishes this binding, so a failed claim affects only coordination with other DCP instances.
+		reservationErr := reserveServiceProducerEndpointPort(ctx, r, owner, serviceProducer, bindAddress, hostPort, log)
 		if reservationErr != nil {
-			return nil, change, reservationErr
+			log.Info("Could not reserve published Container host port", "Cause", reservationErr.Error())
 		}
 	}
 	endpointExists := slices.Any(existingEndpoints, func(ep *apiv1.Endpoint) bool {
@@ -2584,7 +2605,7 @@ func (r *ContainerReconciler) createEndpoints(
 			ep.Spec.Port == hostPort
 	})
 	if endpointExists {
-		return nil, change, nil
+		return nil, nil
 	}
 
 	// Otherwise, create a new Endpoint object.
@@ -2601,7 +2622,7 @@ func (r *ContainerReconciler) createEndpoints(
 		},
 	}
 
-	return []*apiv1.Endpoint{endpoint}, change, nil
+	return []*apiv1.Endpoint{endpoint}, nil
 }
 
 func (r *ContainerReconciler) validateExistingEndpoints(

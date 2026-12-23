@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"net/netip"
 	"os"
+	std_slices "slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -99,9 +100,10 @@ func loadStateStorePortAllocationConfig(log logr.Logger) (*stateStorePortAllocat
 	}, false, nil
 }
 
-// allocatePortFromStateStoreRange claims a port for address after verifying that it is bindable on every probe address.
+// allocatePortFromStateStoreRange claims a port on every IP after verifying that it is bindable on each of them.
+// Claims are strict: a candidate overlapping any active claim, including this process's own, is skipped.
 func allocatePortFromStateStoreRange(
-	ctx context.Context, protocol commonapi.PortProtocol, address string, probeAddresses []string, log logr.Logger,
+	ctx context.Context, protocol commonapi.PortProtocol, ips []netip.Addr, log logr.Logger,
 ) (int32, *stateStorePortAllocationConfig, bool, error) {
 	config, shouldFallback, configErr := getStateStorePortAllocationConfig(log)
 	if configErr != nil {
@@ -112,17 +114,16 @@ func allocatePortFromStateStoreRange(
 	allocationCtx, cancel := context.WithTimeout(ctx, config.allocationTimeout)
 	defer cancel()
 
-	ip, parseErr := netip.ParseAddr(ToStandaloneAddress(address))
-	if parseErr != nil {
-		return 0, nil, shouldFallback, fmt.Errorf("could not parse port allocation IP '%s': %w", address, parseErr)
-	}
-	ip = ip.Unmap()
 	if lockErr := stateStorePortReservationLock.Lock(allocationCtx); lockErr != nil {
 		return 0, nil, shouldFallback, lockErr
 	}
 	defer stateStorePortReservationLock.Unlock()
 
-	candidates := config.getPortAllocationScan(protocol, ip)
+	candidates := config.getPortAllocationScan(protocol, ips[0])
+	additionalScans := make([]*stateStorePortAllocationScan, 0, len(ips)-1)
+	for _, ip := range ips[1:] {
+		additionalScans = append(additionalScans, config.getPortAllocationScan(protocol, ip))
+	}
 	clear(candidates.attemptedPorts)
 	for {
 		if ctxErr := allocationCtx.Err(); ctxErr != nil {
@@ -132,14 +133,30 @@ func allocatePortFromStateStoreRange(
 		if !hasCandidate {
 			break
 		}
-		if checkErr := checkPortCurrentlyBindable(protocol, probeAddresses, candidate); checkErr != nil {
+		if std_slices.ContainsFunc(additionalScans, func(scan *stateStorePortAllocationScan) bool {
+			_, reserved := scan.reservedPorts[candidate]
+			return reserved
+		}) {
+			continue
+		}
+		if checkErr := checkPortCurrentlyBindable(protocol, ips, candidate); checkErr != nil {
+			if !isPortUnavailableError(checkErr) {
+				// Probe failures unrelated to the port, such as descriptor exhaustion or a vanished address, would otherwise exclude the entire range.
+				return 0, nil, shouldFallback, fmt.Errorf("could not probe port %d: %w", candidate, checkErr)
+			}
 			candidates.excludedPorts[candidate] = struct{}{}
 			continue
 		}
-		request := stateStorePortReservationRequest(ports.Binding{Protocol: string(protocol), IP: ip, Port: candidate}, config.owner)
-		_, reserveErr := config.store.CreatePortReservation(allocationCtx, request)
+		requests := make([]statestore.PortReservationRequest, 0, len(ips))
+		for _, ip := range ips {
+			requests = append(requests, stateStorePortReservationRequest(ports.Binding{Protocol: string(protocol), IP: ip, Port: candidate}, config.owner))
+		}
+		reserveErr := config.store.CreatePortReservations(allocationCtx, requests)
 		if reserveErr == nil {
 			candidates.RecordAllocation(candidate)
+			for _, scan := range additionalScans {
+				scan.reservedPorts[candidate] = struct{}{}
+			}
 			return candidate, config, false, nil
 		}
 		if errors.Is(reserveErr, statestore.ErrPortReservationHeld) {
@@ -151,24 +168,28 @@ func allocatePortFromStateStoreRange(
 	return 0, nil, shouldFallback, fmt.Errorf("could not find an available port in configured DCP port allocation range")
 }
 
-// checkPortAvailableWithStateStore claims an explicit port for address after verifying every probe address.
+// checkPortAvailableWithStateStore claims an explicit port on every IP after verifying that it is bindable on each of them.
+// Like allocation, the claim conflicts with any active overlapping claim, including this process's own.
 func checkPortAvailableWithStateStore(
-	ctx context.Context, protocol commonapi.PortProtocol, address string, probeAddresses []string, port int32, log logr.Logger,
-) (*stateStorePortAllocationConfig, bool, error) {
-	ip, ipErr := netip.ParseAddr(ToStandaloneAddress(address))
-	if ipErr != nil {
-		return nil, false, fmt.Errorf("could not parse port reservation IP '%s': %w", address, ipErr)
+	ctx context.Context, protocol commonapi.PortProtocol, ips []netip.Addr, port int32, log logr.Logger,
+) (*stateStorePortAllocationConfig, []ports.Binding, bool, error) {
+	bindings := make([]ports.Binding, 0, len(ips))
+	for _, ip := range ips {
+		bindings = append(bindings, ports.Binding{Protocol: string(protocol), IP: ip, Port: port})
 	}
-	return reserveSpecificStateStorePort(ctx, ports.Binding{Protocol: string(protocol), IP: ip, Port: port}, probeAddresses, log)
+	probe := func() error { return checkPortCurrentlyBindable(protocol, ips, port) }
+	return reserveSpecificStateStorePorts(ctx, bindings, probe, false, log)
 }
 
-// reserveSpecificStateStorePort claims binding. When probeAddresses is not empty, the port must be bindable on each address.
-func reserveSpecificStateStorePort(
-	ctx context.Context, binding ports.Binding, probeAddresses []string, log logr.Logger,
-) (*stateStorePortAllocationConfig, bool, error) {
+// reserveSpecificStateStorePorts claims every binding outside the excluded ephemeral range in one transaction, or none.
+// A non-nil probe must succeed before claiming. With updateIfExisting, only another process's claims conflict.
+// It returns the bindings that were claimed.
+func reserveSpecificStateStorePorts(
+	ctx context.Context, bindings []ports.Binding, probe func() error, updateIfExisting bool, log logr.Logger,
+) (*stateStorePortAllocationConfig, []ports.Binding, bool, error) {
 	config, shouldFallback, configErr := getStateStorePortAllocationConfig(log)
 	if configErr != nil {
-		return nil, shouldFallback, configErr
+		return nil, nil, shouldFallback, configErr
 	}
 	shouldFallback = config.mode == portAllocatorModeStateStoreWithFallback
 
@@ -176,28 +197,48 @@ func reserveSpecificStateStorePort(
 	defer cancel()
 
 	if lockErr := stateStorePortReservationLock.Lock(reservationCtx); lockErr != nil {
-		return nil, shouldFallback, lockErr
+		return nil, nil, shouldFallback, lockErr
 	}
 	defer stateStorePortReservationLock.Unlock()
 
-	if checkErr := checkPortCurrentlyBindable(commonapi.PortProtocol(binding.Protocol), probeAddresses, binding.Port); checkErr != nil {
-		return nil, false, checkErr
+	if probe != nil {
+		if checkErr := probe(); checkErr != nil {
+			return nil, nil, false, checkErr
+		}
 	}
-	if IsEphemeralPort(binding.Port) && !config.allowEphemeralOverlap {
-		return nil, false, nil
+	claimed := std_slices.DeleteFunc(std_slices.Clone(bindings), func(binding ports.Binding) bool {
+		return IsEphemeralPort(binding.Port) && !config.allowEphemeralOverlap
+	})
+	if len(claimed) == 0 {
+		return nil, nil, false, nil
 	}
 
-	request := stateStorePortReservationRequest(binding, config.owner)
-	_, reserveErr := config.store.CreateOrUpdatePortReservation(reservationCtx, request)
-	if reserveErr != nil {
-		if errors.Is(reserveErr, statestore.ErrPortReservationHeld) {
-			return nil, false, fmt.Errorf("could not reserve %s/%s/%d: %w", binding.Protocol, binding.IP, binding.Port, reserveErr)
-		}
-		return nil, shouldFallback, reserveErr
+	requests := make([]statestore.PortReservationRequest, 0, len(claimed))
+	for _, binding := range claimed {
+		requests = append(requests, stateStorePortReservationRequest(binding, config.owner))
 	}
-	candidates := config.getPortAllocationScan(commonapi.PortProtocol(binding.Protocol), binding.IP)
-	candidates.reservedPorts[binding.Port] = struct{}{}
-	return config, false, nil
+	reserve := config.store.CreatePortReservations
+	if updateIfExisting {
+		reserve = config.store.CreateOrUpdatePortReservations
+	}
+	if reserveErr := reserve(reservationCtx, requests); reserveErr != nil {
+		if errors.Is(reserveErr, statestore.ErrPortReservationHeld) {
+			return nil, nil, false, fmt.Errorf("could not reserve %s: %w", formatPortBindings(claimed), reserveErr)
+		}
+		return nil, nil, shouldFallback, reserveErr
+	}
+	for _, binding := range claimed {
+		config.getPortAllocationScan(commonapi.PortProtocol(binding.Protocol), binding.IP).reservedPorts[binding.Port] = struct{}{}
+	}
+	return config, claimed, false, nil
+}
+
+func formatPortBindings(bindings []ports.Binding) string {
+	formatted := make([]string, 0, len(bindings))
+	for _, binding := range bindings {
+		formatted = append(formatted, fmt.Sprintf("%s/%s/%d", binding.Protocol, binding.IP, binding.Port))
+	}
+	return strings.Join(formatted, ", ")
 }
 
 func (config *stateStorePortAllocationConfig) getPortAllocationScan(protocol commonapi.PortProtocol, ip netip.Addr) *stateStorePortAllocationScan {

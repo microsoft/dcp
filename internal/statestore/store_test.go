@@ -1512,31 +1512,46 @@ func TestPortReservationSpecificAddressBlocksAllIPv4Interfaces(t *testing.T) {
 	require.ErrorIs(t, blockedErr, ErrPortReservationHeld)
 }
 
-func TestCreateOrUpdatePortReservationSameOwnerSpecificAddressBlocksAllIPv4Interfaces(t *testing.T) {
+// Verifies that CreateOrUpdatePortReservation keeps the requesting owner's overlapping reservations for different IPs
+// as separate rows that release independently, while another owner remains blocked by each of them.
+func TestCreateOrUpdatePortReservationAcceptsSameOwnerOverlaps(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := testutil.GetTestContext(t, stateStoreTestTimeout)
 	defer cancel()
 	storePath := filepath.Join(t.TempDir(), "state.sqlite3")
-	store := openTestStore(t, ctx, storePath)
-	owner, ownerErr := testResourceLeaseOwner(t, 0)
-	require.NoError(t, ownerErr)
+	store1 := openTestStore(t, ctx, storePath)
+	store2 := openTestStore(t, ctx, storePath)
+	owner1, owner1Err := testResourceLeaseOwner(t, 0)
+	require.NoError(t, owner1Err)
+	owner2, owner2Err := testResourceLeaseOwner(t, time.Second)
+	require.NoError(t, owner2Err)
 
-	_, reserveErr := store.CreateOrUpdatePortReservation(ctx, PortReservationRequest{
-		Binding:      testPortBinding("tcp", "127.0.0.1", 26012),
-		OwnerProcess: owner,
+	for _, address := range []string{"127.0.0.1", "0.0.0.0", "::"} {
+		_, reserveErr := store1.CreateOrUpdatePortReservation(ctx, PortReservationRequest{
+			Binding: testPortBinding("tcp", address, 26012), OwnerProcess: owner1,
+		})
+		require.NoError(t, reserveErr, address)
+	}
+
+	require.NoError(t, store1.ReleasePort(ctx, PortReservationRequest{
+		Binding: testPortBinding("tcp", "0.0.0.0", 26012), OwnerProcess: owner1,
+	}))
+	require.NoError(t, store1.ReleasePort(ctx, PortReservationRequest{
+		Binding: testPortBinding("tcp", "::", 26012), OwnerProcess: owner1,
+	}))
+	_, blockedErr := store2.CreatePortReservation(ctx, PortReservationRequest{
+		Binding: testPortBinding("tcp", "127.0.0.1", 26012), OwnerProcess: owner2,
 	})
-	require.NoError(t, reserveErr)
-
-	_, blockedErr := store.CreateOrUpdatePortReservation(ctx, PortReservationRequest{
-		Binding:      testPortBinding("tcp", "0.0.0.0", 26012),
-		OwnerProcess: owner,
+	require.ErrorIs(t, blockedErr, ErrPortReservationHeld, "the remaining same-owner reservation is still held")
+	_, otherAddressErr := store2.CreatePortReservation(ctx, PortReservationRequest{
+		Binding: testPortBinding("tcp", "127.0.0.2", 26012), OwnerProcess: owner2,
 	})
-
-	require.ErrorIs(t, blockedErr, ErrPortReservationHeld)
+	require.NoError(t, otherAddressErr, "released wildcard reservations no longer block other addresses")
 }
 
-func TestCreateOrUpdatePortReservationSameOwnerAllIPv4InterfacesBlocksSpecificAddress(t *testing.T) {
+// Verifies that CreatePortReservation rejects identical and overlapping reservations already held by the requesting owner.
+func TestCreatePortReservationRejectsSameOwnerOverlaps(t *testing.T) {
 	t.Parallel()
 
 	ctx, cancel := testutil.GetTestContext(t, stateStoreTestTimeout)
@@ -1547,17 +1562,101 @@ func TestCreateOrUpdatePortReservationSameOwnerAllIPv4InterfacesBlocksSpecificAd
 	require.NoError(t, ownerErr)
 
 	_, reserveErr := store.CreateOrUpdatePortReservation(ctx, PortReservationRequest{
-		Binding:      testPortBinding("tcp", "0.0.0.0", 26013),
-		OwnerProcess: owner,
+		Binding: testPortBinding("tcp", "0.0.0.0", 26013), OwnerProcess: owner,
 	})
 	require.NoError(t, reserveErr)
 
-	_, blockedErr := store.CreateOrUpdatePortReservation(ctx, PortReservationRequest{
-		Binding:      testPortBinding("tcp", "127.0.0.1", 26013),
-		OwnerProcess: owner,
-	})
+	for _, address := range []string{"0.0.0.0", "127.0.0.1"} {
+		_, blockedErr := store.CreatePortReservation(ctx, PortReservationRequest{
+			Binding: testPortBinding("tcp", address, 26013), OwnerProcess: owner,
+		})
+		require.ErrorIs(t, blockedErr, ErrPortReservationHeld, address)
+	}
+}
 
+// Verifies that CreatePortReservations and CreateOrUpdatePortReservations commit all requested reservations together,
+// and leave none behind when any request conflicts.
+func TestCreatePortReservationsIsAllOrNothing(t *testing.T) {
+	t.Parallel()
+
+	for _, updateIfExisting := range []bool{false, true} {
+		t.Run(fmt.Sprintf("updateIfExisting=%t", updateIfExisting), func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := testutil.GetTestContext(t, stateStoreTestTimeout)
+			defer cancel()
+			storePath := filepath.Join(t.TempDir(), "state.sqlite3")
+			holderStore := openTestStore(t, ctx, storePath)
+			requesterStore := openTestStore(t, ctx, storePath)
+			holder, holderErr := testResourceLeaseOwner(t, 0)
+			require.NoError(t, holderErr)
+			requester, requesterErr := testResourceLeaseOwner(t, time.Second)
+			require.NoError(t, requesterErr)
+			reserve := requesterStore.CreatePortReservations
+			if updateIfExisting {
+				reserve = requesterStore.CreateOrUpdatePortReservations
+			}
+			countReservations := func(port int32) int {
+				var count int
+				require.NoError(t, holderStore.db.Load().QueryRowContext(ctx,
+					"SELECT COUNT(*) FROM port_allocations WHERE port = ?", port).Scan(&count))
+				return count
+			}
+
+			_, heldErr := holderStore.CreatePortReservation(ctx, PortReservationRequest{
+				Binding: testPortBinding("tcp", "::1", 26014), OwnerProcess: holder,
+			})
+			require.NoError(t, heldErr)
+			blockedErr := reserve(ctx, []PortReservationRequest{
+				{Binding: testPortBinding("tcp", "127.0.0.1", 26014), OwnerProcess: requester},
+				{Binding: testPortBinding("tcp", "::1", 26014), OwnerProcess: requester},
+			})
+			require.ErrorIs(t, blockedErr, ErrPortReservationHeld)
+			require.Equal(t, 1, countReservations(26014), "the conflicting batch must not leave its first reservation behind")
+
+			require.NoError(t, reserve(ctx, []PortReservationRequest{
+				{Binding: testPortBinding("tcp", "127.0.0.1", 26015), OwnerProcess: requester},
+				{Binding: testPortBinding("tcp", "::1", 26015), OwnerProcess: requester},
+			}))
+			require.Equal(t, 2, countReservations(26015))
+		})
+	}
+}
+
+// Verifies that CreatePortReservations accepts overlapping requests within one batch, including a repeated request,
+// while an overlapping reservation the requesting owner made before the batch still blocks the whole batch.
+func TestCreatePortReservationsAcceptsOverlapsWithinBatch(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := testutil.GetTestContext(t, stateStoreTestTimeout)
+	defer cancel()
+	storePath := filepath.Join(t.TempDir(), "state.sqlite3")
+	store := openTestStore(t, ctx, storePath)
+	owner, ownerErr := testResourceLeaseOwner(t, 0)
+	require.NoError(t, ownerErr)
+	countReservations := func(port int32) int {
+		var count int
+		require.NoError(t, store.db.Load().QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM port_allocations WHERE port = ?", port).Scan(&count))
+		return count
+	}
+
+	require.NoError(t, store.CreatePortReservations(ctx, []PortReservationRequest{
+		{Binding: testPortBinding("tcp", "0.0.0.0", 26016), OwnerProcess: owner},
+		{Binding: testPortBinding("tcp", "::", 26016), OwnerProcess: owner},
+		{Binding: testPortBinding("tcp", "0.0.0.0", 26016), OwnerProcess: owner},
+	}))
+	require.Equal(t, 2, countReservations(26016))
+
+	_, existingErr := store.CreatePortReservation(ctx, PortReservationRequest{
+		Binding: testPortBinding("tcp", "127.0.0.1", 26017), OwnerProcess: owner,
+	})
+	require.NoError(t, existingErr)
+	blockedErr := store.CreatePortReservations(ctx, []PortReservationRequest{
+		{Binding: testPortBinding("tcp", "0.0.0.0", 26017), OwnerProcess: owner},
+		{Binding: testPortBinding("tcp", "::", 26017), OwnerProcess: owner},
+	})
 	require.ErrorIs(t, blockedErr, ErrPortReservationHeld)
+	require.Equal(t, 1, countReservations(26017), "the blocked batch must not leave any reservation behind")
 }
 
 func TestPortReservationAllIPv6InterfacesBlocksSpecificAddress(t *testing.T) {

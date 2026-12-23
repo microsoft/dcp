@@ -214,7 +214,8 @@ func checkProjectNamespace(ctx context.Context, reader ctrl_client.Reader, resou
 
 // prepareProjectValues allocates ports and evaluates launch values once. checkPorts may reject prepared ports
 // with an error wrapping errLogicalValuePreparationFailed; the evaluated values are returned for kind-specific processing.
-// Fixed host ports are claimed only for process launches; container ports are bound inside the container.
+// Fixed ports are claimed only for process launches; container ports are bound inside the container, and
+// published host ports are claimed by the PhysicalContainer controller.
 func prepareProjectValues(
 	ctx context.Context, apiClient ctrl_client.Client, reader ctrl_client.Reader, resource apiv2.ProjectObject, data *projectData,
 	requests []logicalPortRequest, arguments []string, environment []commonapi.EnvVar, processLaunch bool,

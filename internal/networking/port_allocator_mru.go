@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"path/filepath"
 	std_slices "slices"
 	"time"
@@ -24,12 +25,14 @@ import (
 // ephemeralPortProbeAttempts bounds retries when an OS-selected port is occupied on another probe address.
 const ephemeralPortProbeAttempts = 5
 
+// allocateRandomEphemeralPortWithMruFile allocates a port bindable on every IP and records it in the MRU file for ips[0].
 func allocateRandomEphemeralPortWithMruFile(
-	ctx context.Context, protocol commonapi.PortProtocol, address string, probeAddresses []string, log logr.Logger,
+	ctx context.Context, protocol commonapi.PortProtocol, ips []netip.Addr, log logr.Logger,
 ) (int32, error) {
 	if callerErr := ctx.Err(); callerErr != nil {
 		return 0, callerErr
 	}
+	address := addrToAddressString(ips[0])
 	portFileLock.Lock()
 	portFileErr := ensurePackageMruPortFile(log)
 	portFileLock.Unlock()
@@ -42,7 +45,7 @@ func allocateRandomEphemeralPortWithMruFile(
 		if packageMruPortFile.params.failOnPortFileError {
 			return 0, err
 		} else {
-			return getRandomBindableEphemeralPort(protocol, address, probeAddresses)
+			return getRandomBindableEphemeralPort(protocol, ips)
 		}
 	}
 
@@ -76,7 +79,7 @@ func allocateRandomEphemeralPortWithMruFile(
 		}()
 
 		for i := 0; i < packageMruPortFile.params.portAllocationsPerRound; i++ {
-			port, portErr := getRandomBindableEphemeralPort(protocol, address, probeAddresses)
+			port, portErr := getRandomBindableEphemeralPort(protocol, ips)
 			if portErr != nil {
 				return false, portErr
 			}
@@ -114,8 +117,9 @@ func allocateRandomEphemeralPortWithMruFile(
 	}
 }
 
+// checkPortAvailableWithMruFile checks that port is bindable on every IP and not recorded for ips[0] by another DCP instance.
 func checkPortAvailableWithMruFile(
-	ctx context.Context, protocol commonapi.PortProtocol, address string, probeAddresses []string, port int32, log logr.Logger,
+	ctx context.Context, protocol commonapi.PortProtocol, ips []netip.Addr, port int32, log logr.Logger,
 ) error {
 	portFileLock.Lock()
 	defer portFileLock.Unlock()
@@ -126,7 +130,7 @@ func checkPortAvailableWithMruFile(
 			return err
 		} else {
 			// Do best-effort check without considering the most recently used ports
-			return checkPortCurrentlyBindable(protocol, probeAddresses, port)
+			return checkPortCurrentlyBindable(protocol, ips, port)
 		}
 	}
 
@@ -151,16 +155,16 @@ func checkPortAvailableWithMruFile(
 		log.Error(unlockErr, "Could not unlock the most recently used ports file") // Should never happen
 	}
 
-	desired := AddressAndPort(address, port)
+	desired := AddressAndPort(addrToAddressString(ips[0]), port)
 	i, found := std_slices.BinarySearchFunc(usedPorts, desired, matchAddressAndPort)
 	if found && usedPorts[i].Instance != programInstanceID {
 		return fmt.Errorf("port %d is already in use by another process", port)
 	} else {
-		return checkPortCurrentlyBindable(protocol, probeAddresses, port)
+		return checkPortCurrentlyBindable(protocol, ips, port)
 	}
 }
 
-func releaseSpecificPortWithMruFile(ctx context.Context, address string, port int32, log logr.Logger) error {
+func releaseSpecificPortWithMruFile(ctx context.Context, ip netip.Addr, port int32, log logr.Logger) error {
 	portFileLock.Lock()
 	defer portFileLock.Unlock()
 
@@ -190,7 +194,7 @@ func releaseSpecificPortWithMruFile(ctx context.Context, address string, port in
 		return bestEffortRelease(usedPortsErr)
 	}
 
-	desired := AddressAndPort(address, port)
+	desired := AddressAndPort(addrToAddressString(ip), port)
 	filteredPorts := usedPorts[:0]
 	released := false
 	for _, usedPort := range usedPorts {
@@ -218,53 +222,25 @@ func releaseSpecificPortWithMruFile(ctx context.Context, address string, port in
 	return nil
 }
 
-// checkPortCurrentlyBindable verifies that port can currently be bound on every address.
-func checkPortCurrentlyBindable(protocol commonapi.PortProtocol, addresses []string, port int32) error {
-	for _, address := range addresses {
-		if bindErr := checkPortCurrentlyBindableOnAddress(protocol, address, port); bindErr != nil {
+// checkPortCurrentlyBindable verifies that port can currently be bound on every IP.
+func checkPortCurrentlyBindable(protocol commonapi.PortProtocol, ips []netip.Addr, port int32) error {
+	for _, ip := range ips {
+		if _, bindErr := bindAndClose(protocol, netip.AddrPortFrom(ip, uint16(port))); bindErr != nil {
 			return bindErr
 		}
 	}
 	return nil
 }
 
-func checkPortCurrentlyBindableOnAddress(protocol commonapi.PortProtocol, address string, port int32) error {
-	if protocol == commonapi.PortProtocolUDP {
-		udpaddr, err := net.ResolveUDPAddr("udp", AddressAndPort(address, port))
-		if err != nil {
-			return err
-		}
-
-		if listener, listenErr := net.ListenUDP("udp", udpaddr); listenErr != nil {
-			return listenErr
-		} else {
-			listener.Close()
-			return nil
-		}
-	} else {
-		tcpaddr, err := net.ResolveTCPAddr("tcp", AddressAndPort(address, port))
-		if err != nil {
-			return err
-		}
-
-		if listener, listenErr := net.ListenTCP("tcp", tcpaddr); listenErr != nil {
-			return listenErr
-		} else {
-			listener.Close()
-			return nil
-		}
-	}
-}
-
-// getRandomBindableEphemeralPort returns an OS-selected port on address that is also bindable on every probe address.
-func getRandomBindableEphemeralPort(protocol commonapi.PortProtocol, address string, probeAddresses []string) (int32, error) {
+// getRandomBindableEphemeralPort returns an OS-selected port on ips[0] that is bindable on every IP.
+func getRandomBindableEphemeralPort(protocol commonapi.PortProtocol, ips []netip.Addr) (int32, error) {
 	var probeErr error
 	for attempt := 0; attempt < ephemeralPortProbeAttempts; attempt++ {
-		port, portErr := getRandomEphemeralPort(protocol, address)
+		port, portErr := bindAndClose(protocol, netip.AddrPortFrom(ips[0], 0))
 		if portErr != nil {
 			return 0, portErr
 		}
-		probeErr = checkPortCurrentlyBindable(protocol, probeAddresses, port)
+		probeErr = checkPortCurrentlyBindable(protocol, ips, port)
 		if probeErr == nil {
 			return port, nil
 		}
@@ -272,34 +248,24 @@ func getRandomBindableEphemeralPort(protocol commonapi.PortProtocol, address str
 	return 0, fmt.Errorf("could not find an ephemeral port bindable on all requested addresses: %w", probeErr)
 }
 
-func getRandomEphemeralPort(protocol commonapi.PortProtocol, address string) (int32, error) {
+// bindAndClose binds a listener to addrPort and returns its bound port; port zero selects an OS-assigned port.
+func bindAndClose(protocol commonapi.PortProtocol, addrPort netip.AddrPort) (int32, error) {
 	if protocol == commonapi.PortProtocolUDP {
-		udpaddr, err := net.ResolveUDPAddr("udp", AddressAndPort(address, 0))
-		if err != nil {
-			return 0, err
-		}
-
-		if listener, listenErr := net.ListenUDP("udp", udpaddr); listenErr != nil {
+		listener, listenErr := net.ListenUDP("udp", net.UDPAddrFromAddrPort(addrPort))
+		if listenErr != nil {
 			return 0, listenErr
-		} else {
-			port := int32(listener.LocalAddr().(*net.UDPAddr).Port)
-			listener.Close()
-			return port, nil
 		}
-	} else {
-		tcpaddr, err := net.ResolveTCPAddr("tcp", AddressAndPort(address, 0))
-		if err != nil {
-			return 0, err
-		}
-
-		if listener, listenErr := net.ListenTCP("tcp", tcpaddr); listenErr != nil {
-			return 0, listenErr
-		} else {
-			port := int32(listener.Addr().(*net.TCPAddr).Port)
-			listener.Close()
-			return port, nil
-		}
+		port := int32(listener.LocalAddr().(*net.UDPAddr).Port)
+		_ = listener.Close()
+		return port, nil
 	}
+	listener, listenErr := net.ListenTCP("tcp", net.TCPAddrFromAddrPort(addrPort))
+	if listenErr != nil {
+		return 0, listenErr
+	}
+	port := int32(listener.Addr().(*net.TCPAddr).Port)
+	_ = listener.Close()
+	return port, nil
 }
 
 // Used by tests, makes the use of the most recently used ports file mandatory.

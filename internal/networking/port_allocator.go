@@ -8,6 +8,7 @@ package networking
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	std_slices "slices"
 
 	"github.com/go-logr/logr"
@@ -19,16 +20,12 @@ import (
 // Even if this method is called twice in a row, it should not return the same port.
 func GetFreePort(ctx context.Context, protocol commonapi.PortProtocol, address string, log logr.Logger) (int32, error) {
 	protocol = NormalizePortProtocol(protocol)
-	normalizedAddress, addressErr := NormalizePortAllocationAddress(address)
-	if addressErr != nil {
-		return 0, addressErr
-	}
-	probeAddresses, probeErr := portProbeAddresses(address, normalizedAddress)
-	if probeErr != nil {
-		return 0, probeErr
+	ips, ipsErr := PortReservationIPs(address)
+	if ipsErr != nil {
+		return 0, ipsErr
 	}
 
-	stateStorePort, _, shouldFallback, stateStoreErr := allocatePortFromStateStoreRange(ctx, protocol, normalizedAddress, probeAddresses, log)
+	stateStorePort, _, shouldFallback, stateStoreErr := allocatePortFromStateStoreRange(ctx, protocol, ips, log)
 	if stateStoreErr == nil {
 		return stateStorePort, nil
 	}
@@ -36,21 +33,17 @@ func GetFreePort(ctx context.Context, protocol commonapi.PortProtocol, address s
 		return 0, stateStoreErr
 	}
 	log.V(1).Info("Warning: state store port allocation failed, falling back to MRU port allocation", "Error", stateStoreErr.Error())
-	return allocateRandomEphemeralPortWithMruFile(ctx, protocol, normalizedAddress, probeAddresses, log)
+	return allocateRandomEphemeralPortWithMruFile(ctx, protocol, ips, log)
 }
 
 func CheckPortAvailable(ctx context.Context, protocol commonapi.PortProtocol, address string, port int32, log logr.Logger) error {
 	protocol = NormalizePortProtocol(protocol)
-	normalizedAddress, addressErr := NormalizePortAllocationAddress(address)
-	if addressErr != nil {
-		return addressErr
-	}
-	probeAddresses, probeErr := portProbeAddresses(address, normalizedAddress)
-	if probeErr != nil {
-		return probeErr
+	ips, ipsErr := PortReservationIPs(address)
+	if ipsErr != nil {
+		return ipsErr
 	}
 
-	_, shouldFallback, stateStoreErr := checkPortAvailableWithStateStore(ctx, protocol, normalizedAddress, probeAddresses, port, log)
+	_, _, shouldFallback, stateStoreErr := checkPortAvailableWithStateStore(ctx, protocol, ips, port, log)
 	if stateStoreErr == nil {
 		return nil
 	}
@@ -58,25 +51,39 @@ func CheckPortAvailable(ctx context.Context, protocol commonapi.PortProtocol, ad
 		return stateStoreErr
 	}
 	log.V(1).Info("Warning: state store port availability check failed, falling back to MRU port availability check", "Error", stateStoreErr.Error())
-	return checkPortAvailableWithMruFile(ctx, protocol, normalizedAddress, probeAddresses, port, log)
+	return checkPortAvailableWithMruFile(ctx, protocol, ips, port, log)
 }
 
-// portProbeAddresses returns every address that must be bindable for a requested allocation address.
-// Localhost requests must be free on all loopback addresses because listeners commonly bind each of them.
-func portProbeAddresses(requestedAddress string, normalizedAddress string) ([]string, error) {
-	if requestedAddress != "" && requestedAddress != Localhost {
-		return []string{normalizedAddress}, nil
+// PortReservationIPs returns the IPs that a listener bound to address must be able to bind, and on which its port is claimed.
+// Localhost and an omitted address resolve to every loopback IP that localhost resolves to, because listeners commonly
+// bind each of them; other addresses resolve to their single normalized IP. The preferred IP comes first: it selects
+// the allocator's scan state and is the only address the MRU backend records.
+func PortReservationIPs(address string) ([]netip.Addr, error) {
+	normalizedAddress, normalizeErr := NormalizePortAllocationAddress(address)
+	if normalizeErr != nil {
+		return nil, normalizeErr
 	}
+	preferredIP, parseErr := netip.ParseAddr(ToStandaloneAddress(normalizedAddress))
+	if parseErr != nil {
+		return nil, fmt.Errorf("could not parse port allocation IP '%s': %w", normalizedAddress, parseErr)
+	}
+	ips := []netip.Addr{preferredIP.Unmap()}
+	if address != "" && address != Localhost {
+		return ips, nil
+	}
+
 	loopbackIps, lookupErr := LookupIP(Localhost)
 	if lookupErr != nil {
-		return nil, fmt.Errorf("could not resolve localhost addresses for port probing: %w", lookupErr)
+		return nil, fmt.Errorf("could not resolve localhost addresses for port allocation: %w", lookupErr)
 	}
-	probeAddresses := []string{normalizedAddress}
-	for _, ip := range loopbackIps {
-		address := IpToString(ip)
-		if !std_slices.Contains(probeAddresses, address) {
-			probeAddresses = append(probeAddresses, address)
+	for _, loopbackIP := range loopbackIps {
+		ip, valid := addrFromNetIP(loopbackIP)
+		if !valid {
+			return nil, fmt.Errorf("could not parse localhost IP address: %s", loopbackIP.String())
+		}
+		if ip = ip.Unmap(); !std_slices.Contains(ips, ip) {
+			ips = append(ips, ip)
 		}
 	}
-	return probeAddresses, nil
+	return ips, nil
 }

@@ -129,6 +129,7 @@ func runControllers(log logr.Logger) func(cmd *cobra.Command, _ []string) error 
 			return fmt.Errorf("failed to initialize state store: %w", stateStoreErr)
 		}
 		defer func() {
+			networking.ConfigureStateStorePortAllocator(nil, process.ProcessHandle{})
 			if stateStoreCloseErr := stateStore.Close(); stateStoreCloseErr != nil {
 				log.Error(stateStoreCloseErr, "Failed to close state store")
 			}

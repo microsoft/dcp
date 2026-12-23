@@ -8,7 +8,7 @@ package networking
 import (
 	"context"
 	"fmt"
-	"net/netip"
+	std_slices "slices"
 
 	"github.com/go-logr/logr"
 
@@ -36,58 +36,60 @@ var portReservations = struct {
 	owners:           make(map[portReservationKey]map[*PortReservationSet]struct{}),
 }
 
-// GetFreePort allocates a port and retains its exact binding and allocation backend for release.
+// GetFreePort allocates a port and retains its exact bindings and allocation backend for release.
+// Localhost and an omitted address are claimed on every loopback IP, together or not at all.
 func (reservations *PortReservationSet) GetFreePort(
 	ctx context.Context, protocol commonapi.PortProtocol, address string, log logr.Logger,
 ) (int32, error) {
 	protocol = NormalizePortProtocol(protocol)
-	normalizedAddress, addressErr := NormalizePortAllocationAddress(address)
-	if addressErr != nil {
-		return 0, addressErr
-	}
-	ip, parseErr := netip.ParseAddr(ToStandaloneAddress(normalizedAddress))
-	if parseErr != nil {
-		return 0, parseErr
-	}
-	probeAddresses, probeErr := portProbeAddresses(address, normalizedAddress)
-	if probeErr != nil {
-		return 0, probeErr
+	ips, ipsErr := PortReservationIPs(address)
+	if ipsErr != nil {
+		return 0, ipsErr
 	}
 	if lockErr := portReservations.Lock(ctx); lockErr != nil {
 		return 0, lockErr
 	}
 	defer portReservations.Unlock()
-	port, config, fallback, allocationErr := allocatePortFromStateStoreRange(ctx, protocol, normalizedAddress, probeAddresses, log)
+	port, config, fallback, allocationErr := allocatePortFromStateStoreRange(ctx, protocol, ips, log)
 	if allocationErr != nil && fallback {
 		log.V(1).Info("State store port allocation unavailable, using MRU allocation", "Error", allocationErr)
-		port, allocationErr = allocateRandomEphemeralPortWithMruFile(ctx, protocol, normalizedAddress, probeAddresses, log)
+		port, allocationErr = allocateRandomEphemeralPortWithMruFile(ctx, protocol, ips, log)
 	}
 	if allocationErr != nil {
 		return 0, allocationErr
 	}
-	reservations.retain(portReservationKey{
-		binding: ports.Binding{Protocol: string(protocol), IP: ip.Unmap(), Port: port}, config: config,
-	})
+	if config == nil {
+		// The MRU backend records the preferred IP only.
+		reservations.retain(portReservationKey{binding: ports.Binding{Protocol: string(protocol), IP: ips[0], Port: port}})
+		return port, nil
+	}
+	for _, ip := range ips {
+		reservations.retain(portReservationKey{binding: ports.Binding{Protocol: string(protocol), IP: ip, Port: port}, config: config})
+	}
 	return port, nil
 }
 
-// Reserve retains a declared binding without requiring it to be currently bindable.
-func (reservations *PortReservationSet) Reserve(ctx context.Context, binding ports.Binding, log logr.Logger) error {
-	binding.IP = binding.IP.Unmap()
-	binding.Protocol = string(NormalizePortProtocol(commonapi.PortProtocol(binding.Protocol)))
-	if !binding.IP.IsValid() || !IsValidPort(int(binding.Port)) {
-		return fmt.Errorf("invalid port reservation binding: %s/%s/%d", binding.Protocol, binding.IP, binding.Port)
+// Reserve retains declared bindings without requiring them to be currently bindable, claiming all of them or none.
+// Declared claims conflict only with other DCP processes' claims; this process's overlapping claims are accepted.
+func (reservations *PortReservationSet) Reserve(ctx context.Context, log logr.Logger, bindings ...ports.Binding) error {
+	normalized := make([]ports.Binding, 0, len(bindings))
+	for _, binding := range bindings {
+		binding.IP = binding.IP.Unmap()
+		binding.Protocol = string(NormalizePortProtocol(commonapi.PortProtocol(binding.Protocol)))
+		if !binding.IP.IsValid() || !IsValidPort(int(binding.Port)) {
+			return fmt.Errorf("invalid port reservation binding: %s/%s/%d", binding.Protocol, binding.IP, binding.Port)
+		}
+		normalized = append(normalized, binding)
 	}
 	if lockErr := portReservations.Lock(ctx); lockErr != nil {
 		return lockErr
 	}
 	defer portReservations.Unlock()
-	for retained := range reservations.bindings {
-		if retained.binding == binding {
-			return nil
-		}
+	pending := std_slices.DeleteFunc(normalized, reservations.retains)
+	if len(pending) == 0 {
+		return nil
 	}
-	config, fallback, reserveErr := reserveSpecificStateStorePort(ctx, binding, nil, log)
+	config, claimed, fallback, reserveErr := reserveSpecificStateStorePorts(ctx, pending, nil, true, log)
 	if reserveErr != nil {
 		if !fallback {
 			return reserveErr
@@ -95,45 +97,36 @@ func (reservations *PortReservationSet) Reserve(ctx context.Context, binding por
 		log.V(1).Info("State store port reservation unavailable, retaining legacy allocation behavior", "Error", reserveErr)
 		return nil // Declared ports do not create MRU records.
 	}
-	if config != nil {
+	for _, binding := range claimed {
 		reservations.retain(portReservationKey{binding: binding, config: config})
 	}
 	return nil
 }
 
-// CheckPortAvailable checks bindability and retains the binding if available.
+// CheckPortAvailable checks bindability and retains the port on every IP of address if available.
+// Like allocation, it fails when any active claim overlaps, including claims made by this process.
 func (reservations *PortReservationSet) CheckPortAvailable(
 	ctx context.Context, protocol commonapi.PortProtocol, address string, port int32, log logr.Logger,
 ) error {
 	protocol = NormalizePortProtocol(protocol)
-	normalizedAddress, addressErr := NormalizePortAllocationAddress(address)
-	if addressErr != nil {
-		return addressErr
-	}
-	ip, parseErr := netip.ParseAddr(ToStandaloneAddress(normalizedAddress))
-	if parseErr != nil {
-		return parseErr
-	}
-	probeAddresses, probeErr := portProbeAddresses(address, normalizedAddress)
-	if probeErr != nil {
-		return probeErr
+	ips, ipsErr := PortReservationIPs(address)
+	if ipsErr != nil {
+		return ipsErr
 	}
 	if lockErr := portReservations.Lock(ctx); lockErr != nil {
 		return lockErr
 	}
 	defer portReservations.Unlock()
-	config, fallback, checkErr := checkPortAvailableWithStateStore(ctx, protocol, normalizedAddress, probeAddresses, port, log)
+	config, claimed, fallback, checkErr := checkPortAvailableWithStateStore(ctx, protocol, ips, port, log)
 	if checkErr != nil {
 		if !fallback {
 			return checkErr
 		}
 		log.V(1).Info("State store port check unavailable, using MRU availability check", "Error", checkErr)
-		return checkPortAvailableWithMruFile(ctx, protocol, normalizedAddress, probeAddresses, port, log)
+		return checkPortAvailableWithMruFile(ctx, protocol, ips, port, log)
 	}
-	if config != nil {
-		reservations.retain(portReservationKey{
-			binding: ports.Binding{Protocol: string(protocol), IP: ip.Unmap(), Port: port}, config: config,
-		})
+	for _, binding := range claimed {
+		reservations.retain(portReservationKey{binding: binding, config: config})
 	}
 	return nil
 }
@@ -157,7 +150,7 @@ func (reservations *PortReservationSet) Release(ctx context.Context, log logr.Lo
 			delete(portReservations.owners, key)
 			var releaseErr error
 			if key.config == nil {
-				releaseErr = releaseSpecificPortWithMruFile(ctx, addrToAddressString(key.binding.IP), key.binding.Port, log)
+				releaseErr = releaseSpecificPortWithMruFile(ctx, key.binding.IP, key.binding.Port, log)
 			} else {
 				releaseCtx, cancel := context.WithTimeout(ctx, key.config.allocationTimeout)
 				releaseErr = stateStorePortReservationLock.Lock(releaseCtx)
@@ -179,6 +172,16 @@ func (reservations *PortReservationSet) Release(ctx context.Context, log logr.Lo
 		}
 	}
 	reservations.bindings = nil
+}
+
+// retains reports whether this set holds binding with any backend. Callers hold the portReservations lock.
+func (reservations *PortReservationSet) retains(binding ports.Binding) bool {
+	for retained := range reservations.bindings {
+		if retained.binding == binding {
+			return true
+		}
+	}
+	return false
 }
 
 func (reservations *PortReservationSet) retain(key portReservationKey) {

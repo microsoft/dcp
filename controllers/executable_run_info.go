@@ -106,6 +106,9 @@ type ExecutableRunInfo struct {
 
 	// Results of Executable startup attempts
 	startResults []*ExecutableStartResult
+
+	// Earliest time to retry claiming fixed producer ports that another DCP instance holds.
+	portReservationRetryAfter time.Time
 }
 
 func NewRunInfo(exe *apiv1.Executable) *ExecutableRunInfo {
@@ -239,6 +242,11 @@ func (ri *ExecutableRunInfo) UpdateFrom(other *ExecutableRunInfo) bool {
 		updated = true
 	}
 
+	if other.portReservationRetryAfter.After(ri.portReservationRetryAfter) {
+		ri.portReservationRetryAfter = other.portReservationRetryAfter
+		updated = true
+	}
+
 	if len(other.startResults) >= len(ri.startResults) {
 		different := len(other.startResults) > len(ri.startResults) || slices.Any(ri.startResults, func(i int, v *ExecutableStartResult) bool {
 			return !v.Equal(other.startResults[i])
@@ -283,6 +291,7 @@ func (ri *ExecutableRunInfo) Clone() *ExecutableRunInfo {
 	retval.stopAttemptInitiated = ri.stopAttemptInitiated
 	retval.startupStage = ri.startupStage
 	retval.startResults = slices.Map[*ExecutableStartResult](ri.startResults, (*ExecutableStartResult).Clone)
+	retval.portReservationRetryAfter = ri.portReservationRetryAfter
 	return &retval
 }
 

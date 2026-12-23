@@ -218,17 +218,18 @@ func (orchestrator *containerCreationReservationObserver) CreateContainer(
 	return orchestrator.ContainerOrchestrator.CreateContainer(ctx, options)
 }
 
-// Verifies that Container reserves fixed host bindings before creation, defaults omitted HostIP
-// to wildcard, and keeps that binding when Endpoints expose a loopback client address.
+// Verifies that Container reserves fixed host bindings before creation, claims an omitted HostIP on IPv4 loopback
+// where container orchestrators publish it, and keeps the bind address when Endpoints expose a loopback client address.
 func TestContainerProducerPortReservationUsesBindAddress(t *testing.T) {
 	for _, testCase := range []struct {
-		name     string
-		hostIP   string
-		hostPort int32
+		name      string
+		hostIP    string
+		hostPort  int32
+		claimedIP string
 	}{
-		{"fixed-wildcard", networking.IPv4AllInterfaceAddress, 26102},
-		{"fixed-unspecified", "", 26102},
-		{"dynamic-wildcard", networking.IPv4AllInterfaceAddress, 0},
+		{"fixed-wildcard", networking.IPv4AllInterfaceAddress, 26102, networking.IPv4AllInterfaceAddress},
+		{"fixed-unspecified", "", 26102, networking.IPv4LocalhostDefaultAddress},
+		{"dynamic-wildcard", networking.IPv4AllInterfaceAddress, 0, networking.IPv4AllInterfaceAddress},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
@@ -269,7 +270,7 @@ func TestContainerProducerPortReservationUsesBindAddress(t *testing.T) {
 			require.Equal(t, networking.IPv4LocalhostDefaultAddress, endpoints.Items[0].Spec.Address)
 			waitPortReservationCount(t, ctx, db, 1)
 			requirePortReservationBinding(t, ctx, db, ports.Binding{Protocol: "TCP",
-				IP: netip.MustParseAddr(networking.IPv4AllInterfaceAddress), Port: ready.Status.EffectivePort})
+				IP: netip.MustParseAddr(testCase.claimedIP), Port: ready.Status.EffectivePort})
 			require.NoError(t, server.Client.Delete(ctx, container))
 			ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, container)
 			waitPortReservationCount(t, ctx, db, 0)
@@ -380,7 +381,7 @@ func TestContainerFixedPortReservationsReleasedBeforeCreation(t *testing.T) {
 			require.NoError(t, server.Client.Create(ctx, container))
 			waitPortReservationCount(t, ctx, db, 1)
 			requirePortReservationBinding(t, ctx, db, ports.Binding{
-				Protocol: "TCP", IP: netip.MustParseAddr("0.0.0.0"), Port: 26102})
+				Protocol: "TCP", IP: netip.MustParseAddr(networking.IPv4LocalhostDefaultAddress), Port: 26102})
 			if outcome == "creation-failure" {
 				service := &apiv1.Service{ObjectMeta: metav1.ObjectMeta{Name: "missing"},
 					Spec: apiv1.ServiceSpec{Address: "127.0.0.1", Port: 26103}}
@@ -420,6 +421,308 @@ func startForeignPortReservationOwner(t *testing.T) process.ProcessHandle {
 	handle, handleErr := process.ProcessHandleFromCmd(cmd)
 	require.NoError(t, handleErr)
 	return handle
+}
+
+// waitPortReservationOwnedBy waits until binding is claimed by owner.
+func waitPortReservationOwnedBy(t *testing.T, ctx context.Context, db *sql.DB, binding ports.Binding, owner process.ProcessHandle) {
+	t.Helper()
+	ipBytes := binding.IP.AsSlice()
+	require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, true, func(ctx context.Context) (bool, error) {
+		var count int
+		queryErr := db.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM port_allocations WHERE protocol = ? AND ip = ? AND port = ? AND owner_pid = ?",
+			binding.Protocol, ipBytes, binding.Port, owner.Pid).Scan(&count)
+		return count == 1, queryErr
+	}))
+}
+
+// Verifies that Container and Executable startup waits while another DCP instance holds a fixed port, keeping the
+// claims already made, and starts once that port is released instead of failing.
+func TestHeldFixedPortRetriesStartup(t *testing.T) {
+	for _, kind := range []string{"container", "executable"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+			defer cancel()
+			server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
+				ServiceController|ContainerController|ExecutableController, t.Name(), t.TempDir(),
+				TestEnvironmentOptions{ConfigurePortAllocator: true})
+			require.NoError(t, startupErr)
+			t.Setenv(networking.DCP_PORT_ALLOCATOR, "statestore")
+			db := reservationDatabase(t, environment)
+			foreignOwner := startForeignPortReservationOwner(t)
+			loopback := netip.MustParseAddr(networking.IPv4LocalhostDefaultAddress)
+			free := ports.Binding{Protocol: "TCP", IP: loopback, Port: 26106}
+			held := ports.Binding{Protocol: "TCP", IP: loopback, Port: 26107}
+			heldRequest := statestore.PortReservationRequest{Binding: held, OwnerProcess: foreignOwner}
+			_, claimErr := environment.StateStore.CreatePortReservation(ctx, heldRequest)
+			require.NoError(t, claimErr)
+
+			container := &apiv1.Container{ObjectMeta: metav1.ObjectMeta{Name: "held-port"},
+				Spec: apiv1.ContainerSpec{Image: "held-port-image", Ports: []apiv1.ContainerPort{
+					{ContainerPort: 8080, HostPort: free.Port}, {ContainerPort: 8081, HostPort: held.Port}}}}
+			executable := &apiv1.Executable{ObjectMeta: metav1.ObjectMeta{Name: "held-port",
+				Annotations: map[string]string{commonapi.ServiceProducerAnnotation: fmt.Sprintf(
+					`[{"serviceName":"first","address":"127.0.0.1","port":%d},{"serviceName":"second","address":"127.0.0.1","port":%d}]`,
+					free.Port, held.Port)}},
+				Spec: apiv1.ExecutableSpec{ExecutablePath: "held-port-producer"}}
+			if kind == "container" {
+				require.NoError(t, server.Client.Create(ctx, container))
+			} else {
+				for _, name := range []string{"first", "second"} {
+					require.NoError(t, server.Client.Create(ctx, &apiv1.Service{ObjectMeta: metav1.ObjectMeta{Name: name},
+						Spec: apiv1.ServiceSpec{AddressAllocationMode: apiv1.AddressAllocationModeProxyless}}))
+				}
+				require.NoError(t, server.Client.Create(ctx, executable))
+			}
+			// The free port is claimed by the same startup attempt, just before the held port is rejected.
+			waitPortReservationOwnedBy(t, ctx, db, free, environment.ResourceLeaseOwner)
+
+			require.NoError(t, environment.StateStore.ReleasePort(ctx, heldRequest))
+			if kind == "container" {
+				ensureContainerRunningEx(t, ctx, server.Client, server.ContainerOrchestrator, container)
+				waitPortReservationOwnedBy(t, ctx, db, held, environment.ResourceLeaseOwner)
+				require.NoError(t, server.Client.Delete(ctx, container))
+				ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, container)
+			} else {
+				waitObjectAssumesStateEx(t, ctx, server.Client, executable.NamespacedName(), func(current *apiv1.Executable) (bool, error) {
+					return current.Status.State == apiv1.ExecutableStateRunning, nil
+				})
+				waitPortReservationOwnedBy(t, ctx, db, held, environment.ResourceLeaseOwner)
+				require.NoError(t, server.Client.Delete(ctx, executable))
+				ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, executable)
+			}
+			waitPortReservationCount(t, ctx, db, 0)
+		})
+	}
+}
+
+// Verifies that a Container with no HostIP claims its fixed host port only on IPv4 loopback, where container
+// orchestrators publish it, so another DCP instance's claim of the same port on a different address does not block it.
+func TestContainerOmittedHostIPDoesNotConflictWithOtherAddresses(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
+		ServiceController|ContainerController, t.Name(), t.TempDir(), TestEnvironmentOptions{ConfigurePortAllocator: true})
+	require.NoError(t, startupErr)
+	t.Setenv(networking.DCP_PORT_ALLOCATOR, "statestore")
+	db := reservationDatabase(t, environment)
+	foreignOwner := startForeignPortReservationOwner(t)
+	_, claimErr := environment.StateStore.CreatePortReservation(ctx, statestore.PortReservationRequest{
+		Binding:      ports.Binding{Protocol: "TCP", IP: netip.MustParseAddr("192.0.2.1"), Port: 26108},
+		OwnerProcess: foreignOwner,
+	})
+	require.NoError(t, claimErr)
+	container := &apiv1.Container{ObjectMeta: metav1.ObjectMeta{Name: "loopback-producer"},
+		Spec: apiv1.ContainerSpec{Image: "loopback-producer-image", Ports: []apiv1.ContainerPort{{ContainerPort: 8080, HostPort: 26108}}}}
+	require.NoError(t, server.Client.Create(ctx, container))
+	ensureContainerRunningEx(t, ctx, server.Client, server.ContainerOrchestrator, container)
+	waitPortReservationOwnedBy(t, ctx, db, ports.Binding{Protocol: "TCP",
+		IP: netip.MustParseAddr(networking.IPv4LocalhostDefaultAddress), Port: 26108}, environment.ResourceLeaseOwner)
+	require.NoError(t, server.Client.Delete(ctx, container))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, container)
+	waitPortReservationCount(t, ctx, db, 1)
+}
+
+// Verifies that V1 Executable and Container controllers release a workload's claims once they stop tracking it:
+// when a persistent workload is deleted while waiting or running, and when a container disappears outside DCP.
+func TestV1WorkloadClaimsReleasedWhenNoLongerTracked(t *testing.T) {
+	for _, scenario := range []string{
+		"persistent-executable-deleted-while-templating",
+		"persistent-executable-deleted-while-running",
+		"persistent-container-deleted-while-running",
+		"container-removed-externally",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+			defer cancel()
+			server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
+				ServiceController|ContainerController|ExecutableController, t.Name(), t.TempDir(),
+				TestEnvironmentOptions{ConfigurePortAllocator: true})
+			require.NoError(t, startupErr)
+			t.Setenv(networking.DCP_PORT_ALLOCATOR, "statestore")
+			db := reservationDatabase(t, environment)
+
+			switch scenario {
+			case "persistent-executable-deleted-while-templating", "persistent-executable-deleted-while-running":
+				require.NoError(t, server.Client.Create(ctx, &apiv1.Service{ObjectMeta: metav1.ObjectMeta{Name: "producer"},
+					Spec: apiv1.ServiceSpec{AddressAllocationMode: apiv1.AddressAllocationModeProxyless}}))
+				executable := &apiv1.Executable{ObjectMeta: metav1.ObjectMeta{Name: "persistent-producer",
+					Annotations: map[string]string{commonapi.ServiceProducerAnnotation: `[{"serviceName":"producer","address":"127.0.0.1","port":26106}]`}},
+					Spec: apiv1.ExecutableSpec{ExecutablePath: "persistent-port-producer", Mode: apiv1.ExecutableModePersistent}}
+				if scenario == "persistent-executable-deleted-while-templating" {
+					executable.Spec.Args = []string{`{{portFor "missing"}}`}
+				}
+				require.NoError(t, server.Client.Create(ctx, executable))
+				if scenario == "persistent-executable-deleted-while-running" {
+					waitObjectAssumesStateEx(t, ctx, server.Client, executable.NamespacedName(), func(current *apiv1.Executable) (bool, error) {
+						return current.Status.State == apiv1.ExecutableStateRunning, nil
+					})
+				}
+				waitPortReservationCount(t, ctx, db, 1)
+				require.NoError(t, server.Client.Delete(ctx, executable))
+				ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, executable)
+			case "persistent-container-deleted-while-running", "container-removed-externally":
+				container := &apiv1.Container{ObjectMeta: metav1.ObjectMeta{Name: "tracked-producer"},
+					Spec: apiv1.ContainerSpec{Image: "tracked-producer-image", Ports: []apiv1.ContainerPort{{ContainerPort: 8080, HostPort: 26106}}}}
+				if scenario == "persistent-container-deleted-while-running" {
+					container.Spec.Mode = apiv1.ContainerModePersistent
+					container.Spec.ContainerName = "tracked-producer"
+				}
+				require.NoError(t, server.Client.Create(ctx, container))
+				_, inspected := ensureContainerRunningEx(t, ctx, server.Client, server.ContainerOrchestrator, container)
+				waitPortReservationCount(t, ctx, db, 1)
+				if scenario == "container-removed-externally" {
+					_, removeErr := server.ContainerOrchestrator.RemoveContainers(ctx, containers.RemoveContainersOptions{
+						Containers: []string{inspected.Id}, Force: true})
+					require.NoError(t, removeErr)
+					waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv1.Container) (bool, error) {
+						return current.Status.State == apiv1.ContainerStateUnknown, nil
+					})
+					waitPortReservationCount(t, ctx, db, 0)
+				}
+				require.NoError(t, server.Client.Delete(ctx, container))
+				ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, container)
+			}
+			waitPortReservationCount(t, ctx, db, 0)
+		})
+	}
+}
+
+// Verifies that a persistent Executable re-evaluating templates while adopting a live process record keeps at most
+// one claim per template port across retries, instead of claiming another port on every pass.
+func TestPersistentExecutableTemplateRetriesDoNotAccumulateClaims(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
+		ServiceController|ExecutableController, t.Name(), t.TempDir(), TestEnvironmentOptions{ConfigurePortAllocator: true})
+	require.NoError(t, startupErr)
+	t.Setenv(networking.DCP_PORT_ALLOCATOR, "statestore")
+	t.Setenv(networking.DCP_PORT_ALLOCATION_RANGE, "26100-26120")
+	db := reservationDatabase(t, environment)
+	require.NoError(t, server.Client.Create(ctx, &apiv1.Service{ObjectMeta: metav1.ObjectMeta{Name: "producer"},
+		Spec: apiv1.ServiceSpec{AddressAllocationMode: apiv1.AddressAllocationModeProxyless}}))
+	executable := &apiv1.Executable{ObjectMeta: metav1.ObjectMeta{Name: "retrying-producer",
+		Annotations: map[string]string{commonapi.ServiceProducerAnnotation: `[{"serviceName":"producer","address":"127.0.0.1"}]`}},
+		Spec: apiv1.ExecutableSpec{ExecutablePath: "retrying-producer", Mode: apiv1.ExecutableModePersistent,
+			Args: []string{`{{portForServing "producer"}}`, `{{portFor "missing"}}`}}}
+	handle, _, startErr := environment.TestProcessExecutor.StartProcess(ctx, exec.Command(executable.Spec.ExecutablePath),
+		nil, process.CreationFlagsNone, nil)
+	require.NoError(t, startErr)
+	t.Cleanup(func() { _ = environment.TestProcessExecutor.StopProcess(context.WithoutCancel(ctx), handle) })
+	require.NoError(t, environment.StateStore.UpsertPersistentProcess(ctx, statestore.PersistentProcessRecord{
+		ResourceKey: executable.GetLeaseKey(), LifecycleKey: "previous-lifecycle", PID: handle.Pid,
+		IdentityTime: handle.IdentityTime, RunID: strconv.Itoa(int(handle.Pid)),
+		StdOutFile: "retrying-producer.out", StdErrFile: "retrying-producer.err", LifecycleMetadata: "{}",
+	}))
+	_, logTableErr := db.ExecContext(ctx, "CREATE TABLE claim_insertions (port INTEGER NOT NULL)")
+	require.NoError(t, logTableErr)
+	_, triggerErr := db.ExecContext(ctx, `CREATE TRIGGER record_claim_insertions AFTER INSERT ON port_allocations
+		BEGIN INSERT INTO claim_insertions (port) VALUES (NEW.port); END`)
+	require.NoError(t, triggerErr)
+	require.NoError(t, server.Client.Create(ctx, executable))
+
+	// Each pass claims a template port, so several recorded insertions show that several passes have run.
+	require.NoError(t, wait.PollUntilContextCancel(ctx, waitPollInterval, true, func(ctx context.Context) (bool, error) {
+		var insertions int
+		queryErr := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM claim_insertions").Scan(&insertions)
+		return insertions >= 3, queryErr
+	}))
+	var claims int
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM port_allocations").Scan(&claims))
+	require.LessOrEqual(t, claims, 1, "template retries must not accumulate claims")
+	require.NoError(t, server.Client.Delete(ctx, executable))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, executable)
+	waitPortReservationCount(t, ctx, db, 0)
+}
+
+// Verifies that PhysicalContainer claims every fixed host port it will publish, including each port of a range and
+// an omitted HostIP on IPv4 loopback, before waiting on its image, keeps the claims while created but not started,
+// and releases them once stopped.
+func TestPhysicalContainerFixedHostPortClaimLifecycle(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
+		NamespaceController|PhysicalContainerController|PhysicalContainerImageController, t.Name(), t.TempDir(),
+		TestEnvironmentOptions{ConfigurePortAllocator: true})
+	require.NoError(t, startupErr)
+	t.Setenv(networking.DCP_PORT_ALLOCATOR, "statestore")
+	db := reservationDatabase(t, environment)
+	namespace := createActiveV2NamespaceEx(t, ctx, server.Client, "physical-port-claims")
+	start := false
+	container := &apiv2.PhysicalContainer{ObjectMeta: metav1.ObjectMeta{Name: "claimed", Namespace: namespace.Name},
+		Spec: apiv2.PhysicalContainerSpec{Start: &start, Container: &apiv2.PhysicalContainerConfig{
+			ImageRef: "pending-image", ContainerName: "physical-port-claims",
+			Ports: []apiv2.ContainerPort{
+				{ContainerPort: 8080, HostPort: 26110},
+				{ContainerPort: 9100, RangeSize: 3, HostIP: networking.IPv4LocalhostDefaultAddress, HostPort: 26111},
+				{ContainerPort: 7000},
+			}}}}
+	require.NoError(t, server.Client.Create(ctx, container))
+	waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+		return current.Status.Phase == apiv2.PhysicalContainerPhasePending, nil
+	})
+	waitPortReservationCount(t, ctx, db, 4)
+	for _, port := range []int32{26110, 26111, 26112, 26113} {
+		waitPortReservationOwnedBy(t, ctx, db, ports.Binding{Protocol: "TCP",
+			IP: netip.MustParseAddr(networking.IPv4LocalhostDefaultAddress), Port: port}, environment.ResourceLeaseOwner)
+	}
+
+	createReadyV2PhysicalContainerImageEx(t, ctx, server.Client, namespace.Name, "pending-image", "pending-image")
+	created := waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+		return current.Status.ContainerID != "", nil
+	})
+	require.Equal(t, apiv2.PhysicalContainerPhasePending, created.Status.Phase, "the container is created but not started")
+	waitPortReservationCount(t, ctx, db, 4)
+
+	require.NoError(t, retryOnConflictEx[apiv2.PhysicalContainer](ctx, server.Client, container.NamespacedName(), func(ctx context.Context, current *apiv2.PhysicalContainer) error {
+		current.Spec.Stop = true
+		return server.Client.Update(ctx, current)
+	}))
+	waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv2.PhysicalContainer) (bool, error) {
+		return current.Status.Phase == apiv2.PhysicalContainerPhaseExited, nil
+	})
+	waitPortReservationCount(t, ctx, db, 0)
+	require.NoError(t, server.Client.Delete(ctx, container))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, container)
+}
+
+// Verifies that a LogicalContainer's fixed host port is claimed before its runtime container is created and released
+// when the LogicalContainer is deleted.
+func TestLogicalContainerFixedHostPortClaimedBeforeCreation(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	var observed *containerCreationReservationObserver
+	server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
+		NamespaceController|LogicalServiceController|LogicalContainerController|PhysicalContainerController|PhysicalContainerImageController,
+		t.Name(), t.TempDir(),
+		TestEnvironmentOptions{ConfigurePortAllocator: true,
+			DecorateContainerOrchestrator: func(orchestrator containers.ContainerOrchestrator, store *statestore.Store) containers.ContainerOrchestrator {
+				observed = &containerCreationReservationObserver{ContainerOrchestrator: orchestrator,
+					db: reservationDatabase(t, &TestEnvironmentInfo{StateStore: store})}
+				return observed
+			}})
+	require.NoError(t, startupErr)
+	t.Setenv(networking.DCP_PORT_ALLOCATOR, "statestore")
+	db := reservationDatabase(t, environment)
+	namespace := createActiveV2NamespaceEx(t, ctx, server.Client, "logical-port-claims")
+	service := &apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: "http", Namespace: namespace.Name},
+		Spec: apiv2.LogicalServiceSpec{AddressAllocationMode: apiv2.ServiceAddressAllocationModeProxyless}}
+	require.NoError(t, server.Client.Create(ctx, service))
+	container := &apiv2.LogicalContainer{ObjectMeta: metav1.ObjectMeta{Name: "fixed", Namespace: namespace.Name},
+		Spec: apiv2.LogicalContainerSpec{
+			Container: &apiv2.LogicalContainerConfig{Image: &apiv2.PhysicalContainerImageConfig{Image: "logical-port-image"}},
+			Ports: []apiv2.LogicalContainerPort{{LogicalServiceBinding: apiv2.LogicalServiceBinding{Name: "http", ServiceRef: service.Name},
+				ContainerPort: 8080, HostPort: 26114}}}}
+	require.NoError(t, server.Client.Create(ctx, container))
+	waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
+		return current.Status.Phase == apiv2.LogicalContainerPhaseRunning, nil
+	})
+	require.Equal(t, int32(1), observed.claimsAtCreation.Load())
+	waitPortReservationOwnedBy(t, ctx, db, ports.Binding{Protocol: "TCP",
+		IP: netip.MustParseAddr(networking.IPv4LocalhostDefaultAddress), Port: 26114}, environment.ResourceLeaseOwner)
+	require.NoError(t, server.Client.Delete(ctx, container))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, container)
+	waitPortReservationCount(t, ctx, db, 0)
 }
 
 // Verifies that Container, Executable, and LogicalProcess controllers publish adopted resources

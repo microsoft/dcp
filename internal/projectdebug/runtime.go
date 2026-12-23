@@ -332,8 +332,12 @@ func (runtime *projectDebugRuntime) launch(
 		if portErr != nil {
 			return fail(portErr)
 		}
-		// The execution context ends when the adapter exits, its launch fails, or DCP stops it.
-		context.AfterFunc(executionCtx, func() { reservations.Release(context.WithoutCancel(runtime.ctx), runtime.log) })
+		// The execution context ends when the adapter exits, its launch fails, or DCP stops it. Tracking the release lets
+		// storage destruction wait for it before the state store closes.
+		runtime.background.Go(func() {
+			<-executionCtx.Done()
+			reservations.Release(context.WithoutCancel(runtime.ctx), runtime.log)
+		})
 		execution.address = net.JoinHostPort("127.0.0.1", strconv.FormatInt(int64(port), 10))
 	case apiv2.DebugAdapterModeTCPCallback:
 		var listenErr error

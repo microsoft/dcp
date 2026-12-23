@@ -3337,14 +3337,14 @@ func (r *ContainerNetworkTunnelProxyReconciler) createEndpoints(
 	existingEndpoints []*apiv1.Endpoint,
 	pd *containerNetworkTunnelProxyData,
 	log logr.Logger,
-) ([]*apiv1.Endpoint, objectChange, error) {
+) ([]*apiv1.Endpoint, error) {
 	tunnelProxy := owner.(*apiv1.ContainerNetworkTunnelProxy)
 	csName := serviceProducer.ServiceNamespacedName()
 	csTunnels := pd.tunnelsForClientService(tunnelProxy.Spec.Tunnels, csName)
 	if len(csTunnels) == 0 {
 		// May be because we did not get to the point of creating the corresponding tunnel yet.
 		log.V(1).Info("There are no tunnels that support given client service", "ClientService", csName.String())
-		return nil, noChange, nil
+		return nil, nil
 	}
 
 	readyTunnels := slices.Select(csTunnels, func(t apiv1.TunnelStatus) bool {
@@ -3352,7 +3352,7 @@ func (r *ContainerNetworkTunnelProxyReconciler) createEndpoints(
 	})
 	if len(readyTunnels) == 0 {
 		log.V(1).Info("There are no tunnels in Ready state that support given client service", "ClientService", csName.String())
-		return nil, noChange, nil
+		return nil, nil
 	}
 
 	var retval []*apiv1.Endpoint
@@ -3371,7 +3371,7 @@ func (r *ContainerNetworkTunnelProxyReconciler) createEndpoints(
 			if nameErr != nil {
 				// Should never happen
 				log.Error(nameErr, "Failed to create a unique name for the Endpoint object")
-				return nil, noChange, nameErr
+				return nil, nameErr
 			}
 
 			retval = append(retval, &apiv1.Endpoint{
@@ -3401,7 +3401,7 @@ func (r *ContainerNetworkTunnelProxyReconciler) createEndpoints(
 		}
 
 	}
-	return retval, noChange, nil
+	return retval, nil
 }
 
 func (r *ContainerNetworkTunnelProxyReconciler) validateExistingEndpoints(

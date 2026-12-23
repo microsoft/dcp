@@ -24,7 +24,6 @@ import (
 	"github.com/microsoft/dcp/internal/networking"
 	"github.com/microsoft/dcp/internal/templating"
 	"github.com/microsoft/dcp/pkg/commonapi"
-	"github.com/microsoft/dcp/pkg/ports"
 )
 
 var (
@@ -171,11 +170,11 @@ func prepareLogicalPorts(
 
 // reserveLogicalFixedPort claims a declared port for a process this DCP instance will launch.
 func reserveLogicalFixedPort(ctx context.Context, port logicalPortData, log logr.Logger) error {
-	ip, ipErr := portReservationIP(port.Address)
-	if ipErr != nil {
-		return ipErr
+	bindings, bindingsErr := portReservationBindings(port.protocol, port.Address, port.Port)
+	if bindingsErr != nil {
+		return bindingsErr
 	}
-	if reserveErr := port.reservations.Reserve(ctx, ports.Binding{Protocol: string(port.protocol), IP: ip, Port: port.Port}, log); reserveErr != nil {
+	if reserveErr := port.reservations.Reserve(ctx, log, bindings...); reserveErr != nil {
 		return fmt.Errorf("reserve logical port %q: %w", port.Name, reserveErr)
 	}
 	return nil

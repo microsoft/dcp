@@ -67,17 +67,39 @@ func HeldPortReservation(err error) (*PortReservation, bool) {
 }
 
 // CreatePortReservation creates a reservation for the requested protocol/IP/port tuple.
-// It fails with ErrPortReservationHeld when any active owner already reserves the same tuple or a
-// overlapping wildcard tuple for that port. IPv6 wildcard claims also conflict with IPv4 bindings.
+// It fails with ErrPortReservationHeld when any active owner, including the requesting owner, already reserves
+// the same tuple or an overlapping wildcard tuple for that port. IPv6 wildcard claims also conflict with IPv4 bindings.
 func (s *Store) CreatePortReservation(ctx context.Context, request PortReservationRequest) (*PortReservation, error) {
-	return s.reservePort(ctx, request, false)
+	reservations, reserveErr := s.reservePorts(ctx, []PortReservationRequest{request}, false)
+	if reserveErr != nil {
+		return nil, reserveErr
+	}
+	return reservations[0], nil
+}
+
+// CreatePortReservations creates all requested reservations in one transaction, or none of them.
+// Each request follows the conflict rules of CreatePortReservation.
+func (s *Store) CreatePortReservations(ctx context.Context, requests []PortReservationRequest) error {
+	_, reserveErr := s.reservePorts(ctx, requests, false)
+	return reserveErr
 }
 
 // CreateOrUpdatePortReservation creates a reservation for the requested protocol/IP/port tuple.
-// If the same owner already holds the exact tuple, it refreshes that reservation instead. It still
-// rejects wildcard/specific conflicts so one owner cannot hold overlapping claims for the same port.
+// Only another active owner's identical or overlapping reservation conflicts. The requesting owner's identical
+// reservation is refreshed, and its overlapping reservations for other IPs are kept alongside the new one.
 func (s *Store) CreateOrUpdatePortReservation(ctx context.Context, request PortReservationRequest) (*PortReservation, error) {
-	return s.reservePort(ctx, request, true)
+	reservations, reserveErr := s.reservePorts(ctx, []PortReservationRequest{request}, true)
+	if reserveErr != nil {
+		return nil, reserveErr
+	}
+	return reservations[0], nil
+}
+
+// CreateOrUpdatePortReservations creates or refreshes all requested reservations in one transaction, or none of them.
+// Each request follows the conflict rules of CreateOrUpdatePortReservation.
+func (s *Store) CreateOrUpdatePortReservations(ctx context.Context, requests []PortReservationRequest) error {
+	_, reserveErr := s.reservePorts(ctx, requests, true)
+	return reserveErr
 }
 
 // ReleasePort removes this owner process' exact protocol/IP/port reservation.
@@ -127,86 +149,100 @@ func (s *Store) DeleteInactivePortReservations(ctx context.Context) error {
 	})
 }
 
-func (s *Store) reservePort(ctx context.Context, request PortReservationRequest, updateIfExisting bool) (*PortReservation, error) {
-	normalizedRequest, requestErr := normalizePortReservationRequest(request)
-	if requestErr != nil {
-		return nil, requestErr
+// reservePorts applies every request in one transaction. With updateIfExisting, the requesting owner's own
+// reservations never conflict; otherwise any active owner's reservation conflicts, including the requester's.
+// Requests in the same batch never conflict with each other.
+func (s *Store) reservePorts(ctx context.Context, requests []PortReservationRequest, updateIfExisting bool) ([]*PortReservation, error) {
+	if len(requests) == 0 {
+		return nil, fmt.Errorf("%w: at least one port reservation must be requested", ErrInvalidArgument)
+	}
+	normalizedRequests := make([]PortReservationRequest, len(requests))
+	for requestIndex, request := range requests {
+		normalizedRequest, requestErr := normalizePortReservationRequest(request)
+		if requestErr != nil {
+			return nil, requestErr
+		}
+		normalizedRequests[requestIndex] = normalizedRequest
 	}
 
 	now := time.Now().UTC()
-	var reservation *PortReservation
+	var reservations []*PortReservation
 	txErr := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		requestKey := normalizedPortReservationKey{
-			protocol: normalizedRequest.Protocol,
-			ip:       normalizedRequest.IP,
-			ipBytes:  portReservationIPBytes(normalizedRequest.IP),
-			port:     normalizedRequest.Port,
-		}
-
-		conflictingReservations, conflictsErr := getConflictingPortReservations(ctx, conn, requestKey)
-		if conflictsErr != nil {
-			return conflictsErr
-		}
-		if len(conflictingReservations) == 0 {
-			insertErr := insertPortReservation(ctx, conn, normalizedRequest, now)
-			if insertErr != nil {
-				return insertErr
+		reservations = make([]*PortReservation, 0, len(normalizedRequests))
+		batchClaims := make(map[ports.Binding]struct{}, len(normalizedRequests))
+		for _, normalizedRequest := range normalizedRequests {
+			reservation, reserveErr := s.reservePortInTx(ctx, conn, normalizedRequest, updateIfExisting, batchClaims, now)
+			if reserveErr != nil {
+				return reserveErr
 			}
-			var readErr error
-			reservation, _, readErr = getExactPortReservation(ctx, conn, normalizedRequest.Protocol, normalizedRequest.IP, normalizedRequest.Port)
-			return readErr
+			batchClaims[normalizedRequest.Binding] = struct{}{}
+			reservations = append(reservations, reservation)
 		}
-
-		inactiveReservations := make([]*PortReservation, 0, len(conflictingReservations))
-		shouldUpdateExactReservation := false
-		for _, conflictingReservation := range conflictingReservations {
-			exactIP := conflictingReservation.IP == normalizedRequest.IP
-			sameOwner := conflictingReservation.OwnerProcess.Pid == normalizedRequest.OwnerProcess.Pid &&
-				conflictingReservation.OwnerProcess.IdentityTime.Equal(normalizedRequest.OwnerProcess.IdentityTime)
-			if updateIfExisting && sameOwner {
-				if exactIP {
-					shouldUpdateExactReservation = true
-					continue
-				}
-			}
-			active := s.resourceLeaseOwnerIsActive(conflictingReservation.OwnerProcess)
-			if !active {
-				if exactIP {
-					shouldUpdateExactReservation = true
-				} else {
-					inactiveReservations = append(inactiveReservations, conflictingReservation)
-				}
-				continue
-			}
-
-			return &PortReservationHeldError{Reservation: *conflictingReservation}
-		}
-		for _, conflictingReservation := range inactiveReservations {
-			deleteErr := deletePortReservation(ctx, conn, conflictingReservation)
-			if deleteErr != nil {
-				return deleteErr
-			}
-		}
-		if shouldUpdateExactReservation {
-			updateErr := updatePortReservation(ctx, conn, normalizedRequest, now)
-			if updateErr != nil {
-				return updateErr
-			}
-		} else {
-			insertErr := insertPortReservation(ctx, conn, normalizedRequest, now)
-			if insertErr != nil {
-				return insertErr
-			}
-		}
-		var readErr error
-		reservation, _, readErr = getExactPortReservation(ctx, conn, normalizedRequest.Protocol, normalizedRequest.IP, normalizedRequest.Port)
-		return readErr
+		return nil
 	})
 	if txErr != nil {
 		return nil, txErr
 	}
 
-	return reservation, nil
+	return reservations, nil
+}
+
+// reservePortInTx applies one request; batchClaims holds the bindings already reserved by earlier requests in the transaction.
+func (s *Store) reservePortInTx(
+	ctx context.Context, conn *sql.Conn, normalizedRequest PortReservationRequest, updateIfExisting bool,
+	batchClaims map[ports.Binding]struct{}, now time.Time,
+) (*PortReservation, error) {
+	requestKey := normalizedPortReservationKey{
+		protocol: normalizedRequest.Protocol,
+		ip:       normalizedRequest.IP,
+		ipBytes:  portReservationIPBytes(normalizedRequest.IP),
+		port:     normalizedRequest.Port,
+	}
+
+	conflictingReservations, conflictsErr := getConflictingPortReservations(ctx, conn, requestKey)
+	if conflictsErr != nil {
+		return nil, conflictsErr
+	}
+
+	inactiveReservations := make([]*PortReservation, 0, len(conflictingReservations))
+	shouldUpdateExactReservation := false
+	for _, conflictingReservation := range conflictingReservations {
+		exactIP := conflictingReservation.IP == normalizedRequest.IP
+		if _, claimedByBatch := batchClaims[conflictingReservation.Binding]; claimedByBatch {
+			shouldUpdateExactReservation = shouldUpdateExactReservation || exactIP
+			continue
+		}
+		sameOwner := conflictingReservation.OwnerProcess.Pid == normalizedRequest.OwnerProcess.Pid &&
+			conflictingReservation.OwnerProcess.IdentityTime.Equal(normalizedRequest.OwnerProcess.IdentityTime)
+		if updateIfExisting && sameOwner {
+			shouldUpdateExactReservation = shouldUpdateExactReservation || exactIP
+			continue
+		}
+		if !s.resourceLeaseOwnerIsActive(conflictingReservation.OwnerProcess) {
+			if exactIP {
+				shouldUpdateExactReservation = true
+			} else {
+				inactiveReservations = append(inactiveReservations, conflictingReservation)
+			}
+			continue
+		}
+
+		return nil, &PortReservationHeldError{Reservation: *conflictingReservation}
+	}
+	for _, conflictingReservation := range inactiveReservations {
+		if deleteErr := deletePortReservation(ctx, conn, conflictingReservation); deleteErr != nil {
+			return nil, deleteErr
+		}
+	}
+	if shouldUpdateExactReservation {
+		if updateErr := updatePortReservation(ctx, conn, normalizedRequest, now); updateErr != nil {
+			return nil, updateErr
+		}
+	} else if insertErr := insertPortReservation(ctx, conn, normalizedRequest, now); insertErr != nil {
+		return nil, insertErr
+	}
+	reservation, _, readErr := getExactPortReservation(ctx, conn, normalizedRequest.Protocol, normalizedRequest.IP, normalizedRequest.Port)
+	return reservation, readErr
 }
 
 func normalizePortReservationRequest(request PortReservationRequest) (PortReservationRequest, error) {
