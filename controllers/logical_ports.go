@@ -42,6 +42,8 @@ type logicalPortData struct {
 	serviceRef   string
 	protocol     commonapi.PortProtocol
 	reservations *networking.PortReservationSet
+	// resourceKey is the owner's lease key recorded on fixed port claims when the owner is a persistent resource, or empty.
+	resourceKey string
 }
 
 type logicalPortSelection struct {
@@ -107,7 +109,7 @@ func logicalPortResourceName(owner ctrl_client.Object, name string) string {
 
 func prepareLogicalPorts(
 	ctx context.Context, apiClient ctrl_client.Client, reader ctrl_client.Reader, owner commonapi.DcpModelObject,
-	requested []logicalPortRequest, claimFixedPorts bool, log logr.Logger,
+	requested []logicalPortRequest, claimFixedPorts bool, resourceKey string, log logr.Logger,
 ) (prepared []logicalPortData, preparationErr error) {
 	reservations := &networking.PortReservationSet{}
 	defer func() {
@@ -159,6 +161,7 @@ func prepareLogicalPorts(
 		}
 		port.protocol = service.Spec.EffectiveProtocol()
 		port.reservations = reservations
+		port.resourceKey = resourceKey
 		if port.Port == 0 {
 			allocatedPort, allocationErr := reservations.GetFreePort(ctx, port.protocol, port.Address, log, declaredPorts...)
 			if allocationErr != nil {
@@ -181,7 +184,7 @@ func reserveLogicalFixedPort(ctx context.Context, port logicalPortData, log logr
 	if bindingsErr != nil {
 		return bindingsErr
 	}
-	if reserveErr := port.reservations.Reserve(ctx, log, bindings...); reserveErr != nil {
+	if reserveErr := port.reservations.Reserve(ctx, log, port.resourceKey, bindings...); reserveErr != nil {
 		return fmt.Errorf("reserve logical port %q: %w", port.Name, reserveErr)
 	}
 	return nil

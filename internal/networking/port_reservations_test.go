@@ -87,7 +87,7 @@ func TestPortReservationLockWaitHonorsCancellation(t *testing.T) {
 					_, allocationErr := owner.GetFreePort(callerCtx, commonapi.PortProtocolTCP, IPv4LocalhostDefaultAddress, log)
 					completed <- allocationErr
 				case "reserve":
-					completed <- owner.Reserve(callerCtx, log, ports.Binding{
+					completed <- owner.Reserve(callerCtx, log, "", ports.Binding{
 						Protocol: "TCP", IP: netip.MustParseAddr(IPv4LocalhostDefaultAddress), Port: 26010,
 					})
 				case "check":
@@ -119,8 +119,8 @@ func TestPortReservationCancelledReleaseDiscardsOwnershipWithoutRetry(t *testing
 	defer first.Release(ctx, log)
 	defer second.Release(ctx, log)
 	binding := ports.Binding{Protocol: "TCP", IP: netip.MustParseAddr(IPv4LocalhostDefaultAddress), Port: 26010}
-	require.NoError(t, first.Reserve(ctx, log, binding))
-	require.NoError(t, second.Reserve(ctx, log, binding))
+	require.NoError(t, first.Reserve(ctx, log, "", binding))
+	require.NoError(t, second.Reserve(ctx, log, "", binding))
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 	first.Release(cancelled, log)
@@ -147,8 +147,8 @@ func TestPortReservationSetSharesAndReacquiresClaims(t *testing.T) {
 	defer second.Release(ctx, log)
 	defer replacement.Release(ctx, log)
 	binding := ports.Binding{Protocol: "tcp", IP: netip.MustParseAddr("::ffff:127.0.0.1"), Port: 26010}
-	require.NoError(t, first.Reserve(ctx, log, binding))
-	require.NoError(t, second.Reserve(ctx, log, binding))
+	require.NoError(t, first.Reserve(ctx, log, "", binding))
+	require.NoError(t, second.Reserve(ctx, log, "", binding))
 	require.Equal(t, 1, portReservationCount(t, ctx, db))
 	var key portReservationKey
 	for retained := range first.bindings {
@@ -162,7 +162,7 @@ func TestPortReservationSetSharesAndReacquiresClaims(t *testing.T) {
 	require.Equal(t, 1, portReservationCount(t, ctx, db), "the second owner still needs the claim")
 	second.Release(ctx, log)
 	require.Zero(t, portReservationCount(t, ctx, db))
-	require.NoError(t, replacement.Reserve(ctx, log, binding))
+	require.NoError(t, replacement.Reserve(ctx, log, "", binding))
 	require.Equal(t, 1, portReservationCount(t, ctx, db))
 	replacement.Release(ctx, log)
 	require.Zero(t, portReservationCount(t, ctx, db))
@@ -175,17 +175,17 @@ func TestPortReservationSetReserveIsIdempotent(t *testing.T) {
 	var owner PortReservationSet
 	defer owner.Release(ctx, log)
 	binding := ports.Binding{Protocol: "tcp", IP: netip.MustParseAddr("::ffff:127.0.0.1"), Port: 26010}
-	require.NoError(t, owner.Reserve(ctx, log, binding))
+	require.NoError(t, owner.Reserve(ctx, log, "", binding))
 	_, triggerErr := db.ExecContext(ctx, `CREATE TRIGGER fail_reservation_refresh BEFORE UPDATE ON port_allocations
 		BEGIN SELECT RAISE(FAIL, 'unexpected reservation refresh'); END`)
 	require.NoError(t, triggerErr)
 	binding.Protocol = ""
 	binding.IP = netip.MustParseAddr("127.0.0.1")
-	require.NoError(t, owner.Reserve(ctx, log, binding))
+	require.NoError(t, owner.Reserve(ctx, log, "", binding))
 	processOwner, processErr := process.This()
 	require.NoError(t, processErr)
 	ConfigureStateStorePortAllocator(store, processOwner)
-	require.NoError(t, owner.Reserve(ctx, log, binding))
+	require.NoError(t, owner.Reserve(ctx, log, "", binding))
 	require.Equal(t, 1, portReservationCount(t, ctx, db))
 	owner.Release(ctx, log)
 	require.Zero(t, portReservationCount(t, ctx, db))
@@ -200,7 +200,7 @@ func TestPortAllocationDefaultsEmptyProtocolToTCP(t *testing.T) {
 	defer second.Release(ctx, log)
 	port, allocationErr := first.GetFreePort(ctx, "", IPv4LocalhostDefaultAddress, log)
 	require.NoError(t, allocationErr)
-	require.NoError(t, second.Reserve(ctx, log, ports.Binding{IP: netip.MustParseAddr(IPv4LocalhostDefaultAddress), Port: port}))
+	require.NoError(t, second.Reserve(ctx, log, "", ports.Binding{IP: netip.MustParseAddr(IPv4LocalhostDefaultAddress), Port: port}))
 	checkedPort := port + 1
 	if checkedPort > 26020 {
 		checkedPort = 26010
@@ -233,7 +233,7 @@ func TestPortReservationSameProcessClaimIntent(t *testing.T) {
 	require.ErrorContains(t, exhaustedErr, "could not find an available port")
 	require.Empty(t, checked.bindings)
 
-	require.NoError(t, declared.Reserve(ctx, log,
+	require.NoError(t, declared.Reserve(ctx, log, "",
 		ports.Binding{Protocol: "TCP", IP: netip.MustParseAddr(IPv4LocalhostDefaultAddress), Port: port},
 		ports.Binding{Protocol: "TCP", IP: netip.MustParseAddr(IPv4AllInterfaceAddress), Port: port},
 		ports.Binding{Protocol: "TCP", IP: netip.IPv6Unspecified(), Port: port},
@@ -294,7 +294,7 @@ func TestLocalhostClaimsEveryLoopbackAddress(t *testing.T) {
 	for _, ip := range loopbackIps {
 		bindings = append(bindings, ports.Binding{Protocol: "TCP", IP: ip, Port: declaredPort})
 	}
-	require.NoError(t, declared.Reserve(ctx, log, bindings...))
+	require.NoError(t, declared.Reserve(ctx, log, "", bindings...))
 	require.Equal(t, 3*len(loopbackIps), portReservationCount(t, ctx, db))
 
 	owner.Release(ctx, log)
@@ -571,7 +571,7 @@ func TestPortReservationRetainsAlreadyBoundDeclaredPort(t *testing.T) {
 		IP: netip.MustParseAddr(IPv4LocalhostDefaultAddress), Port: int32(listener.Addr().(*net.TCPAddr).Port)}
 	var owner PortReservationSet
 	defer owner.Release(ctx, log)
-	require.NoError(t, owner.Reserve(ctx, log, binding))
+	require.NoError(t, owner.Reserve(ctx, log, "", binding))
 	require.Equal(t, 1, portReservationCount(t, ctx, db))
 	require.Error(t, owner.CheckPortAvailable(ctx, commonapi.PortProtocolTCP, IPv4LocalhostDefaultAddress, binding.Port, log))
 	require.Equal(t, 1, portReservationCount(t, ctx, db))
@@ -630,7 +630,7 @@ func TestStateStorePortAllocationHybridScan(t *testing.T) {
 			case "owned reservation":
 				var declared PortReservationSet
 				defer declared.Release(ctx, log)
-				require.NoError(t, declared.Reserve(ctx, log, binding))
+				require.NoError(t, declared.Reserve(ctx, log, "", binding))
 				expected = 26012
 			case "database reservation":
 				_, reserveErr := store.CreatePortReservation(ctx, stateStorePortReservationRequest(binding, config.owner))

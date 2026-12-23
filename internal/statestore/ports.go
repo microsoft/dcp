@@ -31,6 +31,8 @@ type PortReservation struct {
 	ports.Binding
 	OwnerProcess process.ProcessHandle
 	UpdatedAt    time.Time
+	// ResourceKey is the lease key of the persistent resource the claim was declared for, or empty.
+	ResourceKey string
 }
 
 // PortReservationRequest identifies the protocol/IP/port tuple to reserve or release and the DCP
@@ -38,6 +40,9 @@ type PortReservation struct {
 type PortReservationRequest struct {
 	ports.Binding
 	OwnerProcess process.ProcessHandle
+	// ResourceKey is the lease key of the persistent resource a declared claim is for, or empty.
+	// The holder of that lease takes over other processes' claims recorded for the same resource.
+	ResourceKey string
 }
 
 // PortReservationHeldError reports the active reservation conflicting with a requested binding.
@@ -87,6 +92,8 @@ func (s *Store) CreatePortReservations(ctx context.Context, requests []PortReser
 // CreateOrUpdatePortReservation creates a reservation for the requested protocol/IP/port tuple.
 // Only another active owner's identical or overlapping reservation conflicts. The requesting owner's identical
 // reservation is refreshed, and its overlapping reservations for other IPs are kept alongside the new one.
+// When the request names a resource whose lease the requesting owner holds, another owner's conflicting reservation
+// recorded for that resource is taken over instead: an identical reservation changes owner, and an overlapping one is deleted.
 func (s *Store) CreateOrUpdatePortReservation(ctx context.Context, request PortReservationRequest) (*PortReservation, error) {
 	reservations, reserveErr := s.reservePorts(ctx, []PortReservationRequest{request}, true)
 	if reserveErr != nil {
@@ -100,6 +107,37 @@ func (s *Store) CreateOrUpdatePortReservation(ctx context.Context, request PortR
 func (s *Store) CreateOrUpdatePortReservations(ctx context.Context, requests []PortReservationRequest) error {
 	_, reserveErr := s.reservePorts(ctx, requests, true)
 	return reserveErr
+}
+
+// ReleaseReplacedPortReservations deletes every reservation that other owners recorded for resourceKey,
+// as part of replacing that resource. It fails with ErrResourceLeaseNotHeld unless owner holds the resource's lease.
+func (s *Store) ReleaseReplacedPortReservations(ctx context.Context, resourceKey string, owner process.ProcessHandle) error {
+	resourceKey = strings.TrimSpace(resourceKey)
+	if resourceKey == "" {
+		return fmt.Errorf("%w: port reservation resource key cannot be empty", ErrInvalidArgument)
+	}
+	normalizedOwner, ownerErr := normalizeResourceLeaseOwner(owner)
+	if ownerErr != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidArgument, ownerErr)
+	}
+
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if leaseErr := verifyResourceLeaseOwner(ctx, conn, resourceKey, normalizedOwner); leaseErr != nil {
+			return leaseErr
+		}
+		_, deleteErr := conn.ExecContext(
+			ctx,
+			`DELETE FROM port_allocations
+			 WHERE resource_key = ? AND NOT (owner_pid = ? AND owner_identity_time = ?)`,
+			resourceKey,
+			normalizedOwner.Pid,
+			timeString(normalizedOwner.IdentityTime),
+		)
+		if deleteErr != nil {
+			return fmt.Errorf("could not delete port reservations replaced for '%s': %w", resourceKey, deleteErr)
+		}
+		return nil
+	})
 }
 
 // ReleasePort removes this owner process' exact protocol/IP/port reservation.
@@ -204,8 +242,20 @@ func (s *Store) reservePortInTx(
 		return nil, conflictsErr
 	}
 
-	inactiveReservations := make([]*PortReservation, 0, len(conflictingReservations))
+	removedReservations := make([]*PortReservation, 0, len(conflictingReservations))
 	shouldUpdateExactReservation := false
+	resourceKey := normalizedRequest.ResourceKey
+	leaseChecked, replacingResource := false, false
+	requesterReplacesResource := func() (bool, error) {
+		if !leaseChecked {
+			leaseErr := verifyResourceLeaseOwner(ctx, conn, normalizedRequest.ResourceKey, normalizedRequest.OwnerProcess)
+			if leaseErr != nil && !errors.Is(leaseErr, ErrResourceLeaseNotHeld) {
+				return false, leaseErr
+			}
+			leaseChecked, replacingResource = true, leaseErr == nil
+		}
+		return replacingResource, nil
+	}
 	for _, conflictingReservation := range conflictingReservations {
 		exactIP := conflictingReservation.IP == normalizedRequest.IP
 		if _, claimedByBatch := batchClaims[conflictingReservation.Binding]; claimedByBatch {
@@ -215,25 +265,45 @@ func (s *Store) reservePortInTx(
 		sameOwner := conflictingReservation.OwnerProcess.Pid == normalizedRequest.OwnerProcess.Pid &&
 			conflictingReservation.OwnerProcess.IdentityTime.Equal(normalizedRequest.OwnerProcess.IdentityTime)
 		if updateIfExisting && sameOwner {
-			shouldUpdateExactReservation = shouldUpdateExactReservation || exactIP
+			if exactIP {
+				shouldUpdateExactReservation = true
+				if resourceKey == "" {
+					resourceKey = conflictingReservation.ResourceKey
+				}
+			}
 			continue
+		}
+		if updateIfExisting && normalizedRequest.ResourceKey != "" && conflictingReservation.ResourceKey == normalizedRequest.ResourceKey {
+			replacing, leaseErr := requesterReplacesResource()
+			if leaseErr != nil {
+				return nil, leaseErr
+			}
+			if replacing {
+				if exactIP {
+					shouldUpdateExactReservation = true
+				} else {
+					removedReservations = append(removedReservations, conflictingReservation)
+				}
+				continue
+			}
 		}
 		if !s.resourceLeaseOwnerIsActive(conflictingReservation.OwnerProcess) {
 			if exactIP {
 				shouldUpdateExactReservation = true
 			} else {
-				inactiveReservations = append(inactiveReservations, conflictingReservation)
+				removedReservations = append(removedReservations, conflictingReservation)
 			}
 			continue
 		}
 
 		return nil, &PortReservationHeldError{Reservation: *conflictingReservation}
 	}
-	for _, conflictingReservation := range inactiveReservations {
-		if deleteErr := deletePortReservation(ctx, conn, conflictingReservation); deleteErr != nil {
+	for _, removedReservation := range removedReservations {
+		if deleteErr := deletePortReservation(ctx, conn, removedReservation); deleteErr != nil {
 			return nil, deleteErr
 		}
 	}
+	normalizedRequest.ResourceKey = resourceKey
 	if shouldUpdateExactReservation {
 		if updateErr := updatePortReservation(ctx, conn, normalizedRequest, now); updateErr != nil {
 			return nil, updateErr
@@ -262,6 +332,7 @@ func normalizePortReservationRequest(request PortReservationRequest) (PortReserv
 			Port:     key.port,
 		},
 		OwnerProcess: normalizedOwner,
+		ResourceKey:  strings.TrimSpace(request.ResourceKey),
 	}, nil
 }
 
@@ -333,7 +404,7 @@ func getExactPortReservation(ctx context.Context, querier portReservationQuerier
 	row := querier.QueryRowContext(
 		ctx,
 		`SELECT protocol, ip, port,
-			owner_pid, owner_identity_time, updated_at_unix_nano
+			owner_pid, owner_identity_time, updated_at_unix_nano, resource_key
 		 FROM port_allocations
 		 WHERE protocol = ? AND ip = ? AND port = ?`,
 		key.protocol,
@@ -355,7 +426,7 @@ func getConflictingPortReservations(ctx context.Context, querier portReservation
 	rows, queryErr := querier.QueryContext(
 		ctx,
 		`SELECT protocol, ip, port,
-			owner_pid, owner_identity_time, updated_at_unix_nano
+			owner_pid, owner_identity_time, updated_at_unix_nano, resource_key
 		 FROM port_allocations
 		 WHERE protocol = ? AND port = ?`,
 		key.protocol,
@@ -422,6 +493,7 @@ func scanPortReservation(row portReservationScanner) (*PortReservation, error) {
 		&ownerPID,
 		&ownerIdentityTime,
 		&updatedAtUnixNano,
+		&reservation.ResourceKey,
 	)
 	if scanErr != nil {
 		return nil, scanErr
@@ -450,15 +522,16 @@ func insertPortReservation(ctx context.Context, conn *sql.Conn, request PortRese
 		ctx,
 		`INSERT INTO port_allocations(
 			protocol, ip, port,
-			owner_pid, owner_identity_time, updated_at_unix_nano
+			owner_pid, owner_identity_time, updated_at_unix_nano, resource_key
 		 )
-		 VALUES(?, ?, ?, ?, ?, ?)`,
+		 VALUES(?, ?, ?, ?, ?, ?, ?)`,
 		request.Protocol,
 		portReservationIPBytes(request.IP),
 		request.Port,
 		request.OwnerProcess.Pid,
 		timeString(request.OwnerProcess.IdentityTime),
 		unixNano(now),
+		request.ResourceKey,
 	)
 	if insertErr != nil {
 		return fmt.Errorf("could not insert port reservation '%s/%s/%d': %w", request.Protocol, request.IP, request.Port, insertErr)
@@ -470,11 +543,12 @@ func updatePortReservation(ctx context.Context, conn *sql.Conn, request PortRese
 	_, updateErr := conn.ExecContext(
 		ctx,
 		`UPDATE port_allocations
-		 SET owner_pid = ?, owner_identity_time = ?, updated_at_unix_nano = ?
+		 SET owner_pid = ?, owner_identity_time = ?, updated_at_unix_nano = ?, resource_key = ?
 		 WHERE protocol = ? AND ip = ? AND port = ?`,
 		request.OwnerProcess.Pid,
 		timeString(request.OwnerProcess.IdentityTime),
 		unixNano(now),
+		request.ResourceKey,
 		request.Protocol,
 		portReservationIPBytes(request.IP),
 		request.Port,
@@ -530,7 +604,7 @@ func (s *Store) inactivePortReservationCandidates(ctx context.Context) ([]PortRe
 	rows, queryErr := db.QueryContext(
 		ctx,
 		`SELECT protocol, ip, port,
-			owner_pid, owner_identity_time, updated_at_unix_nano
+			owner_pid, owner_identity_time, updated_at_unix_nano, resource_key
 		 FROM port_allocations`,
 	)
 	if queryErr != nil {

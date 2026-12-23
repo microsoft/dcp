@@ -155,7 +155,7 @@ func startApiSrv(log logr.Logger) func(cmd *cobra.Command, _ []string) error {
 				return fmt.Errorf("invalid API server listener IP address: %s", address)
 			}
 			reservations := &networking.PortReservationSet{}
-			if reserveErr := reservations.Reserve(apiServerCtx, log, ports.Binding{
+			if reserveErr := reservations.Reserve(apiServerCtx, log, "", ports.Binding{
 				Protocol: string(commonapi.PortProtocolTCP), IP: ip, Port: int32(listenerPort),
 			}); reserveErr != nil {
 				return fmt.Errorf("could not reserve API server listener port: %w", reserveErr)

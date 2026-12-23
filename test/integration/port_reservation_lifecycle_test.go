@@ -725,6 +725,60 @@ func TestLogicalContainerFixedHostPortClaimedBeforeCreation(t *testing.T) {
 	waitPortReservationCount(t, ctx, db, 0)
 }
 
+// Verifies that a persistent LogicalContainer replacing a runtime container takes over the fixed host port claim another
+// live DCP instance recorded for the same container while this instance holds its lease, and releases that instance's
+// remaining claims for the container once the replaced runtime container is removed.
+func TestPersistentLogicalContainerReplacementTakesOverPortClaims(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
+		NamespaceController|LogicalServiceController|LogicalContainerController|PhysicalContainerController|PhysicalContainerImageController,
+		t.Name(), t.TempDir(), TestEnvironmentOptions{ConfigurePortAllocator: true})
+	require.NoError(t, startupErr)
+	t.Setenv(networking.DCP_PORT_ALLOCATOR, "statestore")
+	db := reservationDatabase(t, environment)
+	namespace := createActiveV2NamespaceEx(t, ctx, server.Client, "replaced-port-claims")
+	image := createReadyV2PhysicalContainerImageEx(t, ctx, server.Client, namespace.Name, "image", "replaced-port-claims-image")
+	const runtimeName = "replaced-port-claims-runtime"
+	existingID, runErr := server.ContainerOrchestrator.RunContainer(ctx, containers.RunContainerOptions{
+		CreateContainerOptions: containers.CreateContainerOptions{Name: runtimeName, Image: image.Status.ImageID,
+			Labels: map[string]string{"com.microsoft.developer.usvc-dev.build": "test", "com.microsoft.developer.usvc-dev.lifecycle-key": "previous"}},
+	})
+	require.NoError(t, runErr)
+
+	loopback := netip.MustParseAddr(networking.IPv4LocalhostDefaultAddress)
+	fixed := ports.Binding{Protocol: "TCP", IP: loopback, Port: 26120}
+	outdated := ports.Binding{Protocol: "TCP", IP: loopback, Port: 26121}
+	foreignOwner := startForeignPortReservationOwner(t)
+	require.NoError(t, environment.StateStore.CreateOrUpdatePortReservations(ctx, []statestore.PortReservationRequest{
+		{Binding: fixed, OwnerProcess: foreignOwner, ResourceKey: "containers/" + runtimeName},
+		{Binding: outdated, OwnerProcess: foreignOwner, ResourceKey: "containers/" + runtimeName},
+	}))
+
+	service := &apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: "http", Namespace: namespace.Name},
+		Spec: apiv2.LogicalServiceSpec{AddressAllocationMode: apiv2.ServiceAddressAllocationModeProxyless}}
+	require.NoError(t, server.Client.Create(ctx, service))
+	monitorPID := int64(environment.ResourceLeaseOwner.Pid)
+	container := &apiv2.LogicalContainer{ObjectMeta: metav1.ObjectMeta{Name: "persistent", Namespace: namespace.Name},
+		Spec: apiv2.LogicalContainerSpec{
+			Mode: apiv2.LogicalContainerModePersistent, ContainerName: runtimeName, LifecycleKey: "desired",
+			MonitorPID: &monitorPID, MonitorTimestamp: metav1.NewMicroTime(environment.ResourceLeaseOwner.IdentityTime),
+			Container: &apiv2.LogicalContainerConfig{Image: &apiv2.PhysicalContainerImageConfig{Image: "replaced-port-claims-image"}},
+			Ports: []apiv2.LogicalContainerPort{{LogicalServiceBinding: apiv2.LogicalServiceBinding{Name: "http", ServiceRef: service.Name},
+				ContainerPort: 8080, HostPort: fixed.Port}}}}
+	require.NoError(t, server.Client.Create(ctx, container))
+	running := waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv2.LogicalContainer) (bool, error) {
+		return current.Status.Phase == apiv2.LogicalContainerPhaseRunning, nil
+	})
+	require.NotEqual(t, existingID, running.Status.ContainerID, "the existing runtime container is replaced")
+	waitPortReservationOwnedBy(t, ctx, db, fixed, environment.ResourceLeaseOwner)
+	waitPortReservationCount(t, ctx, db, 1)
+
+	require.NoError(t, server.Client.Delete(ctx, container))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, container)
+	waitPortReservationCount(t, ctx, db, 0)
+}
+
 // Verifies that Container, Executable, and LogicalProcess controllers publish adopted resources
 // without claiming their ports, even when another live DCP owner already claims those bindings.
 func TestAdoptedResourcesDoNotClaimPorts(t *testing.T) {

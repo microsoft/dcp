@@ -488,7 +488,7 @@ func allocateServiceProxies(
 				portAllocationErr = errors.Join(portAllocationErr, bindingsErr)
 				continue
 			}
-			if reserveErr := reservations.Reserve(lifetimeCtx, log, bindings...); reserveErr != nil {
+			if reserveErr := reservations.Reserve(lifetimeCtx, log, "", bindings...); reserveErr != nil {
 				portAllocationErr = errors.Join(portAllocationErr, reserveErr)
 				continue
 			}

@@ -72,7 +72,9 @@ func (reservations *PortReservationSet) GetFreePort(
 
 // Reserve retains declared bindings without requiring them to be currently bindable, claiming all of them or none.
 // Declared claims conflict only with other DCP processes' claims; this process's overlapping claims are accepted.
-func (reservations *PortReservationSet) Reserve(ctx context.Context, log logr.Logger, bindings ...ports.Binding) error {
+// A non-empty resourceKey records the lease key of the persistent resource the bindings are declared for; while this
+// process holds that lease, other processes' claims recorded for the same resource are taken over instead of conflicting.
+func (reservations *PortReservationSet) Reserve(ctx context.Context, log logr.Logger, resourceKey string, bindings ...ports.Binding) error {
 	normalized := make([]ports.Binding, 0, len(bindings))
 	for _, binding := range bindings {
 		binding.IP = binding.IP.Unmap()
@@ -90,7 +92,7 @@ func (reservations *PortReservationSet) Reserve(ctx context.Context, log logr.Lo
 	if len(pending) == 0 {
 		return nil
 	}
-	config, claimed, fallback, reserveErr := reserveSpecificStateStorePorts(ctx, pending, nil, true, log)
+	config, claimed, fallback, reserveErr := reserveSpecificStateStorePorts(ctx, pending, nil, true, resourceKey, log)
 	if reserveErr != nil {
 		if !fallback {
 			return reserveErr

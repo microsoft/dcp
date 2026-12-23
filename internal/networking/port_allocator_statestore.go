@@ -183,14 +183,14 @@ func checkPortAvailableWithStateStore(
 		bindings = append(bindings, ports.Binding{Protocol: string(protocol), IP: ip, Port: port})
 	}
 	probe := func() error { return checkPortCurrentlyBindable(protocol, ips, port) }
-	return reserveSpecificStateStorePorts(ctx, bindings, probe, false, log)
+	return reserveSpecificStateStorePorts(ctx, bindings, probe, false, "", log)
 }
 
 // reserveSpecificStateStorePorts claims every binding outside the excluded ephemeral range in one transaction, or none.
 // A non-nil probe must succeed before claiming. With updateIfExisting, only another process's claims conflict.
 // It returns the bindings that were claimed.
 func reserveSpecificStateStorePorts(
-	ctx context.Context, bindings []ports.Binding, probe func() error, updateIfExisting bool, log logr.Logger,
+	ctx context.Context, bindings []ports.Binding, probe func() error, updateIfExisting bool, resourceKey string, log logr.Logger,
 ) (*stateStorePortAllocationConfig, []ports.Binding, bool, error) {
 	config, shouldFallback, configErr := getStateStorePortAllocationConfig(log)
 	if configErr != nil {
@@ -220,7 +220,9 @@ func reserveSpecificStateStorePorts(
 
 	requests := make([]statestore.PortReservationRequest, 0, len(claimed))
 	for _, binding := range claimed {
-		requests = append(requests, stateStorePortReservationRequest(binding, config.owner))
+		request := stateStorePortReservationRequest(binding, config.owner)
+		request.ResourceKey = resourceKey
+		requests = append(requests, request)
 	}
 	reserve := config.store.CreatePortReservations
 	if updateIfExisting {
@@ -236,6 +238,23 @@ func reserveSpecificStateStorePorts(
 		config.getPortAllocationScan(commonapi.PortProtocol(binding.Protocol), binding.IP).reservedPorts[binding.Port] = struct{}{}
 	}
 	return config, claimed, false, nil
+}
+
+// ReleaseReplacedPortReservations releases the claims other DCP instances recorded for a persistent resource
+// that this instance, holding the resource's lease, has replaced. It does nothing when state store allocation is unavailable.
+func ReleaseReplacedPortReservations(ctx context.Context, resourceKey string, log logr.Logger) error {
+	config, _, configErr := getStateStorePortAllocationConfig(log)
+	if configErr != nil {
+		return nil // Only state store claims record their resource.
+	}
+
+	releaseCtx, cancel := context.WithTimeout(ctx, config.allocationTimeout)
+	defer cancel()
+	if lockErr := stateStorePortReservationLock.Lock(releaseCtx); lockErr != nil {
+		return lockErr
+	}
+	defer stateStorePortReservationLock.Unlock()
+	return config.store.ReleaseReplacedPortReservations(releaseCtx, resourceKey, config.owner)
 }
 
 func formatPortBindings(bindings []ports.Binding) string {

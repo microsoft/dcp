@@ -392,6 +392,7 @@ func handleNewExecutable(
 				if deleteErr := record.Delete(ctx); deleteErr != nil {
 					log.Error(deleteErr, "Could not delete persistent Executable process record", "ResourceKey", record.ResourceKey)
 				}
+				releaseReplacedPortReservations(ctx, exe.GetLeaseKey(), log)
 				return stopChange
 			}
 
@@ -403,6 +404,7 @@ func handleNewExecutable(
 					log.Error(deleteErr, "Could not delete stale persistent Executable process record", "ResourceKey", record.ResourceKey)
 					return r.setExecutableState(exe, apiv1.ExecutableStateFailedToStart)
 				}
+				releaseReplacedPortReservations(ctx, exe.GetLeaseKey(), log)
 			} else {
 				computed, environmentChange := r.computeExecutableEnvironment(ctx, exe, log, runInfo, false)
 				if !computed {
@@ -444,6 +446,7 @@ func handleNewExecutable(
 						log.Error(deleteErr, "Could not delete stale persistent Executable process record", "ResourceKey", record.ResourceKey)
 						return environmentChange | r.setExecutableState(exe, apiv1.ExecutableStateFailedToStart)
 					}
+					releaseReplacedPortReservations(ctx, exe.GetLeaseKey(), log)
 					if environmentChange != noChange {
 						return environmentChange
 					}
@@ -1245,7 +1248,8 @@ func (r *ExecutableReconciler) createEndpoints(
 
 	if ecc.claimProducerPorts {
 		// The producer is already running, so a failed claim affects only coordination with other DCP instances.
-		reservationErr := reserveServiceProducerEndpointPort(ctx, r, owner, serviceProducer, serviceProducer.Address, serviceProducer.Port, log)
+		reservationErr := reserveServiceProducerEndpointPort(ctx, r, owner, serviceProducer, serviceProducer.Address, serviceProducer.Port,
+			executablePortResourceKey(owner.(*apiv1.Executable)), log)
 		if reservationErr != nil {
 			log.Info("Could not reserve running Executable producer port", "Cause", reservationErr.Error())
 		}
@@ -1401,6 +1405,14 @@ func (r *ExecutableReconciler) computeEffectiveInvocationArgs(
 	return nil
 }
 
+// executablePortResourceKey returns the lease key recorded on a persistent Executable's port claims, or empty.
+func executablePortResourceKey(exe *apiv1.Executable) string {
+	if !exe.Spec.EffectiveMode().ShouldReuseExisting() {
+		return ""
+	}
+	return exe.GetLeaseKey()
+}
+
 // Computes effective environment and invocation arguments for the Executable.
 // Fixed producer ports are claimed only when the caller will launch a process; adoption candidates own existing bindings.
 // Returned value indicates whether the method was successful or not, together with objectChange that indicates
@@ -1444,7 +1456,8 @@ func (r *ExecutableReconciler) computeExecutableEnvironment(
 			continue
 		}
 		// A missing Service must not prevent startup; its protocol is reserved once available.
-		reserveErr := reserveServiceProducerEndpointPort(ctx, r.NoCacheClient, exe, producer, producer.Address, producer.Port, log)
+		reserveErr := reserveServiceProducerEndpointPort(ctx, r.NoCacheClient, exe, producer, producer.Address, producer.Port,
+			executablePortResourceKey(exe), log)
 		if errors.Is(reserveErr, statestore.ErrPortReservationHeld) && !deleting {
 			log.Info("Fixed Executable producer port is reserved by another DCP instance, retrying startup", "Cause", reserveErr.Error())
 			// Another instance usually holds the port for a while, so retry no sooner than the long reconciliation delay.

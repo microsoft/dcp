@@ -352,6 +352,7 @@ func handleLogicalProcessPhysical(
 			return additionalReconciliationNeeded
 		}
 		data.pendingRecord = nil
+		releaseReplacedPortReservations(ctx, resource.GetLeaseKey(), log)
 		for portIndex, port := range data.portData(resource) {
 			if resource.Spec.Ports[portIndex].Port == 0 {
 				continue
@@ -900,7 +901,11 @@ func (r *LogicalProcessReconciler) prepareLogicalProcessValues(
 	for portIndex, port := range resource.Spec.Ports {
 		requests[portIndex] = logicalPortRequest{binding: port.LogicalServiceBinding, address: port.Address, port: port.Port}
 	}
-	ports, prepareErr := prepareLogicalPorts(ctx, r.Client, r.NoCacheClient, resource, requests, claimFixedPorts, log)
+	resourceKey := ""
+	if resource.Spec.EffectiveMode() == apiv2.LogicalProcessModePersistent {
+		resourceKey = resource.GetLeaseKey()
+	}
+	ports, prepareErr := prepareLogicalPorts(ctx, r.Client, r.NoCacheClient, resource, requests, claimFixedPorts, resourceKey, log)
 	if prepareErr != nil {
 		log.Error(prepareErr, "Failed to prepare logical process ports")
 		data.reason, data.message = apiv2.LogicalProcessReasonStarting, prepareErr.Error()
@@ -982,7 +987,11 @@ func (r *LogicalProcessReconciler) prepareLogicalProcess(
 			enqueueProcessOutputCleanup(r.outputCleanupQueue,
 				r.Log.WithValues("LogicalProcess", resource.NamespacedName(), "ResourceUID", resource.UID),
 				record.StdOutFile, record.StdErrFile)
-			return r.config.StateStore.DeletePersistentProcess(ctx, resource.GetLeaseKey())
+			if deleteErr := r.config.StateStore.DeletePersistentProcess(ctx, resource.GetLeaseKey()); deleteErr != nil {
+				return deleteErr
+			}
+			releaseReplacedPortReservations(ctx, resource.GetLeaseKey(), log)
+			return nil
 		}
 		if runningErr != nil {
 			return runningErr

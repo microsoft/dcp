@@ -478,6 +478,9 @@ func handleNewContainer(
 					log.Error(removeErr, "Could not remove existing container")
 					return change | additionalReconciliationNeeded
 				}
+				if resourceKey := containerPortResourceKey(container); resourceKey != "" {
+					releaseReplacedPortReservations(ctx, resourceKey, log)
+				}
 			}
 		}
 	}
@@ -1394,7 +1397,7 @@ func (r *ContainerReconciler) startContainerWithOrchestrator(container *apiv1.Co
 					return bindingsErr
 				}
 				reservations, _ := workloadPortReservations.LoadOrStore(container.UID, &networking.PortReservationSet{})
-				if reserveErr := reservations.Reserve(startupCtx, log, bindings...); reserveErr != nil {
+				if reserveErr := reservations.Reserve(startupCtx, log, containerPortResourceKey(container), bindings...); reserveErr != nil {
 					return fmt.Errorf("reserve fixed container host port: %w", reserveErr)
 				}
 			}
@@ -1765,6 +1768,14 @@ func (r *ContainerReconciler) acquirePersistentContainerResourceLease(
 
 	log.V(1).Info("Acquired resource lease", "ResourceKey", lease.ResourceKey)
 	return nil
+}
+
+// containerPortResourceKey returns the lease key recorded on a persistent Container's port claims, or empty.
+func containerPortResourceKey(container *apiv1.Container) string {
+	if container.Spec.EffectiveMode() != apiv1.ContainerModePersistent {
+		return ""
+	}
+	return container.GetLeaseKey()
 }
 
 func (r *ContainerReconciler) verifyPersistentContainerResourceLeaseHeld(ctx context.Context, container *apiv1.Container, log logr.Logger) error {
@@ -2593,7 +2604,8 @@ func (r *ContainerReconciler) createEndpoints(
 			bindAddress = networking.IPv4LocalhostDefaultAddress
 		}
 		// The container already publishes this binding, so a failed claim affects only coordination with other DCP instances.
-		reservationErr := reserveServiceProducerEndpointPort(ctx, r, owner, serviceProducer, bindAddress, hostPort, log)
+		reservationErr := reserveServiceProducerEndpointPort(ctx, r, owner, serviceProducer, bindAddress, hostPort,
+			containerPortResourceKey(owner.(*apiv1.Container)), log)
 		if reservationErr != nil {
 			log.Info("Could not reserve published Container host port", "Cause", reservationErr.Error())
 		}

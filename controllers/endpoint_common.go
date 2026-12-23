@@ -26,6 +26,7 @@ import (
 
 	apiv1 "github.com/microsoft/dcp/api/v1"
 	"github.com/microsoft/dcp/internal/networking"
+	"github.com/microsoft/dcp/internal/statestore"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/logger"
 	"github.com/microsoft/dcp/pkg/ports"
@@ -159,6 +160,7 @@ func SetupEndpointIndexWithManager(mgr ctrl.Manager) error {
 // reserveServiceProducerEndpointPort claims a producer's binding using its Service's protocol, retaining the claim
 // under the producer's UID until releaseWorkloadPortReservations. A producer whose Service does not exist yet is not
 // claimed; the claim is made once the Service is created and the producer reconciles again.
+// resourceKey is the producer's lease key when it is a persistent resource, or empty.
 func reserveServiceProducerEndpointPort(
 	ctx context.Context,
 	client ctrl_client.Reader,
@@ -166,6 +168,7 @@ func reserveServiceProducerEndpointPort(
 	serviceProducer commonapi.ServiceProducer,
 	address string,
 	port int32,
+	resourceKey string,
 	log logr.Logger,
 ) error {
 	normalizedAddress, addressErr := networking.NormalizePortAllocationAddress(address)
@@ -193,11 +196,22 @@ func reserveServiceProducerEndpointPort(
 	if bindingsErr != nil {
 		return bindingsErr
 	}
-	if reserveErr := reservations.Reserve(ctx, log, bindings...); reserveErr != nil {
+	if reserveErr := reservations.Reserve(ctx, log, resourceKey, bindings...); reserveErr != nil {
 		return reserveErr
 	}
 	endpointPortReservations.Store(key, reservations)
 	return nil
+}
+
+// releaseReplacedPortReservations releases the claims other DCP instances recorded for a persistent resource this
+// instance has replaced. A failure is logged only: the claims remain until their owner releases them or exits.
+func releaseReplacedPortReservations(ctx context.Context, resourceKey string, log logr.Logger) {
+	releaseErr := networking.ReleaseReplacedPortReservations(ctx, resourceKey, log)
+	if errors.Is(releaseErr, statestore.ErrResourceLeaseNotHeld) {
+		log.V(1).Info("Not releasing port reservations held for the replaced resource because this instance does not hold its lease", "ResourceKey", resourceKey)
+	} else if releaseErr != nil {
+		log.Error(releaseErr, "Could not release port reservations held for the replaced resource", "ResourceKey", resourceKey)
+	}
 }
 
 // portReservationBindings returns the bindings claimed for a listener on address, one for each claimed IP.

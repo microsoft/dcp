@@ -1181,6 +1181,9 @@ func (r *PhysicalContainerReconciler) createPhysicalContainer(
 			r.queuePhysicalContainerDataResult(container, stateKey, data)
 			return
 		}
+		if resourceKey := physicalContainerPortResourceKey(container); resourceKey != "" {
+			releaseReplacedPortReservations(ctx, resourceKey, log)
+		}
 	}
 
 	containerID, createErr := r.orchestrator.CreateContainer(ctx, createOptions)
@@ -1849,7 +1852,17 @@ func (r *PhysicalContainerReconciler) reservePhysicalContainerHostPorts(
 		return nil
 	}
 	reservations, _ := workloadPortReservations.LoadOrStore(container.UID, &networking.PortReservationSet{})
-	return reservations.Reserve(ctx, log, bindings...)
+	return reservations.Reserve(ctx, log, physicalContainerPortResourceKey(container), bindings...)
+}
+
+// physicalContainerPortResourceKey returns the lease key of the persistent LogicalContainer whose runtime container
+// a retained PhysicalContainer runs, or empty. That LogicalContainer holds the lease while the PhysicalContainer starts.
+func physicalContainerPortResourceKey(container *apiv2.PhysicalContainer) string {
+	if container.Spec.Container == nil || !container.Spec.Container.RetainRuntimeContainer {
+		return ""
+	}
+	logicalContainer := apiv2.LogicalContainer{Spec: apiv2.LogicalContainerSpec{ContainerName: container.Spec.Container.ContainerName}}
+	return logicalContainer.GetLeaseKey()
 }
 
 // releasePhysicalContainerHostPorts releases the fixed host ports claimed for a PhysicalContainer.

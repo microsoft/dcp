@@ -221,7 +221,7 @@ func prepareProjectValues(
 	requests []logicalPortRequest, arguments []string, environment []commonapi.EnvVar, processLaunch bool,
 	checkPorts func([]logicalPortData) error, log logr.Logger,
 ) (prepared []logicalPortData, resolvedArgs []string, resolvedEnv []commonapi.EnvVar, preparationErr error) {
-	ports, prepareErr := prepareLogicalPorts(ctx, apiClient, reader, resource, requests, processLaunch, log)
+	ports, prepareErr := prepareLogicalPorts(ctx, apiClient, reader, resource, requests, processLaunch, "", log)
 	if prepareErr != nil {
 		log.Error(prepareErr, "Failed to prepare Project ports")
 		data.reason, data.message = apiv2.ProjectReasonPreparing, prepareErr.Error()
