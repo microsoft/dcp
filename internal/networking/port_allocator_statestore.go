@@ -100,10 +100,11 @@ func loadStateStorePortAllocationConfig(log logr.Logger) (*stateStorePortAllocat
 	}, false, nil
 }
 
-// allocatePortFromStateStoreRange claims a port on every IP after verifying that it is bindable on each of them.
+// allocatePortFromStateStoreRange claims a port other than excludedPorts on every IP after verifying that it is
+// bindable on each of them.
 // Claims are strict: a candidate overlapping any active claim, including this process's own, is skipped.
 func allocatePortFromStateStoreRange(
-	ctx context.Context, protocol commonapi.PortProtocol, ips []netip.Addr, log logr.Logger,
+	ctx context.Context, protocol commonapi.PortProtocol, ips []netip.Addr, excludedPorts []int32, log logr.Logger,
 ) (int32, *stateStorePortAllocationConfig, bool, error) {
 	config, shouldFallback, configErr := getStateStorePortAllocationConfig(log)
 	if configErr != nil {
@@ -125,6 +126,10 @@ func allocatePortFromStateStoreRange(
 		additionalScans = append(additionalScans, config.getPortAllocationScan(protocol, ip))
 	}
 	clear(candidates.attemptedPorts)
+	// Attempted ports are skipped only for this allocation, so excluded ports remain available to other owners.
+	for _, excludedPort := range excludedPorts {
+		candidates.attemptedPorts[excludedPort] = struct{}{}
+	}
 	for {
 		if ctxErr := allocationCtx.Err(); ctxErr != nil {
 			return 0, nil, shouldFallback, ctxErr

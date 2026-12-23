@@ -303,6 +303,30 @@ func TestLocalhostClaimsEveryLoopbackAddress(t *testing.T) {
 	require.Zero(t, portReservationCount(t, ctx, db))
 }
 
+// Verifies that PortReservationSet.GetFreePort never selects ports excluded from an allocation, even when they are the
+// only candidates, and that the exclusion applies to that allocation only.
+func TestPortReservationGetFreePortSkipsExcludedPorts(t *testing.T) {
+	ctx, store, _ := newPortReservationTestStore(t)
+	var owner PortReservationSet
+	defer owner.Release(ctx, log)
+	for range 3 {
+		port, allocationErr := owner.GetFreePort(ctx, commonapi.PortProtocolTCP, IPv4LocalhostDefaultAddress, log, 26010, 26011, 26012)
+		require.NoError(t, allocationErr)
+		require.Greater(t, port, int32(26012))
+	}
+	owner.Release(ctx, log)
+
+	t.Setenv(DCP_PORT_ALLOCATION_RANGE, "26010-26010")
+	processOwner, processErr := process.This()
+	require.NoError(t, processErr)
+	ConfigureStateStorePortAllocator(store, processOwner)
+	_, excludedErr := owner.GetFreePort(ctx, commonapi.PortProtocolTCP, IPv4LocalhostDefaultAddress, log, 26010)
+	require.ErrorContains(t, excludedErr, "could not find an available port")
+	port, allocationErr := owner.GetFreePort(ctx, commonapi.PortProtocolTCP, IPv4LocalhostDefaultAddress, log)
+	require.NoError(t, allocationErr)
+	require.Equal(t, int32(26010), port)
+}
+
 // Verifies that a bind probe failing for a reason unrelated to the port fails allocation without excluding the
 // candidate, so later allocations can still use the configured range.
 func TestStateStorePortAllocationDoesNotExcludeUnrelatedProbeFailures(t *testing.T) {
@@ -455,7 +479,7 @@ func TestPortAllocationMruFallbackHonorsCallerContext(t *testing.T) {
 	defer cancelExpired()
 	for _, callerCtx := range []context.Context{cancelledCtx, expiredCtx} {
 		port, allocationErr := allocateRandomEphemeralPortWithMruFile(callerCtx, commonapi.PortProtocolTCP,
-			[]netip.Addr{netip.MustParseAddr(IPv4LocalhostDefaultAddress)}, log)
+			[]netip.Addr{netip.MustParseAddr(IPv4LocalhostDefaultAddress)}, nil, log)
 		require.ErrorIs(t, allocationErr, callerCtx.Err())
 		require.Zero(t, port)
 		fallbackPort, fallbackErr := GetFreePort(callerCtx, commonapi.PortProtocolTCP, IPv4LocalhostDefaultAddress, log)
@@ -473,7 +497,7 @@ func TestPortAllocationMruFallbackHonorsCallerContext(t *testing.T) {
 	require.NoError(t, writeErr)
 	require.NoError(t, mru.Unlock())
 	port, timeoutFallbackErr := allocateRandomEphemeralPortWithMruFile(ctx, commonapi.PortProtocolTCP,
-		[]netip.Addr{netip.MustParseAddr(IPv4LocalhostDefaultAddress)}, log)
+		[]netip.Addr{netip.MustParseAddr(IPv4LocalhostDefaultAddress)}, nil, log)
 	require.NoError(t, timeoutFallbackErr)
 	require.Positive(t, port)
 	require.NoError(t, ctx.Err())

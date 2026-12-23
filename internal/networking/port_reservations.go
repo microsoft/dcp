@@ -38,8 +38,9 @@ var portReservations = struct {
 
 // GetFreePort allocates a port and retains its exact bindings and allocation backend for release.
 // Localhost and an omitted address are claimed on every loopback IP, together or not at all.
+// The allocation never selects excludedPorts, such as ports the owner declares for its other listeners.
 func (reservations *PortReservationSet) GetFreePort(
-	ctx context.Context, protocol commonapi.PortProtocol, address string, log logr.Logger,
+	ctx context.Context, protocol commonapi.PortProtocol, address string, log logr.Logger, excludedPorts ...int32,
 ) (int32, error) {
 	protocol = NormalizePortProtocol(protocol)
 	ips, ipsErr := PortReservationIPs(address)
@@ -50,10 +51,10 @@ func (reservations *PortReservationSet) GetFreePort(
 		return 0, lockErr
 	}
 	defer portReservations.Unlock()
-	port, config, fallback, allocationErr := allocatePortFromStateStoreRange(ctx, protocol, ips, log)
+	port, config, fallback, allocationErr := allocatePortFromStateStoreRange(ctx, protocol, ips, excludedPorts, log)
 	if allocationErr != nil && fallback {
 		log.V(1).Info("State store port allocation unavailable, using MRU allocation", "Error", allocationErr)
-		port, allocationErr = allocateRandomEphemeralPortWithMruFile(ctx, protocol, ips, log)
+		port, allocationErr = allocateRandomEphemeralPortWithMruFile(ctx, protocol, ips, excludedPorts, log)
 	}
 	if allocationErr != nil {
 		return 0, allocationErr

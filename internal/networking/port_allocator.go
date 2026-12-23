@@ -25,7 +25,7 @@ func GetFreePort(ctx context.Context, protocol commonapi.PortProtocol, address s
 		return 0, ipsErr
 	}
 
-	stateStorePort, _, shouldFallback, stateStoreErr := allocatePortFromStateStoreRange(ctx, protocol, ips, log)
+	stateStorePort, _, shouldFallback, stateStoreErr := allocatePortFromStateStoreRange(ctx, protocol, ips, nil, log)
 	if stateStoreErr == nil {
 		return stateStorePort, nil
 	}
@@ -33,7 +33,7 @@ func GetFreePort(ctx context.Context, protocol commonapi.PortProtocol, address s
 		return 0, stateStoreErr
 	}
 	log.V(1).Info("Warning: state store port allocation failed, falling back to MRU port allocation", "Error", stateStoreErr.Error())
-	return allocateRandomEphemeralPortWithMruFile(ctx, protocol, ips, log)
+	return allocateRandomEphemeralPortWithMruFile(ctx, protocol, ips, nil, log)
 }
 
 func CheckPortAvailable(ctx context.Context, protocol commonapi.PortProtocol, address string, port int32, log logr.Logger) error {

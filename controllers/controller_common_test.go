@@ -29,6 +29,7 @@ import (
 	apiv1 "github.com/microsoft/dcp/api/v1"
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/networking"
+	"github.com/microsoft/dcp/internal/statestore"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/logger"
@@ -72,6 +73,43 @@ func TestOwnerResourceLogUsesRegisteredType(t *testing.T) {
 		require.NoError(t, file.Close())
 		require.NoError(t, readErr)
 		require.Contains(t, string(contents), "Forwarded owner diagnostic")
+	}
+}
+
+// Verifies that prepareLogicalPorts never gives a dynamic port a port that the same owner declares for a later request,
+// whether or not fixed ports are claimed during preparation.
+func TestPrepareLogicalPortsDynamicPortsAvoidDeclaredPorts(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, 0)
+	defer cancel()
+	storeDirectory := t.TempDir()
+	require.NoError(t, usvc_io.EnsureRestrictedDirectory(storeDirectory, osutil.PermissionOnlyOwnerReadWriteTraverse))
+	store, openErr := statestore.Open(ctx, statestore.Options{Path: filepath.Join(storeDirectory, "state.sqlite3")})
+	require.NoError(t, openErr)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	owner, ownerErr := process.This()
+	require.NoError(t, ownerErr)
+	t.Setenv(networking.DCP_PORT_ALLOCATOR, "statestore")
+	// The declared port is the only candidate, so a dynamic allocation can succeed only by taking it.
+	t.Setenv(networking.DCP_PORT_ALLOCATION_RANGE, "26120-26120")
+	networking.ConfigureStateStorePortAllocator(store, owner)
+	t.Cleanup(func() { networking.ConfigureStateStorePortAllocator(nil, process.ProcessHandle{}) })
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv2.AddToScheme(scheme))
+	namespace := "namespace"
+	apiClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		&apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: "dynamic", Namespace: namespace}},
+		&apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: "fixed", Namespace: namespace}},
+	).Build()
+	logicalProcess := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: namespace}}
+	requested := []logicalPortRequest{
+		{binding: apiv2.LogicalServiceBinding{Name: "dynamic", ServiceRef: "dynamic"}, address: networking.IPv4LocalhostDefaultAddress},
+		{binding: apiv2.LogicalServiceBinding{Name: "fixed", ServiceRef: "fixed"}, address: networking.IPv4LocalhostDefaultAddress, port: 26120},
+	}
+	for _, claimFixedPorts := range []bool{false, true} {
+		prepared, prepareErr := prepareLogicalPorts(ctx, apiClient, apiClient, logicalProcess, requested, claimFixedPorts, logr.Discard())
+		require.ErrorContains(t, prepareErr, "could not find an available port", "claimFixedPorts=%t", claimFixedPorts)
+		require.Empty(t, prepared)
 	}
 }
 

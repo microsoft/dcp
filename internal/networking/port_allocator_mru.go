@@ -25,9 +25,10 @@ import (
 // ephemeralPortProbeAttempts bounds retries when an OS-selected port is occupied on another probe address.
 const ephemeralPortProbeAttempts = 5
 
-// allocateRandomEphemeralPortWithMruFile allocates a port bindable on every IP and records it in the MRU file for ips[0].
+// allocateRandomEphemeralPortWithMruFile allocates a port other than excludedPorts that is bindable on every IP,
+// and records it in the MRU file for ips[0].
 func allocateRandomEphemeralPortWithMruFile(
-	ctx context.Context, protocol commonapi.PortProtocol, ips []netip.Addr, log logr.Logger,
+	ctx context.Context, protocol commonapi.PortProtocol, ips []netip.Addr, excludedPorts []int32, log logr.Logger,
 ) (int32, error) {
 	if callerErr := ctx.Err(); callerErr != nil {
 		return 0, callerErr
@@ -45,7 +46,7 @@ func allocateRandomEphemeralPortWithMruFile(
 		if packageMruPortFile.params.failOnPortFileError {
 			return 0, err
 		} else {
-			return getRandomBindableEphemeralPort(protocol, ips)
+			return getRandomBindableEphemeralPort(protocol, ips, excludedPorts)
 		}
 	}
 
@@ -79,7 +80,7 @@ func allocateRandomEphemeralPortWithMruFile(
 		}()
 
 		for i := 0; i < packageMruPortFile.params.portAllocationsPerRound; i++ {
-			port, portErr := getRandomBindableEphemeralPort(protocol, ips)
+			port, portErr := getRandomBindableEphemeralPort(protocol, ips, excludedPorts)
 			if portErr != nil {
 				return false, portErr
 			}
@@ -232,13 +233,17 @@ func checkPortCurrentlyBindable(protocol commonapi.PortProtocol, ips []netip.Add
 	return nil
 }
 
-// getRandomBindableEphemeralPort returns an OS-selected port on ips[0] that is bindable on every IP.
-func getRandomBindableEphemeralPort(protocol commonapi.PortProtocol, ips []netip.Addr) (int32, error) {
+// getRandomBindableEphemeralPort returns an OS-selected port other than excludedPorts on ips[0] that is bindable on every IP.
+func getRandomBindableEphemeralPort(protocol commonapi.PortProtocol, ips []netip.Addr, excludedPorts []int32) (int32, error) {
 	var probeErr error
 	for attempt := 0; attempt < ephemeralPortProbeAttempts; attempt++ {
 		port, portErr := bindAndClose(protocol, netip.AddrPortFrom(ips[0], 0))
 		if portErr != nil {
 			return 0, portErr
+		}
+		if std_slices.Contains(excludedPorts, port) {
+			probeErr = fmt.Errorf("port %d is excluded from this allocation", port)
+			continue
 		}
 		probeErr = checkPortCurrentlyBindable(protocol, ips, port)
 		if probeErr == nil {

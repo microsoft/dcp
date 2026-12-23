@@ -243,7 +243,14 @@ func portForServingFromExecutable(
 			return 0, errServiceDoesNotExist{Service: serviceName, ContextObject: exe.NamespacedName()}
 		}
 
-		port, err := reservations.GetFreePort(ctx, svc.Spec.Protocol, sp.Address, log)
+		// The port must not be one the Executable declares for another service, whether or not it is claimed yet.
+		var declaredPorts []int32
+		for _, producer := range servicesProduced {
+			if producer.Port != 0 {
+				declaredPorts = append(declaredPorts, producer.Port)
+			}
+		}
+		port, err := reservations.GetFreePort(ctx, svc.Spec.Protocol, sp.Address, log, declaredPorts...)
 		if err != nil {
 			return 0, fmt.Errorf(
 				"could not allocate a port for service '%s' with desired address '%s': %w",

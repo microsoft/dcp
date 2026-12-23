@@ -115,6 +115,13 @@ func prepareLogicalPorts(
 			reservations.Release(ctx, log)
 		}
 	}()
+	// Dynamic ports must not take a port the owner declares for another listener, whether or not it is claimed yet.
+	var declaredPorts []int32
+	for _, request := range requested {
+		if request.port != 0 {
+			declaredPorts = append(declaredPorts, request.port)
+		}
+	}
 	prepared = make([]logicalPortData, 0, len(requested))
 	for _, request := range requested {
 		port := logicalPortForSelection(owner, request, logicalPortSelection{})
@@ -153,7 +160,7 @@ func prepareLogicalPorts(
 		port.protocol = service.Spec.EffectiveProtocol()
 		port.reservations = reservations
 		if port.Port == 0 {
-			allocatedPort, allocationErr := reservations.GetFreePort(ctx, port.protocol, port.Address, log)
+			allocatedPort, allocationErr := reservations.GetFreePort(ctx, port.protocol, port.Address, log, declaredPorts...)
 			if allocationErr != nil {
 				return prepared, fmt.Errorf("allocate logical port %q: %w", port.Name, allocationErr)
 			}
