@@ -112,7 +112,7 @@ func TestExecuteTemplateUnparsableInput(t *testing.T) {
 }
 
 // Verifies that a portForServing template for an Executable never allocates a port that the Executable declares for
-// another service, even when that is the only candidate.
+// another service, even when that is the only candidate, and reports the failed allocation as a permanent error.
 func TestExecutablePortForServingAvoidsDeclaredProducerPorts(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, 0)
 	defer cancel()
@@ -142,8 +142,8 @@ func TestExecutablePortForServingAvoidsDeclaredProducerPorts(t *testing.T) {
 	tmpl, tmplErr := templating.NewSpecValueTemplate(ctx, apiClient, exe, map[types.NamespacedName]int32{}, reservations, logr.Discard())
 	require.NoError(t, tmplErr)
 	const input = `{{portForServing "dynamic"}}`
-	// A failed allocation leaves the value unsubstituted instead of returning an error.
 	result, executeErr := templating.ExecuteTemplate(tmpl, exe, input, "argument", logr.Discard())
-	require.NoError(t, executeErr)
-	require.Equal(t, input, result)
+	require.ErrorContains(t, executeErr, "could not allocate a port for service")
+	require.False(t, templating.IsTransientTemplateError(executeErr))
+	require.Empty(t, result)
 }

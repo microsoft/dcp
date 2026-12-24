@@ -43,6 +43,7 @@ import (
 	"github.com/microsoft/dcp/pkg/maps"
 	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/pointers"
+	"github.com/microsoft/dcp/pkg/ports"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/resiliency"
 	"github.com/microsoft/dcp/pkg/slices"
@@ -448,6 +449,9 @@ func handleNewExecutable(
 					}
 					releaseReplacedPortReservations(ctx, exe.GetLeaseKey(), log)
 					if environmentChange != noChange {
+						if unsavedRunInfo {
+							releaseWorkloadPortReservations(ctx, exe.UID, log)
+						}
 						return environmentChange
 					}
 				} else {
@@ -569,14 +573,14 @@ func ensureExecutableFinalState(
 	log logr.Logger,
 ) objectChange {
 	change := r.setExecutableState(exe, desiredState)
+	// Claims express intended use, so a final state releases them even when process cleanup was not confirmed.
+	defer releaseWorkloadPortReservations(ctx, exe.UID, log)
 	if runInfo == nil {
 		return change // See ensureExecutableRunningState() for explanation
 	}
 
 	change |= runInfo.ApplyTo(exe, log) // Ensure the status matches the current state.
 	r.disableEndpointsAndHealthProbes(ctx, exe, runInfo, log)
-	// Claims express intended use, so a final state releases them even when process cleanup was not confirmed.
-	releaseWorkloadPortReservations(ctx, exe.UID, log)
 	return change
 }
 
@@ -1451,13 +1455,26 @@ func (r *ExecutableReconciler) computeExecutableEnvironment(
 		}
 		return false, additionalReconciliationNeeded
 	}
-	for _, producer := range producers {
-		if !claimFixedProducerPorts || producer.Port == 0 {
-			continue
+	if claimFixedProducerPorts {
+		var fixedBindings []ports.Binding
+		for _, producer := range producers {
+			if producer.Port == 0 {
+				continue
+			}
+			producerBindings, bindingsErr := serviceProducerPortBindings(ctx, r.NoCacheClient, producer, producer.Address, producer.Port)
+			if bindingsErr != nil {
+				log.Error(bindingsErr, "Could not determine fixed Executable producer port bindings before startup")
+				markExecutableFailed()
+				return false, statusChanged
+			}
+			// A missing Service must not prevent startup; its protocol is reserved once available.
+			if len(producerBindings) == 0 {
+				log.V(1).Info("Deferring producer port reservation until its Service is available",
+					"Service", producer.ServiceNamespacedName().String())
+			}
+			fixedBindings = append(fixedBindings, producerBindings...)
 		}
-		// A missing Service must not prevent startup; its protocol is reserved once available.
-		reserveErr := reserveServiceProducerEndpointPort(ctx, r.NoCacheClient, exe, producer, producer.Address, producer.Port,
-			executablePortResourceKey(exe), log)
+		reserveErr := reservations.Reserve(ctx, log, executablePortResourceKey(exe), fixedBindings...)
 		if errors.Is(reserveErr, statestore.ErrPortReservationHeld) && !deleting {
 			log.Info("Fixed Executable producer port is reserved by another DCP instance, retrying startup", "Cause", reserveErr.Error())
 			// Another instance usually holds the port for a while, so retry no sooner than the long reconciliation delay.
@@ -1465,7 +1482,7 @@ func (r *ExecutableReconciler) computeExecutableEnvironment(
 			return false, r.setExecutableState(exe, apiv1.ExecutableStateStarting) | additionalReconciliationNeeded
 		}
 		if reserveErr != nil {
-			log.Error(reserveErr, "Could not reserve fixed Executable producer port before startup")
+			log.Error(reserveErr, "Could not reserve fixed Executable producer ports before startup")
 			markExecutableFailed()
 			return false, statusChanged
 		}

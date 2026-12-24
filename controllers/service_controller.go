@@ -33,6 +33,7 @@ import (
 	apiv1 "github.com/microsoft/dcp/api/v1"
 	"github.com/microsoft/dcp/internal/networking"
 	"github.com/microsoft/dcp/internal/proxy"
+	"github.com/microsoft/dcp/internal/statestore"
 	"github.com/microsoft/dcp/internal/telemetry"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
@@ -278,6 +279,7 @@ func (r *ServiceReconciler) ensureServiceEffectiveAddressAndPort(ctx context.Con
 		psd, proxyStartErr := r.startProxyIfNeeded(ctx, svc, log)
 		if proxyStartErr != nil {
 			if psd.startAttempts >= MaxServiceStartAttempts {
+				proxyStartErr = serviceStartFailureCause(proxyStartErr)
 				if networking.IsEphemeralPort(svc.Spec.Port) {
 					start, end, _ := networking.GetEphemeralPortRange()
 					log.Error(
@@ -444,6 +446,18 @@ func (r *ServiceReconciler) startProxyIfNeeded(ctx context.Context, svc *apiv1.S
 
 	psd.proxies = proxies
 	return psd, nil
+}
+
+// serviceStartFailureCause adds what is known about the port's state to the error that ended service startup attempts.
+func serviceStartFailureCause(startErr error) error {
+	switch {
+	case errors.Is(startErr, statestore.ErrPortReservationHeld):
+		return fmt.Errorf("another DCP instance has reserved the service port: %w", startErr)
+	case networking.IsPortUnavailableError(startErr):
+		return fmt.Errorf("the service port is in use by an unknown process or is restricted by the operating system: %w", startErr)
+	default:
+		return startErr
+	}
 }
 
 // Allocates (but does not start) proxy instances for the given service.

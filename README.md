@@ -79,7 +79,8 @@ Claims use the listener's bind IP, not its advertised client address; for exampl
 A container port with no host IP is claimed on `127.0.0.1`, where container orchestrators publish it.
 Requests for `localhost` or an omitted address must be bindable on, and are claimed on, every loopback address that `localhost` resolves to; the claims succeed together or not at all.
 DCP's own automatic allocations never overlap an existing claim, including one made by the same DCP process, while declared fixed ports conflict only with other DCP processes' claims.
-A workload whose declared fixed port is claimed by another DCP process waits and retries startup instead of failing.
+A workload whose declared fixed port is claimed by another DCP process waits and retries startup instead of failing, without holding claims on its other fixed ports.
+A Service whose port stays unavailable fails after a limited number of attempts and reports whether another DCP process has claimed the port or an unknown process is using it.
 A workload's dynamically allocated ports never take a port it declares for another of its listeners.
 Declared claims of persistent Containers, Executables, and LogicalProcesses, and of the PhysicalContainers created for persistent LogicalContainers, record the resource's lease key.
 A DCP process that holds a persistent resource's lease takes over other DCP processes' conflicting claims recorded for that resource, and releases their remaining claims for it once it has removed the container or process it replaces.

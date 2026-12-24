@@ -46,6 +46,7 @@ import (
 	"github.com/microsoft/dcp/pkg/maps"
 	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/pointers"
+	"github.com/microsoft/dcp/pkg/ports"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/resiliency"
 	"github.com/microsoft/dcp/pkg/slices"
@@ -1383,6 +1384,7 @@ func (r *ContainerReconciler) startContainerWithOrchestrator(container *apiv1.Co
 				return leaseErr
 			}
 
+			var fixedBindings []ports.Binding
 			for _, port := range rcd.runSpec.Ports {
 				if port.HostPort == 0 {
 					continue
@@ -1392,12 +1394,15 @@ func (r *ContainerReconciler) startContainerWithOrchestrator(container *apiv1.Co
 					// Container orchestrators publish ports without a host IP on IPv4 loopback.
 					address = networking.IPv4LocalhostDefaultAddress
 				}
-				bindings, bindingsErr := portReservationBindings(port.Protocol, address, port.HostPort)
+				portBindings, bindingsErr := portReservationBindings(port.Protocol, address, port.HostPort)
 				if bindingsErr != nil {
 					return bindingsErr
 				}
+				fixedBindings = append(fixedBindings, portBindings...)
+			}
+			if len(fixedBindings) > 0 {
 				reservations, _ := workloadPortReservations.LoadOrStore(container.UID, &networking.PortReservationSet{})
-				if reserveErr := reservations.Reserve(startupCtx, log, containerPortResourceKey(container), bindings...); reserveErr != nil {
+				if reserveErr := reservations.Reserve(startupCtx, log, containerPortResourceKey(container), fixedBindings...); reserveErr != nil {
 					return fmt.Errorf("reserve fixed container host port: %w", reserveErr)
 				}
 			}

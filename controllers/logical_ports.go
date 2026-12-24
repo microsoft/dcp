@@ -50,6 +50,7 @@ type logicalPortSelection struct {
 	allocatedPort int32
 	protocol      commonapi.PortProtocol
 	reservations  *networking.PortReservationSet
+	resourceKey   string
 }
 
 func logicalPortForSelection(owner ctrl_client.Object, request logicalPortRequest, selection logicalPortSelection) logicalPortData {
@@ -66,13 +67,13 @@ func logicalPortForSelection(owner ctrl_client.Object, request logicalPortReques
 		port = selection.allocatedPort
 	}
 	return logicalPortData{ServingPort: templating.ServingPort{Name: request.binding.Name, Address: address, Port: port},
-		serviceRef: serviceRef, protocol: selection.protocol, reservations: selection.reservations}
+		serviceRef: serviceRef, protocol: selection.protocol, reservations: selection.reservations, resourceKey: selection.resourceKey}
 }
 
 func logicalPortSelections(ports []logicalPortData, requests []logicalPortRequest) []logicalPortSelection {
 	var selected []logicalPortSelection
 	for portIndex, port := range ports {
-		selection := logicalPortSelection{protocol: port.protocol, reservations: port.reservations}
+		selection := logicalPortSelection{protocol: port.protocol, reservations: port.reservations, resourceKey: port.resourceKey}
 		if requests[portIndex].port == 0 {
 			selection.allocatedPort = port.Port
 		}

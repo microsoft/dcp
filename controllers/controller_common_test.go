@@ -523,6 +523,35 @@ func (reader *namespaceReadFailureReader) Get(context.Context, ctrl_client.Objec
 	return reader.readErr
 }
 
+// Verifies that serviceStartFailureCause says whether another DCP instance or an unknown process has the port, and
+// leaves other startup errors unchanged.
+func TestServiceStartFailureCause(t *testing.T) {
+	t.Parallel()
+	listener, listenErr := net.Listen("tcp", net.JoinHostPort(networking.IPv4LocalhostDefaultAddress, "0"))
+	require.NoError(t, listenErr)
+	defer func() { require.NoError(t, listener.Close()) }()
+	_, portInUseErr := net.Listen("tcp", listener.Addr().String())
+	require.Error(t, portInUseErr)
+	unrelatedErr := errors.New("unrelated failure")
+	for _, testCase := range []struct {
+		name     string
+		startErr error
+		expected string
+	}{
+		{name: "held claim", startErr: fmt.Errorf("allocate: %w", statestore.ErrPortReservationHeld),
+			expected: "another DCP instance has reserved the service port: "},
+		{name: "port in use", startErr: fmt.Errorf("listen: %w", portInUseErr),
+			expected: "the service port is in use by an unknown process or is restricted by the operating system: "},
+		{name: "unrelated", startErr: unrelatedErr},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			cause := serviceStartFailureCause(testCase.startErr)
+			require.ErrorIs(t, cause, testCase.startErr)
+			require.Equal(t, testCase.expected+testCase.startErr.Error(), cause.Error())
+		})
+	}
+}
+
 // Verifies that checkNamespaceReadiness reports unavailable namespace reasons, preserves lookup
 // errors, and returns ready only for initialized, active namespaces that are not being deleted.
 func TestCheckNamespaceReadiness(t *testing.T) {

@@ -145,7 +145,7 @@ func allocatePortFromStateStoreRange(
 			continue
 		}
 		if checkErr := checkPortCurrentlyBindable(protocol, ips, candidate); checkErr != nil {
-			if !isPortUnavailableError(checkErr) {
+			if !IsPortUnavailableError(checkErr) {
 				// Probe failures unrelated to the port, such as descriptor exhaustion or a vanished address, would otherwise exclude the entire range.
 				return 0, nil, shouldFallback, fmt.Errorf("could not probe port %d: %w", candidate, checkErr)
 			}

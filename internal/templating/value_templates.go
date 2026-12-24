@@ -48,6 +48,20 @@ func (e errServiceDoesNotExist) Error() string {
 	return fmt.Sprintf("service '%s' referenced by '%s' does not exist", e.Service.String(), e.ContextObject.String())
 }
 
+type errPortAllocationFailed struct {
+	Service types.NamespacedName
+	Address string
+	Cause   error
+}
+
+func (e errPortAllocationFailed) Error() string {
+	return fmt.Sprintf("could not allocate a port for service '%s' with desired address '%s': %v", e.Service.String(), e.Address, e.Cause)
+}
+
+func (e errPortAllocationFailed) Unwrap() error {
+	return e.Cause
+}
+
 func IsTransientTemplateError(err error) bool {
 	var ePort errServiceNotAssignedPort
 	var eAddress errServiceNotAssignedAddress
@@ -182,8 +196,9 @@ func ExecuteTemplate(
 	}
 
 	var sb strings.Builder
+	var portAllocationErr errPortAllocationFailed
 	err = inputTmpl.Execute(&sb, contextObj)
-	if IsTransientTemplateError(err) {
+	if IsTransientTemplateError(err) || errors.As(err, &portAllocationErr) {
 		// Report the error to the caller and let them retry templating or fail, as necessary.
 		return "", err
 	} else if err != nil {
@@ -252,12 +267,7 @@ func portForServingFromExecutable(
 		}
 		port, err := reservations.GetFreePort(ctx, svc.Spec.Protocol, sp.Address, log, declaredPorts...)
 		if err != nil {
-			return 0, fmt.Errorf(
-				"could not allocate a port for service '%s' with desired address '%s': %w",
-				serviceName,
-				sp.Address,
-				err,
-			)
+			return 0, errPortAllocationFailed{Service: serviceName, Address: sp.Address, Cause: err}
 		}
 		reservedPorts[serviceName] = port
 		return port, nil

@@ -127,7 +127,9 @@ func checkPortAvailableWithMruFile(
 
 	portFileErr := ensurePackageMruPortFile(log)
 	bestEffortCheck := func(err error) error {
-		if packageMruPortFile.params.failOnPortFileError {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		} else if packageMruPortFile.params.failOnPortFileError {
 			return err
 		} else {
 			// Do best-effort check without considering the most recently used ports

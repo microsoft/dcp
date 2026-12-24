@@ -12,7 +12,7 @@ import (
 	"syscall"
 )
 
-// isPortUnavailableError reports whether a bind probe failed because the port itself is occupied or forbidden.
-func isPortUnavailableError(err error) bool {
+// IsPortUnavailableError reports whether binding a port failed because the port itself is occupied or forbidden.
+func IsPortUnavailableError(err error) bool {
 	return errors.Is(err, syscall.EADDRINUSE) || errors.Is(err, syscall.EACCES)
 }

@@ -212,6 +212,9 @@ func (r *LogicalServiceReconciler) Reconcile(ctx context.Context, request ctrl.R
 			data.started = true
 		}
 		if proxyErr != nil {
+			if len(data.proxies) == 0 && data.attempts >= MaxServiceStartAttempts {
+				proxyErr = serviceStartFailureCause(proxyErr)
+			}
 			log.Error(proxyErr, "Failed to configure logical service listeners")
 			if len(data.proxies) == 0 {
 				data.startupFailureMessage = proxyErr.Error()

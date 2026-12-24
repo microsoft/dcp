@@ -20,6 +20,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/nettest"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -436,8 +437,8 @@ func waitPortReservationOwnedBy(t *testing.T, ctx context.Context, db *sql.DB, b
 	}))
 }
 
-// Verifies that Container and Executable startup waits while another DCP instance holds a fixed port, keeping the
-// claims already made, and starts once that port is released instead of failing.
+// Verifies that Container and Executable startup waits while another DCP instance holds one of its fixed ports, without
+// claiming the others meanwhile, and starts with all of them claimed once that port is released.
 func TestHeldFixedPortRetriesStartup(t *testing.T) {
 	for _, kind := range []string{"container", "executable"} {
 		t.Run(kind, func(t *testing.T) {
@@ -456,6 +457,13 @@ func TestHeldFixedPortRetriesStartup(t *testing.T) {
 			heldRequest := statestore.PortReservationRequest{Binding: held, OwnerProcess: foreignOwner}
 			_, claimErr := environment.StateStore.CreatePortReservation(ctx, heldRequest)
 			require.NoError(t, claimErr)
+			_, tableErr := db.ExecContext(ctx, "CREATE TABLE partial_claims (port INTEGER NOT NULL)")
+			require.NoError(t, tableErr)
+			// Reserving both ports in one transaction rolls the recorded row back when the held port is rejected.
+			_, triggerErr := db.ExecContext(ctx, fmt.Sprintf(`CREATE TRIGGER record_partial_claims AFTER INSERT ON port_allocations
+				WHEN NEW.port = %d AND EXISTS (SELECT 1 FROM port_allocations WHERE port = %d AND owner_pid = %d)
+				BEGIN INSERT INTO partial_claims (port) VALUES (NEW.port); END`, free.Port, held.Port, foreignOwner.Pid))
+			require.NoError(t, triggerErr)
 
 			container := &apiv1.Container{ObjectMeta: metav1.ObjectMeta{Name: "held-port"},
 				Spec: apiv1.ContainerSpec{Image: "held-port-image", Ports: []apiv1.ContainerPort{
@@ -467,19 +475,24 @@ func TestHeldFixedPortRetriesStartup(t *testing.T) {
 				Spec: apiv1.ExecutableSpec{ExecutablePath: "held-port-producer"}}
 			if kind == "container" {
 				require.NoError(t, server.Client.Create(ctx, container))
+				waitObjectAssumesStateEx(t, ctx, server.Client, container.NamespacedName(), func(current *apiv1.Container) (bool, error) {
+					return current.Status.State == apiv1.ContainerStateStarting, nil
+				})
 			} else {
 				for _, name := range []string{"first", "second"} {
 					require.NoError(t, server.Client.Create(ctx, &apiv1.Service{ObjectMeta: metav1.ObjectMeta{Name: name},
 						Spec: apiv1.ServiceSpec{AddressAllocationMode: apiv1.AddressAllocationModeProxyless}}))
 				}
 				require.NoError(t, server.Client.Create(ctx, executable))
+				waitObjectAssumesStateEx(t, ctx, server.Client, executable.NamespacedName(), func(current *apiv1.Executable) (bool, error) {
+					return current.Status.State == apiv1.ExecutableStateStarting, nil
+				})
 			}
-			// The free port is claimed by the same startup attempt, just before the held port is rejected.
-			waitPortReservationOwnedBy(t, ctx, db, free, environment.ResourceLeaseOwner)
 
 			require.NoError(t, environment.StateStore.ReleasePort(ctx, heldRequest))
 			if kind == "container" {
 				ensureContainerRunningEx(t, ctx, server.Client, server.ContainerOrchestrator, container)
+				waitPortReservationOwnedBy(t, ctx, db, free, environment.ResourceLeaseOwner)
 				waitPortReservationOwnedBy(t, ctx, db, held, environment.ResourceLeaseOwner)
 				require.NoError(t, server.Client.Delete(ctx, container))
 				ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, container)
@@ -487,13 +500,106 @@ func TestHeldFixedPortRetriesStartup(t *testing.T) {
 				waitObjectAssumesStateEx(t, ctx, server.Client, executable.NamespacedName(), func(current *apiv1.Executable) (bool, error) {
 					return current.Status.State == apiv1.ExecutableStateRunning, nil
 				})
+				waitPortReservationOwnedBy(t, ctx, db, free, environment.ResourceLeaseOwner)
 				waitPortReservationOwnedBy(t, ctx, db, held, environment.ResourceLeaseOwner)
 				require.NoError(t, server.Client.Delete(ctx, executable))
 				ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, executable)
 			}
 			waitPortReservationCount(t, ctx, db, 0)
+			var partialClaims int
+			require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM partial_claims").Scan(&partialClaims))
+			require.Zero(t, partialClaims, "the free port must not be claimed while the other port is held")
 		})
 	}
+}
+
+// Verifies that a persistent Executable whose live process record has a different lifecycle key drops the port claimed
+// while evaluating that key, both when it replaces the process and when stopping the process fails.
+func TestPersistentExecutableReplacementReleasesEvaluationClaims(t *testing.T) {
+	for _, stopFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stopFails=%t", stopFails), func(t *testing.T) {
+			ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+			defer cancel()
+			server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
+				ServiceController|ExecutableController, t.Name(), t.TempDir(), TestEnvironmentOptions{ConfigurePortAllocator: true})
+			require.NoError(t, startupErr)
+			t.Setenv(networking.DCP_PORT_ALLOCATOR, "statestore")
+			t.Setenv(networking.DCP_PORT_ALLOCATION_RANGE, "26100-26120")
+			db := reservationDatabase(t, environment)
+			require.NoError(t, server.Client.Create(ctx, &apiv1.Service{ObjectMeta: metav1.ObjectMeta{Name: "producer"},
+				Spec: apiv1.ServiceSpec{AddressAllocationMode: apiv1.AddressAllocationModeProxyless}}))
+			executable := &apiv1.Executable{ObjectMeta: metav1.ObjectMeta{Name: "replaced-producer",
+				Annotations: map[string]string{commonapi.ServiceProducerAnnotation: `[{"serviceName":"producer","address":"127.0.0.1"}]`}},
+				Spec: apiv1.ExecutableSpec{ExecutablePath: "replacement-producer", Mode: apiv1.ExecutableModePersistent,
+					Args: []string{`{{portForServing "producer"}}`}}}
+			const previousCommand = "previous-producer"
+			previous, _, startErr := environment.TestProcessExecutor.StartProcess(ctx, exec.Command(previousCommand),
+				nil, process.CreationFlagsNone, nil)
+			require.NoError(t, startErr)
+			if stopFails {
+				previousProcess := internal_testutil.ProcessSearchCriteria{Command: []string{previousCommand}}
+				environment.TestProcessExecutor.InstallAutoExecution(internal_testutil.AutoExecution{
+					Condition: previousProcess,
+					StopError: func(*internal_testutil.ProcessExecution) error { return errors.New("simulated stop failure") },
+				})
+				t.Cleanup(func() {
+					environment.TestProcessExecutor.RemoveAutoExecution(previousProcess)
+					_ = environment.TestProcessExecutor.StopProcess(context.WithoutCancel(ctx), previous)
+				})
+			}
+			require.NoError(t, environment.StateStore.UpsertPersistentProcess(ctx, statestore.PersistentProcessRecord{
+				ResourceKey: executable.GetLeaseKey(), LifecycleKey: "previous-lifecycle", PID: previous.Pid,
+				IdentityTime: previous.IdentityTime, RunID: strconv.Itoa(int(previous.Pid)),
+				StdOutFile: "replaced-producer.out", StdErrFile: "replaced-producer.err", LifecycleMetadata: "{}",
+			}))
+			require.NoError(t, server.Client.Create(ctx, executable))
+
+			expectedState, expectedClaims := apiv1.ExecutableStateRunning, 1
+			if stopFails {
+				expectedState, expectedClaims = apiv1.ExecutableStateFailedToStart, 0
+			}
+			current := waitObjectAssumesStateEx(t, ctx, server.Client, executable.NamespacedName(), func(current *apiv1.Executable) (bool, error) {
+				return current.Status.State == expectedState && len(current.Status.EffectiveArgs) == 1, nil
+			})
+			waitPortReservationCount(t, ctx, db, expectedClaims)
+			if !stopFails {
+				port, parseErr := strconv.ParseInt(current.Status.EffectiveArgs[0], 10, 32)
+				require.NoError(t, parseErr)
+				waitPortReservationOwnedBy(t, ctx, db, ports.Binding{Protocol: "TCP",
+					IP: netip.MustParseAddr(networking.IPv4LocalhostDefaultAddress), Port: int32(port)}, environment.ResourceLeaseOwner)
+			}
+			require.NoError(t, server.Client.Delete(ctx, executable))
+			ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, executable)
+			waitPortReservationCount(t, ctx, db, 0)
+		})
+	}
+}
+
+// Verifies that a LogicalService whose fixed port stays reserved by another DCP instance fails after its startup
+// attempts are exhausted, and that its Ready condition says so.
+func TestLogicalServiceHeldPortFailureNamesOtherInstance(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
+	defer cancel()
+	server, environment, startupErr := StartTestEnvironmentWithOptions(t, ctx,
+		NamespaceController|LogicalServiceController, t.Name(), t.TempDir(), TestEnvironmentOptions{ConfigurePortAllocator: true})
+	require.NoError(t, startupErr)
+	t.Setenv(networking.DCP_PORT_ALLOCATOR, "statestore")
+	held := ports.Binding{Protocol: "TCP", IP: netip.MustParseAddr(networking.IPv4LocalhostDefaultAddress), Port: 26109}
+	_, claimErr := environment.StateStore.CreatePortReservation(ctx, statestore.PortReservationRequest{
+		Binding: held, OwnerProcess: startForeignPortReservationOwner(t)})
+	require.NoError(t, claimErr)
+	namespace := createActiveV2NamespaceEx(t, ctx, server.Client, "held-service-port")
+	service := &apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: "held", Namespace: namespace.Name},
+		Spec: apiv2.LogicalServiceSpec{Address: networking.IPv4LocalhostDefaultAddress, Port: held.Port}}
+	require.NoError(t, server.Client.Create(ctx, service))
+	failed := waitObjectAssumesStateEx(t, ctx, server.Client, service.NamespacedName(), func(current *apiv2.LogicalService) (bool, error) {
+		return current.Status.Phase == apiv2.LogicalServicePhaseFailed, nil
+	})
+	readyCondition := apimeta.FindStatusCondition(failed.Status.Conditions, string(apiv2.ConditionReady))
+	require.NotNil(t, readyCondition)
+	require.Contains(t, readyCondition.Message, "another DCP instance has reserved the service port")
+	require.NoError(t, server.Client.Delete(ctx, service))
+	ctrl_testutil.WaitObjectDeleted(t, ctx, server.Client, service)
 }
 
 // Verifies that a Container with no HostIP claims its fixed host port only on IPv4 loopback, where container
@@ -893,8 +999,8 @@ func TestAdoptedResourcesDoNotClaimPorts(t *testing.T) {
 	}
 }
 
-// Verifies that LogicalProcess claims a fixed port after deciding to replace a stale persistent process,
-// so the replacement launched by DCP owns its binding until it stops.
+// Verifies that LogicalProcess, after deciding to replace a stale persistent process, takes over the fixed port claim
+// another live DCP instance recorded for the same process, and owns it until the replacement stops.
 func TestLogicalProcessPersistentReplacementClaimsFixedPort(t *testing.T) {
 	ctx, cancel := testutil.GetTestContext(t, defaultIntegrationTestTimeout)
 	defer cancel()
@@ -922,6 +1028,11 @@ func TestLogicalProcessPersistentReplacementClaimsFixedPort(t *testing.T) {
 		ResourceKey: resource.GetLeaseKey(), LifecycleKey: "previous-lifecycle", PID: previous.Pid,
 		IdentityTime: previous.IdentityTime, RunID: "previous-run",
 	}))
+	require.NoError(t, environment.StateStore.CreateOrUpdatePortReservations(ctx, []statestore.PortReservationRequest{{
+		Binding: ports.Binding{Protocol: "TCP",
+			IP: netip.MustParseAddr(networking.IPv4LocalhostDefaultAddress), Port: 26105},
+		OwnerProcess: startForeignPortReservationOwner(t), ResourceKey: resource.GetLeaseKey(),
+	}}))
 	require.NoError(t, server.Client.Create(ctx, resource))
 	running := waitObjectAssumesStateEx(t, ctx, server.Client, resource.NamespacedName(), func(current *apiv2.LogicalProcess) (bool, error) {
 		return current.Status.Phase == apiv2.LogicalProcessPhaseRunning, nil
@@ -931,8 +1042,10 @@ func TestLogicalProcessPersistentReplacementClaimsFixedPort(t *testing.T) {
 	requirePortReservationBinding(t, ctx, db, ports.Binding{Protocol: "TCP",
 		IP: netip.MustParseAddr(networking.IPv4LocalhostDefaultAddress), Port: 26105})
 	var ownerPID int64
-	require.NoError(t, db.QueryRowContext(ctx, "SELECT owner_pid FROM port_allocations").Scan(&ownerPID))
+	var resourceKey string
+	require.NoError(t, db.QueryRowContext(ctx, "SELECT owner_pid, resource_key FROM port_allocations").Scan(&ownerPID, &resourceKey))
 	require.Equal(t, int64(environment.ResourceLeaseOwner.Pid), ownerPID)
+	require.Equal(t, resource.GetLeaseKey(), resourceKey)
 	require.NoError(t, retryOnConflictEx[apiv2.LogicalProcess](ctx, server.Client, resource.NamespacedName(), func(ctx context.Context, current *apiv2.LogicalProcess) error {
 		current.Spec.Stop = true
 		return server.Client.Update(ctx, current)

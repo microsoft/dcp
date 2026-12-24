@@ -13,8 +13,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// isPortUnavailableError reports whether a bind probe failed because the port itself is occupied or forbidden.
+// IsPortUnavailableError reports whether binding a port failed because the port itself is occupied or forbidden.
 // Windows reports ports in excluded port ranges as access denied.
-func isPortUnavailableError(err error) bool {
+func IsPortUnavailableError(err error) bool {
 	return errors.Is(err, windows.WSAEADDRINUSE) || errors.Is(err, windows.WSAEACCES)
 }

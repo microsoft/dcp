@@ -53,6 +53,9 @@ func (reservations *PortReservationSet) GetFreePort(
 	defer portReservations.Unlock()
 	port, config, fallback, allocationErr := allocatePortFromStateStoreRange(ctx, protocol, ips, excludedPorts, log)
 	if allocationErr != nil && fallback {
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
 		log.V(1).Info("State store port allocation unavailable, using MRU allocation", "Error", allocationErr)
 		port, allocationErr = allocateRandomEphemeralPortWithMruFile(ctx, protocol, ips, excludedPorts, log)
 	}
@@ -97,6 +100,9 @@ func (reservations *PortReservationSet) Reserve(ctx context.Context, log logr.Lo
 		if !fallback {
 			return reserveErr
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		log.V(1).Info("State store port reservation unavailable, retaining legacy allocation behavior", "Error", reserveErr)
 		return nil // Declared ports do not create MRU records.
 	}
@@ -124,6 +130,9 @@ func (reservations *PortReservationSet) CheckPortAvailable(
 	if checkErr != nil {
 		if !fallback {
 			return checkErr
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		log.V(1).Info("State store port check unavailable, using MRU availability check", "Error", checkErr)
 		return checkPortAvailableWithMruFile(ctx, protocol, ips, port, log)

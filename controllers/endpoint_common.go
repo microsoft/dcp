@@ -177,30 +177,40 @@ func reserveServiceProducerEndpointPort(
 	}
 	key := endpointPortReservationKey{owner: owner.GetUID(), service: serviceProducer.ServiceNamespacedName(), address: normalizedAddress, port: port}
 	reservations, retained := endpointPortReservations.Load(key)
-	var svc apiv1.Service
-	if getErr := client.Get(ctx, serviceProducer.ServiceNamespacedName(), &svc); getErr != nil {
-		if apierrors.IsNotFound(getErr) {
-			if !retained {
-				log.V(1).Info("Deferring producer port reservation until its Service is available",
-					"Service", serviceProducer.ServiceNamespacedName().String())
-			}
-			return nil // A retained claim keeps the producer's original binding after Service deletion.
-		}
-		return fmt.Errorf("could not get Service for Endpoint port reservation: %w", getErr)
-	}
-
-	if !retained {
-		reservations = &networking.PortReservationSet{}
-	}
-	bindings, bindingsErr := portReservationBindings(svc.Spec.Protocol, address, port)
+	bindings, bindingsErr := serviceProducerPortBindings(ctx, client, serviceProducer, address, port)
 	if bindingsErr != nil {
 		return bindingsErr
+	}
+	if len(bindings) == 0 {
+		if !retained {
+			log.V(1).Info("Deferring producer port reservation until its Service is available",
+				"Service", serviceProducer.ServiceNamespacedName().String())
+		}
+		return nil // A retained claim keeps the producer's original binding after Service deletion.
+	}
+	if !retained {
+		reservations = &networking.PortReservationSet{}
 	}
 	if reserveErr := reservations.Reserve(ctx, log, resourceKey, bindings...); reserveErr != nil {
 		return reserveErr
 	}
 	endpointPortReservations.Store(key, reservations)
 	return nil
+}
+
+// serviceProducerPortBindings returns the bindings of a producer listening on address and port, using its Service's
+// protocol. It returns no bindings when the Service does not exist.
+func serviceProducerPortBindings(
+	ctx context.Context, client ctrl_client.Reader, serviceProducer commonapi.ServiceProducer, address string, port int32,
+) ([]ports.Binding, error) {
+	var svc apiv1.Service
+	if getErr := client.Get(ctx, serviceProducer.ServiceNamespacedName(), &svc); getErr != nil {
+		if apierrors.IsNotFound(getErr) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("could not get Service for producer port reservation: %w", getErr)
+	}
+	return portReservationBindings(svc.Spec.Protocol, address, port)
 }
 
 // releaseReplacedPortReservations releases the claims other DCP instances recorded for a persistent resource this

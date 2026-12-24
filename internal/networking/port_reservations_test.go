@@ -336,7 +336,7 @@ func TestStateStorePortAllocationDoesNotExcludeUnrelatedProbeFailures(t *testing
 	defer owner.Release(ctx, log)
 	_, allocationErr := owner.GetFreePort(ctx, commonapi.PortProtocolTCP, unassignedAddress, log)
 	require.ErrorContains(t, allocationErr, "could not probe port")
-	require.False(t, isPortUnavailableError(allocationErr))
+	require.False(t, IsPortUnavailableError(allocationErr))
 	require.Zero(t, portReservationCount(t, ctx, db))
 
 	config, _, configErr := getStateStorePortAllocationConfig(log)
@@ -450,8 +450,8 @@ func TestPortReservationFallbackUsesOnlyMru(t *testing.T) {
 	require.Empty(t, remaining)
 }
 
-// Verifies that cancelled and expired caller contexts fail MRU allocation and state-store
-// fallback, while an allocator-only timeout still permits best-effort allocation.
+// Verifies that cancelled and expired caller contexts fail allocation, declared claims, and availability checks instead
+// of falling back to MRU behavior, while an allocator-only timeout still permits best-effort allocation.
 func TestPortAllocationMruFallbackHonorsCallerContext(t *testing.T) {
 	ctx, store, db := newPortReservationTestStore(t)
 	config, _, configErr := getStateStorePortAllocationConfig(log)
@@ -473,6 +473,13 @@ func TestPortAllocationMruFallbackHonorsCallerContext(t *testing.T) {
 		portFileLock.Unlock()
 		require.NoError(t, mru.Close())
 	}()
+	corruptMruFile := func() {
+		_, readErr := mru.tryLockAndRead(ctx)
+		require.NoError(t, readErr)
+		_, writeErr := mru.Write([]byte("invalid MRU record\n"))
+		require.NoError(t, writeErr)
+		require.NoError(t, mru.Unlock())
+	}
 	cancelledCtx, cancel := context.WithCancel(ctx)
 	cancel()
 	expiredCtx, cancelExpired := context.WithDeadline(ctx, time.Now().Add(-time.Second))
@@ -489,13 +496,18 @@ func TestPortAllocationMruFallbackHonorsCallerContext(t *testing.T) {
 		ownedPort, ownedErr := owner.GetFreePort(callerCtx, commonapi.PortProtocolTCP, IPv4LocalhostDefaultAddress, log)
 		require.ErrorIs(t, ownedErr, callerCtx.Err())
 		require.Zero(t, ownedPort)
+		reserveErr := owner.Reserve(callerCtx, log, "", ports.Binding{Protocol: string(commonapi.PortProtocolTCP),
+			IP: netip.MustParseAddr(IPv4LocalhostDefaultAddress), Port: 26010})
+		require.ErrorIs(t, reserveErr, callerCtx.Err())
+		checkErr := owner.CheckPortAvailable(callerCtx, commonapi.PortProtocolTCP, IPv4LocalhostDefaultAddress, 26010, log)
+		require.ErrorIs(t, checkErr, callerCtx.Err())
+		corruptMruFile() // An unreadable file is what makes this check fall back.
+		mruCheckErr := checkPortAvailableWithMruFile(callerCtx, commonapi.PortProtocolTCP,
+			[]netip.Addr{netip.MustParseAddr(IPv4LocalhostDefaultAddress)}, 26010, log)
+		require.ErrorIs(t, mruCheckErr, callerCtx.Err())
 		require.Empty(t, owner.bindings)
 	}
-	_, readErr := mru.tryLockAndRead(ctx)
-	require.NoError(t, readErr)
-	_, writeErr := mru.Write([]byte("invalid MRU record\n"))
-	require.NoError(t, writeErr)
-	require.NoError(t, mru.Unlock())
+	corruptMruFile()
 	port, timeoutFallbackErr := allocateRandomEphemeralPortWithMruFile(ctx, commonapi.PortProtocolTCP,
 		[]netip.Addr{netip.MustParseAddr(IPv4LocalhostDefaultAddress)}, nil, log)
 	require.NoError(t, timeoutFallbackErr)
