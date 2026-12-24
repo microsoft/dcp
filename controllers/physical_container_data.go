@@ -66,6 +66,7 @@ const (
 	physicalContainerStateMissing
 	physicalContainerStateNotStarted
 	physicalContainerStatePaused
+	physicalContainerStatePortReservationRetry
 	physicalContainerStateRemoveRetry
 	physicalContainerStateRemoving
 	physicalContainerStateReplaceRetry
@@ -129,6 +130,8 @@ func (state physicalContainerState) String() string {
 		return "NotStarted"
 	case physicalContainerStatePaused:
 		return "Paused"
+	case physicalContainerStatePortReservationRetry:
+		return "PortReservationRetry"
 	case physicalContainerStateRemoveRetry:
 		return "RemoveRetry"
 	case physicalContainerStateRemoving:
@@ -482,6 +485,10 @@ var physicalContainerProjections = physicalResourceProjectionTable[physicalConta
 		},
 		physicalContainerStateDependencies: {
 			phase: apiv2.PhysicalContainerPhasePending, conditionStatus: metav1.ConditionFalse, conditionReason: apiv2.PhysicalContainerReasonDependenciesNotReady,
+		},
+		physicalContainerStatePortReservationRetry: {
+			phase: apiv2.PhysicalContainerPhasePending, conditionStatus: metav1.ConditionFalse, conditionReason: apiv2.PhysicalContainerReasonDependenciesNotReady,
+			requeue: true, requeueDelay: LongDelay,
 		},
 		physicalContainerStateDependencyLookupFailed: {
 			phase: apiv2.PhysicalContainerPhaseUnknown, conditionStatus: metav1.ConditionFalse, conditionReason: apiv2.PhysicalContainerReasonDependencyLookupFailed,

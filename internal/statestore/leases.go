@@ -231,7 +231,14 @@ func (s *Store) VerifyResourceLeaseHeld(ctx context.Context, resource LeasableRe
 		return dbErr
 	}
 
-	row := db.QueryRowContext(
+	return verifyResourceLeaseOwner(ctx, db, resourceKey, normalizedOwner)
+}
+
+// verifyResourceLeaseOwner returns ErrResourceLeaseNotHeld unless normalizedOwner holds the lease for resourceKey.
+func verifyResourceLeaseOwner(
+	ctx context.Context, querier portReservationQuerier, resourceKey string, normalizedOwner process.ProcessHandle,
+) error {
+	row := querier.QueryRowContext(
 		ctx,
 		`SELECT owner_pid, owner_identity_time FROM resource_locks WHERE resource_key = ?`,
 		resourceKey,

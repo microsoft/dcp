@@ -1134,7 +1134,7 @@ func TestTunnelDataThroughput(t *testing.T) {
 	defer testCtxCancel()
 	log := testutil.NewLogForTesting(t.Name())
 
-	serverPort, portErr := networking.GetFreePort(commonapi.PortProtocolTCP, networking.IPv4LocalhostDefaultAddress, log)
+	serverPort, portErr := networking.GetFreePort(testCtx, commonapi.PortProtocolTCP, networking.IPv4LocalhostDefaultAddress, log)
 	require.NoError(t, portErr, "Failed to get free port for server")
 
 	pair := createProxyPair(t, testCtx, log, proxyPairConfig{})
@@ -1204,7 +1204,7 @@ func TestTunnelPreparationIdempotency(t *testing.T) {
 
 	const testServerPort = 29307 // Value does not matter, just need a reasonable port number.
 
-	clientProxyPort, clientPortErr := networking.GetFreePort(commonapi.PortProtocolTCP, networking.IPv4LocalhostDefaultAddress, log)
+	clientProxyPort, clientPortErr := networking.GetFreePort(ctx, commonapi.PortProtocolTCP, networking.IPv4LocalhostDefaultAddress, log)
 	require.NoError(t, clientPortErr, "Failed to get free port for client proxy")
 
 	// Missing tunnel_name must be rejected.
@@ -1248,7 +1248,7 @@ func TestTunnelPreparationIdempotency(t *testing.T) {
 			"TunnelSpec from call %d is not equivalent to the first call", i+2)
 	}
 
-	differentProxyPort, differentPortErr := networking.GetFreePort(commonapi.PortProtocolTCP, networking.IPv4LocalhostDefaultAddress, log)
+	differentProxyPort, differentPortErr := networking.GetFreePort(ctx, commonapi.PortProtocolTCP, networking.IPv4LocalhostDefaultAddress, log)
 	require.NoError(t, differentPortErr, "Failed to get free port for different client proxy")
 
 	// Reusing an active tunnel name with conflicting parameters must fail.

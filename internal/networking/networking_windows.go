@@ -21,11 +21,26 @@ const (
 	DefaultEphemeralPortRangeEnd   = 65535
 )
 
+// getEphemeralPortRange returns one range covering the TCP and UDP dynamic port ranges, which Windows configures
+// separately, because port allocation uses a single range for both protocols.
 func getEphemeralPortRange() (portRange, bool) {
+	tcpRange, tcpMatched := getDynamicPortRange("tcp")
+	udpRange, udpMatched := getDynamicPortRange("udp")
+	return coveringPortRange(tcpRange, tcpMatched, udpRange, udpMatched)
+}
+
+// coveringPortRange returns the smallest range containing both ranges, which also excludes any ports between them.
+// A range that could not be discovered is the Windows default, so the result is matched if either range was discovered.
+func coveringPortRange(first portRange, firstMatched bool, second portRange, secondMatched bool) (portRange, bool) {
+	return portRange{Start: min(first.Start, second.Start), End: max(first.End, second.End)}, firstMatched || secondMatched
+}
+
+// getDynamicPortRange returns the dynamic port range Windows configures for protocol ("tcp" or "udp").
+func getDynamicPortRange(protocol string) (portRange, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), NetworkOpTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "netsh", "interface", "ip", "show", "dynamicportrange", "tcp")
+	cmd := exec.CommandContext(ctx, "netsh", "interface", "ip", "show", "dynamicportrange", protocol)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 
@@ -37,7 +52,7 @@ func getEphemeralPortRange() (portRange, bool) {
 	return parseEphemeralPortRange(stdout.Bytes())
 }
 
-// parseEphemeralPortRange parses the output of 'netsh interface ip show dynamicportrange tcp'
+// parseEphemeralPortRange parses the output of 'netsh interface ip show dynamicportrange tcp|udp'
 // and returns the start and end port.
 func parseEphemeralPortRange(buf []byte) (portRange, bool) {
 	lines := strings.Split(string(buf), "\n")

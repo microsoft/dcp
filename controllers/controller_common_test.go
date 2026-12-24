@@ -29,6 +29,7 @@ import (
 	apiv1 "github.com/microsoft/dcp/api/v1"
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/networking"
+	"github.com/microsoft/dcp/internal/statestore"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	usvc_io "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/logger"
@@ -75,6 +76,43 @@ func TestOwnerResourceLogUsesRegisteredType(t *testing.T) {
 	}
 }
 
+// Verifies that prepareLogicalPorts never gives a dynamic port a port that the same owner declares for a later request,
+// whether or not fixed ports are claimed during preparation.
+func TestPrepareLogicalPortsDynamicPortsAvoidDeclaredPorts(t *testing.T) {
+	ctx, cancel := testutil.GetTestContext(t, 0)
+	defer cancel()
+	storeDirectory := t.TempDir()
+	require.NoError(t, usvc_io.EnsureRestrictedDirectory(storeDirectory, osutil.PermissionOnlyOwnerReadWriteTraverse))
+	store, openErr := statestore.Open(ctx, statestore.Options{Path: filepath.Join(storeDirectory, "state.sqlite3")})
+	require.NoError(t, openErr)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	owner, ownerErr := process.This()
+	require.NoError(t, ownerErr)
+	t.Setenv(networking.DCP_PORT_ALLOCATOR, "statestore")
+	// The declared port is the only candidate, so a dynamic allocation can succeed only by taking it.
+	t.Setenv(networking.DCP_PORT_ALLOCATION_RANGE, "26120-26120")
+	networking.ConfigureStateStorePortAllocator(store, owner)
+	t.Cleanup(func() { networking.ConfigureStateStorePortAllocator(nil, process.ProcessHandle{}) })
+
+	scheme := runtime.NewScheme()
+	require.NoError(t, apiv2.AddToScheme(scheme))
+	namespace := "namespace"
+	apiClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+		&apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: "dynamic", Namespace: namespace}},
+		&apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: "fixed", Namespace: namespace}},
+	).Build()
+	logicalProcess := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: namespace}}
+	requested := []logicalPortRequest{
+		{binding: apiv2.LogicalServiceBinding{Name: "dynamic", ServiceRef: "dynamic"}, address: networking.IPv4LocalhostDefaultAddress},
+		{binding: apiv2.LogicalServiceBinding{Name: "fixed", ServiceRef: "fixed"}, address: networking.IPv4LocalhostDefaultAddress, port: 26120},
+	}
+	for _, claimFixedPorts := range []bool{false, true} {
+		prepared, prepareErr := prepareLogicalPorts(ctx, apiClient, apiClient, logicalProcess, requested, claimFixedPorts, "", logr.Discard())
+		require.ErrorContains(t, prepareErr, "could not find an available port", "claimFixedPorts=%t", claimFixedPorts)
+		require.Empty(t, prepared)
+	}
+}
+
 // Verifies that prepareLogicalPorts allocates a fresh available dynamic port after a failed
 // preparation attempt even if its earlier choice becomes busy, while preserving explicit ports.
 func TestPrepareLogicalPortsReevaluatesDynamicPortsOnRetry(t *testing.T) {
@@ -90,7 +128,7 @@ func TestPrepareLogicalPortsReevaluatesDynamicPortsOnRetry(t *testing.T) {
 		{binding: apiv2.LogicalServiceBinding{Name: "dynamic", ServiceRef: firstService.Name}, address: "127.0.0.1"},
 		{binding: apiv2.LogicalServiceBinding{Name: "explicit", ServiceRef: "second"}, address: "127.0.0.1", port: 8080},
 	}
-	partial, preparationErr := prepareLogicalPorts(ctx, apiClient, apiClient, owner, requested, logr.Discard())
+	partial, preparationErr := prepareLogicalPorts(ctx, apiClient, apiClient, owner, requested, true, "", logr.Discard())
 	require.True(t, apierrors.IsNotFound(preparationErr))
 	require.Len(t, partial, 1)
 	require.Positive(t, partial[0].Port)
@@ -100,7 +138,7 @@ func TestPrepareLogicalPortsReevaluatesDynamicPortsOnRetry(t *testing.T) {
 	defer func() { require.NoError(t, occupied.Close()) }()
 	secondService := &apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: "second", Namespace: owner.Namespace}}
 	require.NoError(t, apiClient.Create(ctx, secondService))
-	prepared, retryErr := prepareLogicalPorts(ctx, apiClient, apiClient, owner, requested, logr.Discard())
+	prepared, retryErr := prepareLogicalPorts(ctx, apiClient, apiClient, owner, requested, true, "", logr.Discard())
 	require.NoError(t, retryErr)
 	require.Len(t, prepared, 2)
 	require.Positive(t, prepared[0].Port)
@@ -177,7 +215,7 @@ func TestPrepareLogicalPortsClassifiesCreateOutcomes(t *testing.T) {
 			owner := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "workload", Namespace: "namespace"}}
 			requested := []logicalPortRequest{{binding: apiv2.LogicalServiceBinding{Name: "http",
 				Service: &apiv2.LogicalServiceTemplate{Name: "management"}}, port: 8080}}
-			ports, prepareErr := prepareLogicalPorts(ctx, apiClient, apiClient, owner, requested, logr.Discard())
+			ports, prepareErr := prepareLogicalPorts(ctx, apiClient, apiClient, owner, requested, true, "", logr.Discard())
 			require.Equal(t, testCase.readCount, apiClient.reads)
 			require.Equal(t, 1, apiClient.creates)
 			switch {
@@ -193,7 +231,7 @@ func TestPrepareLogicalPortsClassifiesCreateOutcomes(t *testing.T) {
 				require.Empty(t, ports)
 			}
 			if testCase.commit && !testCase.exists {
-				recovered, retryErr := prepareLogicalPorts(ctx, apiClient, apiClient, owner, requested, logr.Discard())
+				recovered, retryErr := prepareLogicalPorts(ctx, apiClient, apiClient, owner, requested, true, "", logr.Discard())
 				require.NoError(t, retryErr)
 				require.Len(t, recovered, 1)
 				require.Equal(t, 1, apiClient.creates)
@@ -224,7 +262,7 @@ func TestPrepareLogicalPortsRejectsTerminalServices(t *testing.T) {
 			apiClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(service).Build()
 			owner := &apiv2.LogicalProcess{ObjectMeta: metav1.ObjectMeta{Name: "process", Namespace: service.Namespace}}
 			ports, prepareErr := prepareLogicalPorts(ctx, apiClient, apiClient, owner,
-				[]logicalPortRequest{{binding: apiv2.LogicalServiceBinding{Name: "http", ServiceRef: service.Name}}}, logr.Discard())
+				[]logicalPortRequest{{binding: apiv2.LogicalServiceBinding{Name: "http", ServiceRef: service.Name}}}, true, "", logr.Discard())
 			require.ErrorIs(t, prepareErr, errLogicalServiceDependencyFailed)
 			require.Empty(t, ports)
 		})
@@ -483,6 +521,35 @@ type namespaceReadFailureReader struct {
 
 func (reader *namespaceReadFailureReader) Get(context.Context, ctrl_client.ObjectKey, ctrl_client.Object, ...ctrl_client.GetOption) error {
 	return reader.readErr
+}
+
+// Verifies that serviceStartFailureCause says whether another DCP instance or an unknown process has the port, and
+// leaves other startup errors unchanged.
+func TestServiceStartFailureCause(t *testing.T) {
+	t.Parallel()
+	listener, listenErr := net.Listen("tcp", net.JoinHostPort(networking.IPv4LocalhostDefaultAddress, "0"))
+	require.NoError(t, listenErr)
+	defer func() { require.NoError(t, listener.Close()) }()
+	_, portInUseErr := net.Listen("tcp", listener.Addr().String())
+	require.Error(t, portInUseErr)
+	unrelatedErr := errors.New("unrelated failure")
+	for _, testCase := range []struct {
+		name     string
+		startErr error
+		expected string
+	}{
+		{name: "held claim", startErr: fmt.Errorf("allocate: %w", statestore.ErrPortReservationHeld),
+			expected: "another DCP instance has reserved the service port: "},
+		{name: "port in use", startErr: fmt.Errorf("listen: %w", portInUseErr),
+			expected: "the service port is in use by an unknown process or is restricted by the operating system: "},
+		{name: "unrelated", startErr: unrelatedErr},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			cause := serviceStartFailureCause(testCase.startErr)
+			require.ErrorIs(t, cause, testCase.startErr)
+			require.Equal(t, testCase.expected+testCase.startErr.Error(), cause.Error())
+		})
+	}
 }
 
 // Verifies that checkNamespaceReadiness reports unavailable namespace reasons, preserves lookup

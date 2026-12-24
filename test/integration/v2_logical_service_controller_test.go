@@ -49,9 +49,11 @@ func (recorder *serviceProxyRecorder) create(
 ) proxy.Proxy {
 	recorder.lock.Lock()
 	defer recorder.lock.Unlock()
-	recorded := &recordedServiceProxy{
-		Proxy:         ctrl_testutil.NewTestProxy(protocol, address, port, ctx, log),
-		effectivePort: recorder.effectivePorts[len(recorder.proxies)],
+	testProxy := ctrl_testutil.NewTestProxy(protocol, address, port, ctx, log)
+	recorded := &recordedServiceProxy{Proxy: testProxy, effectivePort: testProxy.EffectivePort()}
+	// Proxies beyond the queued effective ports report their own listen port.
+	if len(recorder.proxies) < len(recorder.effectivePorts) {
+		recorded.effectivePort = recorder.effectivePorts[len(recorder.proxies)]
 	}
 	recorder.proxies = append(recorder.proxies, recorded)
 	return recorded

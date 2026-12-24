@@ -48,6 +48,20 @@ func (e errServiceDoesNotExist) Error() string {
 	return fmt.Sprintf("service '%s' referenced by '%s' does not exist", e.Service.String(), e.ContextObject.String())
 }
 
+type errPortAllocationFailed struct {
+	Service types.NamespacedName
+	Address string
+	Cause   error
+}
+
+func (e errPortAllocationFailed) Error() string {
+	return fmt.Sprintf("could not allocate a port for service '%s' with desired address '%s': %v", e.Service.String(), e.Address, e.Cause)
+}
+
+func (e errPortAllocationFailed) Unwrap() error {
+	return e.Cause
+}
+
 func IsTransientTemplateError(err error) bool {
 	var ePort errServiceNotAssignedPort
 	var eAddress errServiceNotAssignedAddress
@@ -61,11 +75,13 @@ func IsTransientTemplateError(err error) bool {
 // The contextObject parameter is the object that will be used as context during template evaluation (Executable, Container, etc.)
 // If a port needs to be reserved for a service production by the context object,
 // information about the reserved port will be added to reservedPorts map (currently only used for Executables).
+// Executable templates require reservations to retain dynamically allocated ports.
 func NewSpecValueTemplate(
 	ctx context.Context,
 	client ctrl_client.Client,
 	contextObj commonapi.DcpModelObject,
 	reservedPorts map[types.NamespacedName]int32,
+	reservations *networking.PortReservationSet,
 	log logr.Logger,
 ) (*template.Template, error) {
 
@@ -78,7 +94,7 @@ func NewSpecValueTemplate(
 		"portForServing": func(serviceNamespacedName string) (int32, error) {
 			switch contextObj := contextObj.(type) {
 			case *apiv1.Executable:
-				return portForServingFromExecutable(serviceNamespacedName, contextObj, servicesProduced, reservedPorts, client, ctx, log)
+				return portForServingFromExecutable(serviceNamespacedName, contextObj, servicesProduced, reservedPorts, reservations, client, ctx, log)
 			case *apiv1.Container:
 				return portForServingFromContainer(serviceNamespacedName, contextObj, servicesProduced)
 			default:
@@ -180,8 +196,9 @@ func ExecuteTemplate(
 	}
 
 	var sb strings.Builder
+	var portAllocationErr errPortAllocationFailed
 	err = inputTmpl.Execute(&sb, contextObj)
-	if IsTransientTemplateError(err) {
+	if IsTransientTemplateError(err) || errors.As(err, &portAllocationErr) {
 		// Report the error to the caller and let them retry templating or fail, as necessary.
 		return "", err
 	} else if err != nil {
@@ -208,6 +225,7 @@ func portForServingFromExecutable(
 	exe *apiv1.Executable,
 	servicesProduced []commonapi.ServiceProducer,
 	reservedPorts map[types.NamespacedName]int32,
+	reservations *networking.PortReservationSet,
 	client ctrl_client.Client,
 	ctx context.Context,
 	log logr.Logger,
@@ -225,9 +243,9 @@ func portForServingFromExecutable(
 			return validateServiceProducerPort(sp, serviceName.String(), exe.NamespacedName().String())
 		}
 
-		if reservedPorts == nil {
+		if reservedPorts == nil || reservations == nil {
 			// This is a bug in the code, reservedPorts should never be nil for Executables.
-			return 0, fmt.Errorf("reservedPorts map is nil for Executable '%s'", exe.NamespacedName().String())
+			return 0, fmt.Errorf("port reservation ownership is missing for Executable '%s'", exe.NamespacedName().String())
 		}
 
 		if port, found := reservedPorts[serviceName]; found {
@@ -240,14 +258,16 @@ func portForServingFromExecutable(
 			return 0, errServiceDoesNotExist{Service: serviceName, ContextObject: exe.NamespacedName()}
 		}
 
-		port, err := networking.GetFreePort(svc.Spec.Protocol, sp.Address, log)
+		// The port must not be one the Executable declares for another service, whether or not it is claimed yet.
+		var declaredPorts []int32
+		for _, producer := range servicesProduced {
+			if producer.Port != 0 {
+				declaredPorts = append(declaredPorts, producer.Port)
+			}
+		}
+		port, err := reservations.GetFreePort(ctx, svc.Spec.Protocol, sp.Address, log, declaredPorts...)
 		if err != nil {
-			return 0, fmt.Errorf(
-				"could not allocate a port for service '%s' with desired address '%s': %w",
-				serviceName,
-				sp.Address,
-				err,
-			)
+			return 0, errPortAllocationFailed{Service: serviceName, Address: sp.Address, Cause: err}
 		}
 		reservedPorts[serviceName] = port
 		return port, nil

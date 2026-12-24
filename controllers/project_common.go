@@ -108,6 +108,13 @@ func (data *projectData) terminal() bool {
 	return data.state == projectStateExited || data.state == projectStateStopped || data.state == projectStateFailed
 }
 
+// releaseSettledPorts releases port claims once the run has a final outcome; selected port numbers stay published.
+func (data *projectData) releaseSettledPorts(ctx context.Context, log logr.Logger) {
+	if data.terminal() {
+		releaseLogicalPortReservations(ctx, data.ports, log)
+	}
+}
+
 // enterStopping records stop intent for a run without a final outcome, so no further execution is prepared.
 func (data *projectData) enterStopping() {
 	if !data.terminal() && data.state != projectStateStopping {
@@ -207,12 +214,14 @@ func checkProjectNamespace(ctx context.Context, reader ctrl_client.Reader, resou
 
 // prepareProjectValues allocates ports and evaluates launch values once. checkPorts may reject prepared ports
 // with an error wrapping errLogicalValuePreparationFailed; the evaluated values are returned for kind-specific processing.
+// Fixed ports are claimed only for process launches; container ports are bound inside the container, and
+// published host ports are claimed by the PhysicalContainer controller.
 func prepareProjectValues(
 	ctx context.Context, apiClient ctrl_client.Client, reader ctrl_client.Reader, resource apiv2.ProjectObject, data *projectData,
 	requests []logicalPortRequest, arguments []string, environment []commonapi.EnvVar, processLaunch bool,
 	checkPorts func([]logicalPortData) error, log logr.Logger,
-) ([]logicalPortData, []string, []commonapi.EnvVar, error) {
-	ports, prepareErr := prepareLogicalPorts(ctx, apiClient, reader, resource, requests, log)
+) (prepared []logicalPortData, resolvedArgs []string, resolvedEnv []commonapi.EnvVar, preparationErr error) {
+	ports, prepareErr := prepareLogicalPorts(ctx, apiClient, reader, resource, requests, processLaunch, "", log)
 	if prepareErr != nil {
 		log.Error(prepareErr, "Failed to prepare Project ports")
 		data.reason, data.message = apiv2.ProjectReasonPreparing, prepareErr.Error()
@@ -222,12 +231,20 @@ func prepareProjectValues(
 		}
 		return nil, nil, nil, prepareErr
 	}
+	defer func() {
+		if preparationErr != nil {
+			for _, port := range ports {
+				port.reservations.Release(ctx, log)
+			}
+		}
+	}()
 	if checkPorts != nil {
 		if checkErr := checkPorts(ports); checkErr != nil {
 			return nil, nil, nil, checkErr
 		}
 	}
-	resolvedArgs, resolvedEnv, evaluationErr := templating.EvaluateV2Values(ctx, reader, resource,
+	var evaluationErr error
+	resolvedArgs, resolvedEnv, evaluationErr = templating.EvaluateV2Values(ctx, reader, resource,
 		servingPorts(ports), arguments, environment, processLaunch && osutil.IsWindows())
 	if evaluationErr != nil {
 		log.Error(evaluationErr, "Failed to evaluate Project launch values")

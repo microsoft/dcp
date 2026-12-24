@@ -103,6 +103,7 @@ type ApiServerOptions struct {
 	Flags ApiServerFlag
 	// Container orchestrator for in-process controllers. The caller owns it and is responsible for closing it.
 	ContainerOrchestrator containers.ContainerOrchestrator
+	Port                  int32
 }
 
 // Starts the API server in a separate process.
@@ -209,6 +210,9 @@ func StartApiServerWithOptions(
 		"--server-only",
 		"--kubeconfig", info.kubeconfigPath,
 		"--monitor", strconv.Itoa(os.Getpid()),
+	}
+	if options.Port != 0 {
+		dcpArgs = append(dcpArgs, "--"+kubeconfig.PortFlagName, strconv.Itoa(int(options.Port)))
 	}
 
 	// From here on we need to do cleanup if something goes wrong.

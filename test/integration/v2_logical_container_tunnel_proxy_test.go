@@ -574,7 +574,7 @@ func suspendAndResumeUnavailableLogicalTunnel(t *testing.T, updateFails bool) {
 	require.Equal(t, published.TunnelID, suspended.Status.TunnelStatuses[0].TunnelID)
 	require.Equal(t, published.ClientProxyAddresses, suspended.Status.TunnelStatuses[0].ClientProxyAddresses)
 	require.Contains(t, suspended.Status.TunnelStatuses[0].ErrorMessage, "Tunnel services are unavailable")
-	port, portErr := networking.GetFreePort(commonapi.PortProtocolTCP, networking.IPv4LocalhostDefaultAddress, testLog)
+	port, portErr := networking.GetFreePort(ctx, commonapi.PortProtocolTCP, networking.IPv4LocalhostDefaultAddress, testLog)
 	require.NoError(t, portErr)
 	replacement := &apiv2.LogicalService{ObjectMeta: metav1.ObjectMeta{Name: host.Name, Namespace: host.Namespace},
 		Spec: apiv2.LogicalServiceSpec{Port: port}}

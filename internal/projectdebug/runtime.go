@@ -327,10 +327,17 @@ func (runtime *projectDebugRuntime) launch(
 	args := project.GetDebugAdapterArgs()
 	switch mode {
 	case apiv2.DebugAdapterModeTCPConnect, apiv2.DebugAdapterModeTCPConnectShared:
-		port, portErr := networking.GetFreePort(commonapi.PortProtocolTCP, "127.0.0.1", runtime.log)
+		reservations := &networking.PortReservationSet{}
+		port, portErr := reservations.GetFreePort(setupCtx, commonapi.PortProtocolTCP, "127.0.0.1", runtime.log)
 		if portErr != nil {
 			return fail(portErr)
 		}
+		// The execution context ends when the adapter exits, its launch fails, or DCP stops it. Tracking the release lets
+		// storage destruction wait for it before the state store closes.
+		runtime.background.Go(func() {
+			<-executionCtx.Done()
+			reservations.Release(context.WithoutCancel(runtime.ctx), runtime.log)
+		})
 		execution.address = net.JoinHostPort("127.0.0.1", strconv.FormatInt(int64(port), 10))
 	case apiv2.DebugAdapterModeTCPCallback:
 		var listenErr error

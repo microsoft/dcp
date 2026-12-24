@@ -877,7 +877,7 @@ func ensureTunnelProxyRunningState(
 	change := r.manageTunnels(ctx, tunnelProxy, pd, log)
 	pd.State = apiv1.ContainerNetworkTunnelProxyStateRunning
 	change |= pd.applyTo(tunnelProxy)
-	ensureEndpointsForWorkload(ctx, r, tunnelProxy, nil, pd, log)
+	change |= ensureEndpointsForWorkload(ctx, r, tunnelProxy, nil, pd, log)
 
 	return change
 }

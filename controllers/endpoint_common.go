@@ -12,22 +12,41 @@ import (
 
 	"github.com/go-logr/logr"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrl_client "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	apiv1 "github.com/microsoft/dcp/api/v1"
+	"github.com/microsoft/dcp/internal/networking"
+	"github.com/microsoft/dcp/internal/statestore"
 	"github.com/microsoft/dcp/pkg/commonapi"
 	"github.com/microsoft/dcp/pkg/logger"
+	"github.com/microsoft/dcp/pkg/ports"
 	"github.com/microsoft/dcp/pkg/slices"
 	"github.com/microsoft/dcp/pkg/syncmap"
 )
 
 // The cache of endpoints created for a given workload and service combination.
 var workloadEndpointCache *syncmap.Map[ServiceWorkloadEndpointKey, []apiv1.Endpoint] = &syncmap.Map[ServiceWorkloadEndpointKey, []apiv1.Endpoint]{}
+
+type endpointPortReservationKey struct {
+	owner   types.UID
+	service types.NamespacedName
+	// address is the producer's normalized bind address.
+	address string
+	port    int32
+}
+
+var endpointPortReservations syncmap.Map[endpointPortReservationKey, *networking.PortReservationSet]
+var workloadPortReservations syncmap.Map[types.UID, *networking.PortReservationSet]
 
 type ServiceWorkloadEndpointKey struct {
 	commonapi.NamespacedNameWithKind
@@ -83,6 +102,52 @@ type EndpointOwner[EndpointCreationContext any] interface {
 	) ([]*apiv1.Endpoint, []*apiv1.Endpoint, error)
 }
 
+// serviceProducerServicesKey indexes workloads by the Services their service-producer annotation names.
+const serviceProducerServicesKey = ".metadata.serviceProducerServices"
+
+// serviceCreated passes only Service creation, which lets producers claim ports deferred until the Service existed.
+var serviceCreated = predicate.Funcs{
+	UpdateFunc:  func(event.UpdateEvent) bool { return false },
+	DeleteFunc:  func(event.DeleteEvent) bool { return false },
+	GenericFunc: func(event.GenericEvent) bool { return false },
+}
+
+// setupServiceProducerIndex indexes workload objects by the Services their service-producer annotation names.
+func setupServiceProducerIndex(mgr ctrl.Manager, workload commonapi.DcpModelObject) error {
+	return mgr.GetFieldIndexer().IndexField(context.Background(), workload, serviceProducerServicesKey, func(rawObj ctrl_client.Object) []string {
+		// An invalid annotation is reported when the workload reconciles.
+		producers, _ := commonapi.GetServiceProducersForObject(rawObj.(commonapi.DcpModelObject), logr.Discard())
+		return slices.Map[string](producers, func(producer commonapi.ServiceProducer) string {
+			return producer.ServiceNamespacedName().String()
+		})
+	})
+}
+
+// requestServiceProducers returns a map function that requests reconciliation of the workloads in list
+// whose service-producer annotation names the mapped Service. The list must be indexed by setupServiceProducerIndex.
+func requestServiceProducers(reader ctrl_client.Reader, list ctrl_client.ObjectList, log logr.Logger) handler.MapFunc {
+	return func(ctx context.Context, service ctrl_client.Object) []reconcile.Request {
+		serviceName := types.NamespacedName{Namespace: service.GetNamespace(), Name: service.GetName()}
+		producers := list.DeepCopyObject().(ctrl_client.ObjectList)
+		if listErr := reader.List(ctx, producers, ctrl_client.MatchingFields{serviceProducerServicesKey: serviceName.String()}); listErr != nil {
+			log.Error(listErr, "Failed to list workloads producing Service", "Service", serviceName.String())
+			return nil
+		}
+		items, extractErr := apimeta.ExtractList(producers)
+		if extractErr != nil {
+			log.Error(extractErr, "Failed to read workloads producing Service", "Service", serviceName.String())
+			return nil
+		}
+		requests := make([]reconcile.Request, 0, len(items))
+		for _, item := range items {
+			if producer, isObject := item.(ctrl_client.Object); isObject {
+				requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: producer.GetNamespace(), Name: producer.GetName()}})
+			}
+		}
+		return requests
+	}
+}
+
 func SetupEndpointIndexWithManager(mgr ctrl.Manager) error {
 	return mgr.GetFieldIndexer().IndexField(context.Background(), &apiv1.Endpoint{}, commonapi.WorkloadOwnerKey, func(rawObj ctrl_client.Object) []string {
 		endpoint := rawObj.(*apiv1.Endpoint)
@@ -90,6 +155,99 @@ func SetupEndpointIndexWithManager(mgr ctrl.Manager) error {
 			return string(ref.UID)
 		})
 	})
+}
+
+// reserveServiceProducerEndpointPort claims a producer's binding using its Service's protocol, retaining the claim
+// under the producer's UID until releaseWorkloadPortReservations. A producer whose Service does not exist yet is not
+// claimed; the claim is made once the Service is created and the producer reconciles again.
+// resourceKey is the producer's lease key when it is a persistent resource, or empty.
+func reserveServiceProducerEndpointPort(
+	ctx context.Context,
+	client ctrl_client.Reader,
+	owner ctrl_client.Object,
+	serviceProducer commonapi.ServiceProducer,
+	address string,
+	port int32,
+	resourceKey string,
+	log logr.Logger,
+) error {
+	normalizedAddress, addressErr := networking.NormalizePortAllocationAddress(address)
+	if addressErr != nil {
+		return addressErr
+	}
+	key := endpointPortReservationKey{owner: owner.GetUID(), service: serviceProducer.ServiceNamespacedName(), address: normalizedAddress, port: port}
+	reservations, retained := endpointPortReservations.Load(key)
+	bindings, bindingsErr := serviceProducerPortBindings(ctx, client, serviceProducer, address, port)
+	if bindingsErr != nil {
+		return bindingsErr
+	}
+	if len(bindings) == 0 {
+		if !retained {
+			log.V(1).Info("Deferring producer port reservation until its Service is available",
+				"Service", serviceProducer.ServiceNamespacedName().String())
+		}
+		return nil // A retained claim keeps the producer's original binding after Service deletion.
+	}
+	if !retained {
+		reservations = &networking.PortReservationSet{}
+	}
+	if reserveErr := reservations.Reserve(ctx, log, resourceKey, bindings...); reserveErr != nil {
+		return reserveErr
+	}
+	endpointPortReservations.Store(key, reservations)
+	return nil
+}
+
+// serviceProducerPortBindings returns the bindings of a producer listening on address and port, using its Service's
+// protocol. It returns no bindings when the Service does not exist.
+func serviceProducerPortBindings(
+	ctx context.Context, client ctrl_client.Reader, serviceProducer commonapi.ServiceProducer, address string, port int32,
+) ([]ports.Binding, error) {
+	var svc apiv1.Service
+	if getErr := client.Get(ctx, serviceProducer.ServiceNamespacedName(), &svc); getErr != nil {
+		if apierrors.IsNotFound(getErr) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("could not get Service for producer port reservation: %w", getErr)
+	}
+	return portReservationBindings(svc.Spec.Protocol, address, port)
+}
+
+// releaseReplacedPortReservations releases the claims other DCP instances recorded for a persistent resource this
+// instance has replaced. A failure is logged only: the claims remain until their owner releases them or exits.
+func releaseReplacedPortReservations(ctx context.Context, resourceKey string, log logr.Logger) {
+	releaseErr := networking.ReleaseReplacedPortReservations(ctx, resourceKey, log)
+	if errors.Is(releaseErr, statestore.ErrResourceLeaseNotHeld) {
+		log.V(1).Info("Not releasing port reservations held for the replaced resource because this instance does not hold its lease", "ResourceKey", resourceKey)
+	} else if releaseErr != nil {
+		log.Error(releaseErr, "Could not release port reservations held for the replaced resource", "ResourceKey", resourceKey)
+	}
+}
+
+// portReservationBindings returns the bindings claimed for a listener on address, one for each claimed IP.
+func portReservationBindings(protocol commonapi.PortProtocol, address string, port int32) ([]ports.Binding, error) {
+	ips, ipsErr := networking.PortReservationIPs(address)
+	if ipsErr != nil {
+		return nil, ipsErr
+	}
+	bindings := make([]ports.Binding, 0, len(ips))
+	for _, ip := range ips {
+		bindings = append(bindings, ports.Binding{Protocol: string(protocol), IP: ip, Port: port})
+	}
+	return bindings, nil
+}
+
+func releaseWorkloadPortReservations(ctx context.Context, ownerUID types.UID, log logr.Logger) {
+	endpointPortReservations.Range(func(key endpointPortReservationKey, reservations *networking.PortReservationSet) bool {
+		if key.owner == ownerUID {
+			endpointPortReservations.Delete(key)
+			reservations.Release(ctx, log)
+		}
+		return true
+	})
+	if reservations, found := workloadPortReservations.LoadAndDelete(ownerUID); found {
+		reservations.Release(ctx, log)
+	}
 }
 
 // Attempts to create Endpoint objects for all Services exposed by the given workload object (owner parameter).
@@ -105,16 +263,17 @@ func ensureEndpointsForWorkload[EndpointCreationContext any](
 	reservedServicePorts map[types.NamespacedName]int32,
 	ecc EndpointCreationContext,
 	log logr.Logger,
-) {
+) objectChange {
 	serviceProducers, err := commonapi.GetServiceProducersForObject(owner, log)
 	if err != nil || len(serviceProducers) == 0 {
-		return
+		return noChange
 	}
+	change := noChange
 
 	var el apiv1.EndpointList
 	if err = r.List(ctx, &el, ctrl_client.InNamespace(owner.GetNamespace()), ctrl_client.MatchingFields{commonapi.WorkloadOwnerKey: string(owner.GetUID())}); err != nil {
 		log.Error(err, "Failed to list child Endpoint objects", "Workload", owner.NamespacedName().String())
-		return
+		return additionalReconciliationNeeded
 	}
 	childEndpoints := toEndpointPointers(el.Items)
 
@@ -168,6 +327,7 @@ func ensureEndpointsForWorkload[EndpointCreationContext any](
 						"Endpoint", endpoint.NamespacedName().String(),
 					)
 					existingEndpoints = append(existingEndpoints, endpoint)
+					change |= additionalReconciliationNeeded
 				}
 			}
 		}
@@ -209,6 +369,7 @@ func ensureEndpointsForWorkload[EndpointCreationContext any](
 				if !apiv1.ResourceCreationProhibited.Load() {
 					svcLog.Error(err, "Could not persist Endpoint object")
 				}
+				change |= additionalReconciliationNeeded
 				continue
 			}
 
@@ -225,6 +386,7 @@ func ensureEndpointsForWorkload[EndpointCreationContext any](
 			workloadEndpointCache.Store(sweKey, toEndpointValues(append(existingEndpoints, createdEndpoints...)))
 		}
 	}
+	return change
 }
 
 // Removes all Endpoint objects associated with the given workload object (owner parameter).

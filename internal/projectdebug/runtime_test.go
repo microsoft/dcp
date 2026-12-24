@@ -7,10 +7,12 @@ package projectdebug
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -24,16 +26,74 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/registry/rest"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 	"github.com/microsoft/dcp/internal/dap"
+	"github.com/microsoft/dcp/internal/networking"
+	"github.com/microsoft/dcp/internal/statestore"
 	internaltest "github.com/microsoft/dcp/internal/testutil"
 	"github.com/microsoft/dcp/pkg/commonapi"
+	dcpio "github.com/microsoft/dcp/pkg/io"
 	"github.com/microsoft/dcp/pkg/osutil"
 	"github.com/microsoft/dcp/pkg/process"
 	"github.com/microsoft/dcp/pkg/testutil"
 )
+
+// Verifies that a per-stream TCP-connect debug adapter claims its port in the state store while it runs, releases the
+// claim once its execution ends, and finishes that release before the runtime's background work completes on shutdown.
+func TestProjectDebugAdapterPortReservationReleasedOnExit(t *testing.T) {
+	for _, scenario := range []string{"adapter-exit", "runtime-stop"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := testutil.GetTestContext(t, 0)
+			defer cancel()
+			storeDirectory := t.TempDir()
+			require.NoError(t, dcpio.EnsureRestrictedDirectory(storeDirectory, osutil.PermissionOnlyOwnerReadWriteTraverse))
+			store, openErr := statestore.Open(ctx, statestore.Options{Path: filepath.Join(storeDirectory, "state.sqlite3")})
+			require.NoError(t, openErr)
+			t.Cleanup(func() { require.NoError(t, store.Close()) })
+			db, dbErr := sql.Open("sqlite", store.Path())
+			require.NoError(t, dbErr)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+			owner, ownerErr := process.This()
+			require.NoError(t, ownerErr)
+			t.Setenv(networking.DCP_PORT_ALLOCATOR, "statestore")
+			t.Setenv(networking.DCP_PORT_ALLOCATION_RANGE, "26200-26210")
+			networking.ConfigureStateStorePortAllocator(store, owner)
+			t.Cleanup(func() { networking.ConfigureStateStorePortAllocator(nil, process.ProcessHandle{}) })
+			claims := func() int {
+				var count int
+				require.NoError(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM port_allocations").Scan(&count))
+				return count
+			}
+
+			apiClient, writer := startProjectDebugStatusServer(t, ctx)
+			project := createDebugServingProject(t, ctx, apiClient, apiv2.DebugAdapterModeTCPConnect, "listen")
+			executor := newAdapterServingExecutor(ctx)
+			t.Cleanup(executor.Dispose)
+			runtimeCtx, stopRuntime := context.WithCancel(ctx)
+			defer stopRuntime()
+			debugRuntime := newProjectDebugRuntime(runtimeCtx, executor, writer, logr.Discard())
+			_, transport, release, acquireErr := debugRuntime.acquire(ctx, project)
+			require.NoError(t, acquireErr)
+			require.Equal(t, 1, claims())
+			if scenario == "runtime-stop" {
+				// Storage destruction stops the runtime and waits for its background work before the state store closes.
+				stopRuntime()
+				debugRuntime.background.Wait()
+				require.Zero(t, claims())
+				require.NoError(t, transport.Close())
+				return
+			}
+			require.NoError(t, transport.Close())
+			require.NoError(t, release())
+			require.NoError(t, wait.PollUntilContextCancel(ctx, 10*time.Millisecond, true, func(context.Context) (bool, error) {
+				return claims() == 0, nil
+			}))
+		})
+	}
+}
 
 // Verifies that releasing a per-stream host adapter preserves an unconfirmed descendant cleanup warning after confirmed
 // root exit, both for an incomplete tree and for any other tree stop failure, while a later adapter that exits cleanly is
