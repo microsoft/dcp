@@ -45,50 +45,56 @@ func FindAvailableContainerRuntime(ctx context.Context, log logr.Logger, executo
 
 	var availableRuntime *runtimeSupport
 	if runtimeFlagValue == flags.UnknownRuntime {
-		// If the user didn't specify a runtime, pick a supported runtime and use it
-		runtimeFactories := make([]ContainerOrchestratorFactory, 0, len(supportedRuntimes))
-		for _, runtimeName := range []flags.RuntimeFlagValue{
-			flags.DockerRuntime,
-			flags.PodmanRuntime,
-			flags.WslcRuntime,
-		} {
-			if runtimeFactory := supportedRuntimes[runtimeName]; runtimeFactory != nil {
-				runtimeFactories = append(runtimeFactories, runtimeFactory)
-			}
+		// If the user didn't specify a runtime, pick a supported runtime and use it.
+		// Checking WSLC boots a WSL VM, so only do that when no higher-priority runtime is healthy.
+		runtimeStages := [][]flags.RuntimeFlagValue{
+			{flags.DockerRuntime, flags.PodmanRuntime},
+			{flags.WslcRuntime},
 		}
 
 		discoveryCtx, discoveryCancel := context.WithCancel(ctx)
 		defer discoveryCancel()
-		runtimesCh := make(chan runtimeProbeResult, len(runtimeFactories))
-		runtimeResults := make([]*runtimeSupport, len(runtimeFactories))
+		var runtimeResults []*runtimeSupport
 
-		for index, runtimeFactory := range runtimeFactories {
-			// Check each supported runtime to see if it's installed and running
-			go func(resultIndex int, factory ContainerOrchestratorFactory) {
-				orchestrator := factory(log, executor)
-				status := orchestrator.CheckStatus(discoveryCtx, containers.IgnoreCachedRuntimeStatus)
-				runtimesCh <- runtimeProbeResult{
-					index:   resultIndex,
-					support: &runtimeSupport{orchestrator, status},
+		for _, stage := range runtimeStages {
+			firstIndex := len(runtimeResults)
+			runtimesCh := make(chan runtimeProbeResult, len(stage))
+			for _, runtimeName := range stage {
+				runtimeFactory := supportedRuntimes[runtimeName]
+				if runtimeFactory == nil {
+					continue
 				}
-			}(index, runtimeFactory)
-		}
 
-		for range runtimeFactories {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case probeResult := <-runtimesCh:
-				if probeResult.support == nil {
-					return nil, fmt.Errorf("container runtime discovery returned an empty result")
-				}
-				runtimeResults[probeResult.index] = probeResult.support
-				if selectedRuntime, selectionFinal := selectAvailableRuntime(runtimeResults); selectionFinal {
-					discoveryCancel()
-					return recordSelectedRuntime(log, selectedRuntime)
+				// Check each supported runtime to see if it's installed and running
+				go func(resultIndex int, factory ContainerOrchestratorFactory) {
+					orchestrator := factory(log, executor)
+					status := orchestrator.CheckStatus(discoveryCtx, containers.IgnoreCachedRuntimeStatus)
+					runtimesCh <- runtimeProbeResult{
+						index:   resultIndex,
+						support: &runtimeSupport{orchestrator, status},
+					}
+				}(len(runtimeResults), runtimeFactory)
+				runtimeResults = append(runtimeResults, nil)
+			}
+
+			for range runtimeResults[firstIndex:] {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case probeResult := <-runtimesCh:
+					if probeResult.support == nil {
+						return nil, fmt.Errorf("container runtime discovery returned an empty result")
+					}
+					runtimeResults[probeResult.index] = probeResult.support
+					selectedRuntime, selectionFinal := selectAvailableRuntime(runtimeResults)
+					if selectionFinal && selectedRuntime.status.IsHealthy() {
+						return recordSelectedRuntime(log, selectedRuntime)
+					}
 				}
 			}
 		}
+
+		availableRuntime, _ = selectAvailableRuntime(runtimeResults)
 	} else {
 		orchestrator, runtimeErr := FindContainerRuntime(ctx, string(runtimeFlagValue), log, executor)
 		if runtimeErr == nil {

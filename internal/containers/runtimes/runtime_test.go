@@ -185,9 +185,9 @@ func TestFindAvailableContainerRuntimeCancelsLowerPriorityProbes(t *testing.T) {
 				status: containers.ContainerRuntimeStatus{Installed: true, Running: true},
 			}
 		},
-		flags.WslcRuntime: func(logr.Logger, process.Executor) containers.ContainerOrchestrator {
+		flags.PodmanRuntime: func(logr.Logger, process.Executor) containers.ContainerOrchestrator {
 			return selectionTestOrchestrator{
-				name: string(flags.WslcRuntime),
+				name: string(flags.PodmanRuntime),
 				checkStatus: func(ctx context.Context) containers.ContainerRuntimeStatus {
 					close(lowerProbeStarted)
 					<-ctx.Done()
@@ -241,7 +241,7 @@ func TestFindAvailableContainerRuntimeWaitsForHigherPriorityProbe(t *testing.T) 
 	dockerStarted := make(chan struct{})
 	releaseDocker := make(chan struct{})
 	podmanCompleted := make(chan struct{})
-	wslcCancelled := make(chan struct{})
+	var wslcProbes atomic.Int32
 	supportedRuntimes = map[flags.RuntimeFlagValue]ContainerOrchestratorFactory{
 		flags.DockerRuntime: func(logr.Logger, process.Executor) containers.ContainerOrchestrator {
 			return selectionTestOrchestrator{
@@ -265,10 +265,9 @@ func TestFindAvailableContainerRuntimeWaitsForHigherPriorityProbe(t *testing.T) 
 		flags.WslcRuntime: func(logr.Logger, process.Executor) containers.ContainerOrchestrator {
 			return selectionTestOrchestrator{
 				name: string(flags.WslcRuntime),
-				checkStatus: func(ctx context.Context) containers.ContainerRuntimeStatus {
-					<-ctx.Done()
-					close(wslcCancelled)
-					return containers.ContainerRuntimeStatus{Installed: true, Error: ctx.Err().Error()}
+				checkStatus: func(context.Context) containers.ContainerRuntimeStatus {
+					wslcProbes.Add(1)
+					return containers.ContainerRuntimeStatus{Installed: true, Running: true}
 				},
 			}
 		},
@@ -306,11 +305,35 @@ func TestFindAvailableContainerRuntimeWaitsForHigherPriorityProbe(t *testing.T) 
 	}
 	require.NoError(t, selected.err)
 	require.Equal(t, string(flags.PodmanRuntime), selected.orchestrator.Name())
-	select {
-	case <-wslcCancelled:
-	case <-t.Context().Done():
-		t.Fatal(t.Context().Err())
+	require.Zero(t, wslcProbes.Load(), "WSLC must not be checked when a higher-priority runtime is healthy")
+}
+
+// Verifies that WSLC is still selected when neither Docker nor Podman is healthy.
+func TestFindAvailableContainerRuntimeFallsBackToWSLC(t *testing.T) {
+	originalRuntime := flags.GetRuntimeFlagValue()
+	originalSupportedRuntimes := supportedRuntimes
+	t.Cleanup(func() {
+		supportedRuntimes = originalSupportedRuntimes
+		require.NoError(t, flags.SetRuntimeFlagValue(originalRuntime))
+	})
+	require.NoError(t, flags.SetRuntimeFlagValue(flags.UnknownRuntime))
+
+	supportedRuntimes = make(map[flags.RuntimeFlagValue]ContainerOrchestratorFactory)
+	for _, runtimeName := range []flags.RuntimeFlagValue{flags.DockerRuntime, flags.PodmanRuntime, flags.WslcRuntime} {
+		supportedRuntimes[runtimeName] = func(logr.Logger, process.Executor) containers.ContainerOrchestrator {
+			return selectionTestOrchestrator{
+				name: string(runtimeName),
+				status: containers.ContainerRuntimeStatus{
+					Installed: true,
+					Running:   runtimeName == flags.WslcRuntime,
+				},
+			}
+		}
 	}
+
+	orchestrator, findErr := FindAvailableContainerRuntime(t.Context(), logr.Discard(), nil)
+	require.NoError(t, findErr)
+	require.Equal(t, string(flags.WslcRuntime), orchestrator.Name())
 }
 
 // Verifies that explicit WSLC selection invokes only its factory and never falls back to another runtime when WSLC is unhealthy.
