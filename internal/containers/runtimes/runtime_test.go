@@ -9,6 +9,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/spf13/pflag"
@@ -178,6 +179,7 @@ func TestFindAvailableContainerRuntimeCancelsLowerPriorityProbes(t *testing.T) {
 
 	lowerProbeStarted := make(chan struct{})
 	lowerProbeCancelled := make(chan struct{})
+	var wslcCreated atomic.Int32
 	supportedRuntimes = map[flags.RuntimeFlagValue]ContainerOrchestratorFactory{
 		flags.DockerRuntime: func(logr.Logger, process.Executor) containers.ContainerOrchestrator {
 			return selectionTestOrchestrator{
@@ -195,6 +197,10 @@ func TestFindAvailableContainerRuntimeCancelsLowerPriorityProbes(t *testing.T) {
 					return containers.ContainerRuntimeStatus{Installed: true, Error: ctx.Err().Error()}
 				},
 			}
+		},
+		flags.WslcRuntime: func(logr.Logger, process.Executor) containers.ContainerOrchestrator {
+			wslcCreated.Add(1)
+			return selectionTestOrchestrator{name: string(flags.WslcRuntime)}
 		},
 	}
 
@@ -226,6 +232,7 @@ func TestFindAvailableContainerRuntimeCancelsLowerPriorityProbes(t *testing.T) {
 	case <-t.Context().Done():
 		t.Fatal(t.Context().Err())
 	}
+	require.Zero(t, wslcCreated.Load(), "WSLC must not be checked when Docker is healthy")
 }
 
 // Verifies that a healthy runtime is not selected until all higher-priority probes are resolved.
@@ -308,8 +315,9 @@ func TestFindAvailableContainerRuntimeWaitsForHigherPriorityProbe(t *testing.T) 
 	require.Zero(t, wslcProbes.Load(), "WSLC must not be checked when a higher-priority runtime is healthy")
 }
 
-// Verifies that WSLC is still selected when neither Docker nor Podman is healthy.
-func TestFindAvailableContainerRuntimeFallsBackToWSLC(t *testing.T) {
+// Replaces the supported runtimes for one test and clears the selected runtime.
+func useTestRuntimes(t *testing.T, checks map[flags.RuntimeFlagValue]func(context.Context) containers.ContainerRuntimeStatus) {
+	t.Helper()
 	originalRuntime := flags.GetRuntimeFlagValue()
 	originalSupportedRuntimes := supportedRuntimes
 	t.Cleanup(func() {
@@ -319,21 +327,78 @@ func TestFindAvailableContainerRuntimeFallsBackToWSLC(t *testing.T) {
 	require.NoError(t, flags.SetRuntimeFlagValue(flags.UnknownRuntime))
 
 	supportedRuntimes = make(map[flags.RuntimeFlagValue]ContainerOrchestratorFactory)
-	for _, runtimeName := range []flags.RuntimeFlagValue{flags.DockerRuntime, flags.PodmanRuntime, flags.WslcRuntime} {
+	for runtimeName, checkStatus := range checks {
 		supportedRuntimes[runtimeName] = func(logr.Logger, process.Executor) containers.ContainerOrchestrator {
-			return selectionTestOrchestrator{
-				name: string(runtimeName),
-				status: containers.ContainerRuntimeStatus{
-					Installed: true,
-					Running:   runtimeName == flags.WslcRuntime,
-				},
-			}
+			return selectionTestOrchestrator{name: string(runtimeName), checkStatus: checkStatus}
 		}
 	}
+}
+
+// Verifies that WSLC is checked only after both Docker and Podman turn out to be unhealthy, and is then selected.
+func TestFindAvailableContainerRuntimeFallsBackToWSLC(t *testing.T) {
+	var podmanDone, wslcCheckedEarly atomic.Bool
+	useTestRuntimes(t, map[flags.RuntimeFlagValue]func(context.Context) containers.ContainerRuntimeStatus{
+		flags.DockerRuntime: func(context.Context) containers.ContainerRuntimeStatus {
+			return containers.ContainerRuntimeStatus{}
+		},
+		flags.PodmanRuntime: func(context.Context) containers.ContainerRuntimeStatus {
+			// Give a WSLC check that doesn't wait for Podman time to start.
+			time.Sleep(50 * time.Millisecond)
+			podmanDone.Store(true)
+			return containers.ContainerRuntimeStatus{Installed: true}
+		},
+		flags.WslcRuntime: func(context.Context) containers.ContainerRuntimeStatus {
+			wslcCheckedEarly.Store(!podmanDone.Load())
+			return containers.ContainerRuntimeStatus{Installed: true, Running: true}
+		},
+	})
 
 	orchestrator, findErr := FindAvailableContainerRuntime(t.Context(), logr.Discard(), nil)
 	require.NoError(t, findErr)
 	require.Equal(t, string(flags.WslcRuntime), orchestrator.Name())
+	require.Equal(t, flags.WslcRuntime, flags.GetRuntimeFlagValue())
+	require.False(t, wslcCheckedEarly.Load(), "WSLC must not be checked before Podman's status is known")
+}
+
+// Verifies which runtime is reported when none is healthy.
+func TestFindAvailableContainerRuntimeWithoutHealthyRuntime(t *testing.T) {
+	for _, installed := range []flags.RuntimeFlagValue{flags.PodmanRuntime, flags.WslcRuntime} {
+		t.Run(string(installed), func(t *testing.T) {
+			checks := make(map[flags.RuntimeFlagValue]func(context.Context) containers.ContainerRuntimeStatus)
+			for _, runtimeName := range []flags.RuntimeFlagValue{flags.DockerRuntime, flags.PodmanRuntime, flags.WslcRuntime} {
+				checks[runtimeName] = func(context.Context) containers.ContainerRuntimeStatus {
+					return containers.ContainerRuntimeStatus{Installed: runtimeName == installed}
+				}
+			}
+			useTestRuntimes(t, checks)
+
+			orchestrator, findErr := FindAvailableContainerRuntime(t.Context(), logr.Discard(), nil)
+			require.NoError(t, findErr)
+			require.Equal(t, string(installed), orchestrator.Name())
+		})
+	}
+}
+
+// Verifies that cancellation while Docker is being checked returns an error and never reaches WSLC.
+func TestFindAvailableContainerRuntimeStopsWhenCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var wslcChecks atomic.Int32
+	useTestRuntimes(t, map[flags.RuntimeFlagValue]func(context.Context) containers.ContainerRuntimeStatus{
+		flags.DockerRuntime: func(context.Context) containers.ContainerRuntimeStatus {
+			cancel()
+			return containers.ContainerRuntimeStatus{Installed: true}
+		},
+		flags.WslcRuntime: func(context.Context) containers.ContainerRuntimeStatus {
+			wslcChecks.Add(1)
+			return containers.ContainerRuntimeStatus{Installed: true, Running: true}
+		},
+	})
+
+	orchestrator, findErr := FindAvailableContainerRuntime(ctx, logr.Discard(), nil)
+	require.ErrorIs(t, findErr, context.Canceled)
+	require.Nil(t, orchestrator)
+	require.Zero(t, wslcChecks.Load())
 }
 
 // Verifies that explicit WSLC selection invokes only its factory and never falls back to another runtime when WSLC is unhealthy.

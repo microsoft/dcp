@@ -57,6 +57,10 @@ func FindAvailableContainerRuntime(ctx context.Context, log logr.Logger, executo
 		var runtimeResults []*runtimeSupport
 
 		for _, stage := range runtimeStages {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+
 			firstIndex := len(runtimeResults)
 			runtimesCh := make(chan runtimeProbeResult, len(stage))
 			for _, runtimeName := range stage {
@@ -94,6 +98,10 @@ func FindAvailableContainerRuntime(ctx context.Context, log logr.Logger, executo
 			}
 		}
 
+		// A cancelled check looks like an unhealthy runtime, so don't fall back to its result.
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		availableRuntime, _ = selectAvailableRuntime(runtimeResults)
 	} else {
 		orchestrator, runtimeErr := FindContainerRuntime(ctx, string(runtimeFlagValue), log, executor)
