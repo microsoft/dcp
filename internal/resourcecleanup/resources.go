@@ -121,6 +121,7 @@ var NamespaceResources = []*CleanupResource{
 		CleanUpAfter: []schema.GroupVersionResource{
 			(&apiv2.LogicalContainerTunnelProxy{}).GetGroupVersionResource(),
 			(&apiv2.PhysicalContainer{}).GetGroupVersionResource(),
+			(&apiv2.PhysicalContainerNetworkConnection{}).GetGroupVersionResource(),
 		},
 	},
 	{
@@ -131,7 +132,11 @@ var NamespaceResources = []*CleanupResource{
 		},
 	},
 	{
+		// Removing a connection disconnects a container that still exists, including one that outlives its PhysicalContainer.
 		GVR: (&apiv2.PhysicalContainerNetworkConnection{}).GetGroupVersionResource(),
+		CleanUpAfter: []schema.GroupVersionResource{
+			(&apiv2.PhysicalContainer{}).GetGroupVersionResource(),
+		},
 	},
 	{
 		GVR: (&apiv2.PhysicalContainer{}).GetGroupVersionResource(),
@@ -140,7 +145,6 @@ var NamespaceResources = []*CleanupResource{
 			(&apiv2.PhysicalContainerExec{}).GetGroupVersionResource(),
 			(&apiv2.LogicalContainer{}).GetGroupVersionResource(),
 			(&apiv2.ProjectContainer{}).GetGroupVersionResource(),
-			(&apiv2.PhysicalContainerNetworkConnection{}).GetGroupVersionResource(),
 		},
 	},
 	{
@@ -153,6 +157,7 @@ var NamespaceResources = []*CleanupResource{
 		GVR: (&apiv2.PhysicalContainerNetwork{}).GetGroupVersionResource(),
 		CleanUpAfter: []schema.GroupVersionResource{
 			(&apiv2.PhysicalContainer{}).GetGroupVersionResource(),
+			(&apiv2.PhysicalContainerNetworkConnection{}).GetGroupVersionResource(),
 			(&apiv2.LogicalContainerNetwork{}).GetGroupVersionResource(),
 		},
 	},

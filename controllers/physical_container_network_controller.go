@@ -972,8 +972,8 @@ func inspectPhysicalContainerNetwork(ctx context.Context, orchestrator container
 }
 
 type desiredPhysicalContainerNetworkConnection struct {
-	containerID string
-	aliases     []string
+	aliases    []string
+	membership physicalContainerNetworkMembership
 }
 
 func (r *PhysicalContainerNetworkReconciler) ensurePhysicalContainerNetworkConnections(
@@ -996,7 +996,7 @@ func (r *PhysicalContainerNetworkReconciler) ensurePhysicalContainerNetworkConne
 	}
 
 	if data.connections == nil {
-		data.connections = make(map[string]int)
+		data.connections = make(map[string]physicalContainerNetworkMembership)
 	}
 
 	runtimeStatus := r.orchestrator.CheckStatus(ctx, containers.CachedRuntimeStatusAllowed)
@@ -1024,7 +1024,12 @@ func (r *PhysicalContainerNetworkReconciler) ensurePhysicalContainerNetworkConne
 		desiredConnection := desiredConnections[containerID]
 		if desiredConnection == nil {
 			desiredConnection = &desiredPhysicalContainerNetworkConnection{
-				containerID: containerID,
+				membership: physicalContainerNetworkMembership{
+					failures:                  data.connections[containerID].failures,
+					physicalContainerName:     container.NamespacedName(),
+					physicalContainerUID:      container.UID,
+					outlivesPhysicalContainer: container.Spec.Container == nil || container.Spec.Container.RetainRuntimeContainer,
+				},
 			}
 			desiredConnections[containerID] = desiredConnection
 		}
@@ -1034,11 +1039,24 @@ func (r *PhysicalContainerNetworkReconciler) ensurePhysicalContainerNetworkConne
 	connectedContainers := physicalContainerNetworkContainerIDs(inspectedNetwork)
 	change := noChange
 	membershipOperationAttempted := false
-	for containerID := range data.connections {
+	for containerID, membership := range data.connections {
 		if _, desired := desiredConnections[containerID]; desired {
 			continue
 		}
 		if !physicalContainerNetworkContainsContainer(connectedContainers, containerID) {
+			delete(data.connections, containerID)
+			continue
+		}
+
+		// Deleting a PhysicalContainer also removes its connections. That must not detach a runtime container that
+		// keeps running afterwards, unlike withdrawing a connection from a PhysicalContainer that still exists.
+		outlived, lookupErr := r.outlivedPhysicalContainer(ctx, membership)
+		if lookupErr != nil {
+			log.Error(lookupErr, "Failed to get previously connected PhysicalContainer", "PhysicalContainer", membership.physicalContainerName)
+			change |= additionalReconciliationNeeded
+			continue
+		}
+		if outlived {
 			delete(data.connections, containerID)
 			continue
 		}
@@ -1049,8 +1067,9 @@ func (r *PhysicalContainerNetworkReconciler) ensurePhysicalContainerNetworkConne
 			Container: containerID,
 		})
 		if disconnectErr != nil && !errors.Is(disconnectErr, containers.ErrNotFound) {
-			data.connections[containerID]++
-			if data.connections[containerID]%logAfterFailures == 0 {
+			membership.failures++
+			data.connections[containerID] = membership
+			if membership.failures%logAfterFailures == 0 {
 				log.Error(disconnectErr, "Could not disconnect a physical container from the network", "ContainerID", containerID)
 			}
 			change |= additionalReconciliationNeeded
@@ -1061,7 +1080,8 @@ func (r *PhysicalContainerNetworkReconciler) ensurePhysicalContainerNetworkConne
 
 	for containerID, desiredConnection := range desiredConnections {
 		if physicalContainerNetworkContainsContainer(connectedContainers, containerID) {
-			data.connections[containerID] = 0
+			desiredConnection.membership.failures = 0
+			data.connections[containerID] = desiredConnection.membership
 			continue
 		}
 
@@ -1074,14 +1094,16 @@ func (r *PhysicalContainerNetworkReconciler) ensurePhysicalContainerNetworkConne
 		if connectErr != nil &&
 			!errors.Is(connectErr, containers.ErrAlreadyExists) &&
 			!errors.Is(connectErr, containers.ErrNotFound) {
-			data.connections[containerID]++
-			if data.connections[containerID]%logAfterFailures == 0 {
+			desiredConnection.membership.failures++
+			data.connections[containerID] = desiredConnection.membership
+			if desiredConnection.membership.failures%logAfterFailures == 0 {
 				log.Error(connectErr, "Could not connect a physical container to the network", "ContainerID", containerID)
 			}
 			change |= additionalReconciliationNeeded
 			continue
 		}
-		data.connections[containerID] = 0
+		desiredConnection.membership.failures = 0
+		data.connections[containerID] = desiredConnection.membership
 	}
 
 	verifiedNetwork := inspectedNetwork
@@ -1097,10 +1119,11 @@ func (r *PhysicalContainerNetworkReconciler) ensurePhysicalContainerNetworkConne
 	change |= setPhysicalContainerNetworkContainerIDs(&network.Status.ContainerIDs, verifiedNetwork.Containers)
 	verifiedContainerIDs := physicalContainerNetworkContainerIDs(verifiedNetwork)
 	connected := 0
-	for containerID := range desiredConnections {
+	for containerID, desiredConnection := range desiredConnections {
 		if physicalContainerNetworkContainsContainer(verifiedContainerIDs, containerID) {
 			connected++
-			data.connections[containerID] = 0
+			desiredConnection.membership.failures = 0
+			data.connections[containerID] = desiredConnection.membership
 		}
 	}
 
@@ -1112,6 +1135,28 @@ func (r *PhysicalContainerNetworkReconciler) ensurePhysicalContainerNetworkConne
 	}
 
 	return change
+}
+
+// outlivedPhysicalContainer returns true if the PhysicalContainer that requested the membership was deleted,
+// or is being deleted, and leaves its runtime container in place.
+func (r *PhysicalContainerNetworkReconciler) outlivedPhysicalContainer(
+	ctx context.Context,
+	membership physicalContainerNetworkMembership,
+) (bool, error) {
+	if !membership.outlivesPhysicalContainer {
+		return false, nil
+	}
+
+	// The cache may report the removed connection before it reports the deletion of the PhysicalContainer.
+	container := apiv2.PhysicalContainer{}
+	getErr := r.NoCacheClient.Get(ctx, membership.physicalContainerName, &container)
+	if apierrors.IsNotFound(getErr) {
+		return true, nil
+	}
+	if getErr != nil {
+		return false, getErr
+	}
+	return container.UID != membership.physicalContainerUID || !container.DeletionTimestamp.IsZero(), nil
 }
 
 func physicalContainerNetworkContainerIDs(network *containers.InspectedNetwork) map[string]struct{} {
