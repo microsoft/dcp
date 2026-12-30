@@ -46,7 +46,7 @@ func TestNamespaceResourcesIncludeAllNamespacedV2Kinds(t *testing.T) {
 
 // Verifies that NamespaceResources cleans executions and Projects before their physical dependencies,
 // logical workloads before endpoints, logical processes before physical processes, containers before their
-// networks and volumes, and tunnel proxies before their physical dependencies and endpoints.
+// network connections, networks, and volumes, and tunnel proxies before their physical dependencies and endpoints.
 func TestNamespaceResourcesCleanLogicalResourcesBeforePhysicalDependencies(t *testing.T) {
 	namespaceResourcesByGVR := cleanupResourcesByGVR(NamespaceResources)
 	containerGVR := (&apiv2.LogicalContainer{}).GetGroupVersionResource()
@@ -92,8 +92,10 @@ func TestNamespaceResourcesCleanLogicalResourcesBeforePhysicalDependencies(t *te
 	require.Contains(t, namespaceResourcesByGVR[physicalProcessGVR].CleanUpAfter, projectProcessGVR)
 	require.Contains(t, namespaceResourcesByGVR[physicalContainerGVR].CleanUpAfter, projectContainerGVR)
 	require.Contains(t, namespaceResourcesByGVR[physicalContainerGVR].CleanUpAfter, physicalExecGVR)
-	require.Empty(t, namespaceResourcesByGVR[physicalContainerNetworkConnectionGVR].CleanUpAfter)
-	require.Contains(t, namespaceResourcesByGVR[physicalContainerGVR].CleanUpAfter, physicalContainerNetworkConnectionGVR)
+	// Removing a connection first would disconnect a container that outlives its PhysicalContainer.
+	require.Contains(t, namespaceResourcesByGVR[physicalContainerNetworkConnectionGVR].CleanUpAfter, physicalContainerGVR)
+	require.Contains(t, namespaceResourcesByGVR[logicalNetworkGVR].CleanUpAfter, physicalContainerNetworkConnectionGVR)
+	require.Contains(t, namespaceResourcesByGVR[physicalContainerNetworkGVR].CleanUpAfter, physicalContainerNetworkConnectionGVR)
 	require.Contains(t, namespaceResourcesByGVR[physicalContainerGVR].CleanUpAfter, containerGVR)
 	require.Contains(t, namespaceResourcesByGVR[physicalContainerImageGVR].CleanUpAfter, physicalContainerGVR)
 	require.Contains(t, namespaceResourcesByGVR[logicalNetworkGVR].CleanUpAfter, physicalContainerGVR)

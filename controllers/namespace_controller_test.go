@@ -26,9 +26,9 @@ import (
 
 type concurrentCleanupLists struct {
 	ctrl_client.Client
-	mapper            apimeta.RESTMapper
-	processStarted    chan struct{}
-	connectionStarted chan struct{}
+	mapper         apimeta.RESTMapper
+	processStarted chan struct{}
+	proxyStarted   chan struct{}
 }
 
 func (client *concurrentCleanupLists) RESTMapper() apimeta.RESTMapper { return client.mapper }
@@ -38,12 +38,12 @@ func (client *concurrentCleanupLists) List(ctx context.Context, list ctrl_client
 	switch list.GetObjectKind().GroupVersionKind().Kind {
 	case "LogicalProcessList":
 		close(client.processStarted)
-		waitFor = client.connectionStarted
-	case "PhysicalContainerNetworkConnectionList":
-		close(client.connectionStarted)
+		waitFor = client.proxyStarted
+	case "LogicalContainerTunnelProxyList":
+		close(client.proxyStarted)
 		waitFor = client.processStarted
 	case "PhysicalContainerList":
-		return fmt.Errorf("dependent container cleanup started before connection cleanup completed")
+		return fmt.Errorf("dependent container cleanup started before tunnel proxy cleanup completed")
 	default:
 		return nil
 	}
@@ -74,7 +74,7 @@ func TestNamespaceCleanupProcessesReadyResourceKindsConcurrently(t *testing.T) {
 		mapper.Add(kinds[0], apimeta.RESTScopeNamespace)
 	}
 	lists := &concurrentCleanupLists{
-		mapper: mapper, processStarted: make(chan struct{}), connectionStarted: make(chan struct{}),
+		mapper: mapper, processStarted: make(chan struct{}), proxyStarted: make(chan struct{}),
 	}
 	reconciler := &NamespaceReconciler{
 		ReconcilerBase: &ReconcilerBase[apiv2.Namespace, *apiv2.Namespace]{Client: lists, NoCacheClient: lists},
@@ -82,5 +82,5 @@ func TestNamespaceCleanupProcessesReadyResourceKindsConcurrently(t *testing.T) {
 	namespace := &apiv2.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "test"}}
 	pending, cleanupErr := reconciler.cleanupNamespace(ctx, namespace, logr.Discard())
 	require.NoError(t, cleanupErr)
-	require.Equal(t, "1 logicalprocesses and 1 physicalcontainernetworkconnections", pending)
+	require.Equal(t, "1 logicalcontainertunnelproxies and 1 logicalprocesses", pending)
 }

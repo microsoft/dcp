@@ -1517,6 +1517,65 @@ func physicalContainerNetworkConnectionName(container *apiv2.PhysicalContainer, 
 	return fmt.Sprintf("pcnc-%s-%d", container.UID, networkIndex)
 }
 
+// desiredPhysicalContainerNetworkConnections returns connection specs for the container's networks by connection name.
+func desiredPhysicalContainerNetworkConnections(
+	container *apiv2.PhysicalContainer,
+	networks []apiv2.ContainerNetworkConnectionConfig,
+) map[string]apiv2.PhysicalContainerNetworkConnectionSpec {
+	desiredConnections := make(map[string]apiv2.PhysicalContainerNetworkConnectionSpec, len(networks))
+	for i := range networks {
+		network := &networks[i]
+		networkName := commonapi.AsNamespacedName(network.NetworkRef, container.Namespace)
+		desiredConnections[physicalContainerNetworkConnectionName(container, i)] = apiv2.PhysicalContainerNetworkConnectionSpec{
+			ContainerRef: container.Name,
+			NetworkRef:   networkName.Name,
+			Aliases:      append([]string{}, network.Aliases...),
+		}
+	}
+	return desiredConnections
+}
+
+// createPhysicalContainerNetworkConnection creates a connection owned by the container and returns true if it did not
+// exist before. An existing connection must have the same owner and spec.
+func createPhysicalContainerNetworkConnection(
+	ctx context.Context,
+	client ctrl_client.Client,
+	uncachedReader ctrl_client.Reader,
+	container *apiv2.PhysicalContainer,
+	connectionName string,
+	connectionSpec apiv2.PhysicalContainerNetworkConnectionSpec,
+) (bool, error) {
+	connection := apiv2.PhysicalContainerNetworkConnection{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      connectionName,
+			Namespace: container.Namespace,
+		},
+		Spec: connectionSpec,
+	}
+	ownerErr := ctrl.SetControllerReference(container, &connection, client.Scheme())
+	if ownerErr != nil {
+		return false, fmt.Errorf("set PhysicalContainerNetworkConnection %q owner: %w", connection.NamespacedName(), ownerErr)
+	}
+
+	createErr := client.Create(ctx, &connection)
+	if apierrors.IsAlreadyExists(createErr) {
+		existingConnection := apiv2.PhysicalContainerNetworkConnection{}
+		getErr := uncachedReader.Get(ctx, connection.NamespacedName(), &existingConnection)
+		if getErr != nil {
+			return false, fmt.Errorf("get existing PhysicalContainerNetworkConnection %q: %w", connection.NamespacedName(), getErr)
+		}
+		if !metav1.IsControlledBy(&existingConnection, container) ||
+			!existingConnection.Spec.Equal(connection.Spec) || !existingConnection.DeletionTimestamp.IsZero() {
+			return false, fmt.Errorf("physical container network connection %q already exists with a different owner or spec", connection.NamespacedName())
+		}
+		return false, nil
+	}
+	if createErr != nil {
+		return false, fmt.Errorf("create PhysicalContainerNetworkConnection %q: %w", connection.NamespacedName(), createErr)
+	}
+	return true, nil
+}
+
 func (r *PhysicalContainerReconciler) ensurePhysicalContainerNetworkConnections(
 	ctx context.Context,
 	container *apiv2.PhysicalContainer,
@@ -1525,6 +1584,10 @@ func (r *PhysicalContainerReconciler) ensurePhysicalContainerNetworkConnections(
 ) (objectChange, error) {
 	if container.UID == "" {
 		return noChange, errors.New("physical container UID is missing")
+	}
+	if !removeAll && container.Spec.Container == nil {
+		// Connections of a referenced runtime container are declared by whoever references it.
+		return noChange, nil
 	}
 
 	connections := apiv2.PhysicalContainerNetworkConnectionList{}
@@ -1538,18 +1601,9 @@ func (r *PhysicalContainerReconciler) ensurePhysicalContainerNetworkConnections(
 		return noChange, fmt.Errorf("list child PhysicalContainerNetworkConnections: %w", listErr)
 	}
 
-	desiredConnections := make(map[string]apiv2.PhysicalContainerNetworkConnectionSpec)
-	if !removeAll && container.Spec.Container != nil {
-		desiredConnections = make(map[string]apiv2.PhysicalContainerNetworkConnectionSpec, len(container.Spec.Container.Networks))
-		for i := range container.Spec.Container.Networks {
-			network := &container.Spec.Container.Networks[i]
-			networkName := commonapi.AsNamespacedName(network.NetworkRef, container.Namespace)
-			desiredConnections[physicalContainerNetworkConnectionName(container, i)] = apiv2.PhysicalContainerNetworkConnectionSpec{
-				ContainerRef: container.Name,
-				NetworkRef:   networkName.Name,
-				Aliases:      append([]string{}, network.Aliases...),
-			}
-		}
+	var desiredConnections map[string]apiv2.PhysicalContainerNetworkConnectionSpec
+	if !removeAll {
+		desiredConnections = desiredPhysicalContainerNetworkConnections(container, container.Spec.Container.Networks)
 	}
 
 	change := noChange
@@ -1586,38 +1640,15 @@ func (r *PhysicalContainerReconciler) ensurePhysicalContainerNetworkConnections(
 			continue
 		}
 
-		connection := apiv2.PhysicalContainerNetworkConnection{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      connectionName,
-				Namespace: container.Namespace,
-			},
-			Spec: connectionSpec,
-		}
-		ownerErr := ctrl.SetControllerReference(container, &connection, r.Scheme())
-		if ownerErr != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("set PhysicalContainerNetworkConnection %q owner: %w", connection.NamespacedName(), ownerErr))
-			continue
-		}
-
-		createErr := r.Create(ctx, &connection)
-		if apierrors.IsAlreadyExists(createErr) {
-			existingConnection := apiv2.PhysicalContainerNetworkConnection{}
-			getErr := r.NoCacheClient.Get(ctx, connection.NamespacedName(), &existingConnection)
-			if getErr != nil {
-				resultErr = errors.Join(resultErr, fmt.Errorf("get existing PhysicalContainerNetworkConnection %q: %w", connection.NamespacedName(), getErr))
-				continue
-			}
-			if !metav1.IsControlledBy(&existingConnection, container) ||
-				!existingConnection.Spec.Equal(connection.Spec) || !existingConnection.DeletionTimestamp.IsZero() {
-				resultErr = errors.Join(resultErr, fmt.Errorf("physical container network connection %q already exists with a different owner or spec", connection.NamespacedName()))
-			}
-			continue
-		}
+		created, createErr := createPhysicalContainerNetworkConnection(ctx, r.Client, r.NoCacheClient, container, connectionName, connectionSpec)
 		if createErr != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("create PhysicalContainerNetworkConnection %q: %w", connection.NamespacedName(), createErr))
+			resultErr = errors.Join(resultErr, createErr)
 			continue
 		}
-		log.Info("Added a PhysicalContainerNetworkConnection", "PhysicalContainerNetworkConnection", connection.NamespacedName())
+		if !created {
+			continue
+		}
+		log.Info("Added a PhysicalContainerNetworkConnection", "PhysicalContainerNetworkConnection", commonapi.AsNamespacedName(connectionName, container.Namespace))
 		change |= additionalReconciliationNeeded
 	}
 

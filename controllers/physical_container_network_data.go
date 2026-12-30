@@ -11,6 +11,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	apiv2 "github.com/microsoft/dcp/api/v2"
 )
@@ -76,6 +77,19 @@ func (state physicalContainerNetworkState) String() string {
 	}
 }
 
+// physicalContainerNetworkMembership tracks a runtime container that DCP connects to a network.
+type physicalContainerNetworkMembership struct {
+	// failures counts consecutive connect or disconnect failures.
+	failures int
+
+	// physicalContainerName and physicalContainerUID identify the PhysicalContainer that requested the connection.
+	physicalContainerName types.NamespacedName
+	physicalContainerUID  types.UID
+
+	// outlivesPhysicalContainer is true if deleting the PhysicalContainer leaves the runtime container in place.
+	outlivesPhysicalContainer bool
+}
+
 type physicalContainerNetworkData struct {
 	state          physicalContainerNetworkState
 	workInProgress bool
@@ -83,7 +97,9 @@ type physicalContainerNetworkData struct {
 	failureMessage string
 	retryAfter     time.Time
 	resolveByName  bool
-	connections    map[string]int
+
+	// connections holds network memberships by runtime container ID.
+	connections map[string]physicalContainerNetworkMembership
 }
 
 func (data *physicalContainerNetworkData) operationInProgress() bool {

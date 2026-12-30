@@ -462,6 +462,7 @@ func handleLogicalContainerPending(
 			}
 		}
 
+		data.networksUndeclared = containerID != "" && container.Spec.Container != nil && len(container.Spec.Container.Networks) > 0
 		spec = apiv2.PhysicalContainerSpec{ContainerID: containerID, Stop: container.Spec.Stop}
 		if containerID == "" {
 			containerName := container.Spec.ContainerName
@@ -653,6 +654,36 @@ func (r *LogicalContainerReconciler) createPhysicalContainer(
 	return declared, declarationErr
 }
 
+// declareReusedContainerNetworks connects a reused container to its declared networks, which its PhysicalContainer
+// does not list. The container is already running, so unavailable networks are reported without changing its state.
+func (r *LogicalContainerReconciler) declareReusedContainerNetworks(
+	ctx context.Context, container *apiv2.LogicalContainer, data *logicalContainerData, physical *apiv2.PhysicalContainer, log logr.Logger,
+) objectChange {
+	resolved, networks, pendingMessage, resolveErr := resolveLogicalContainerNetworks(ctx, r.Client, container.Namespace, container.Spec.Container.Networks)
+	if resolveErr != nil {
+		log.Error(resolveErr, "Failed to resolve networks of a reused container")
+		data.message = resolveErr.Error()
+		if errors.Is(resolveErr, errLogicalNetworkFailed) {
+			return noChange
+		}
+		return additionalReconciliationNeeded
+	}
+	if !resolved {
+		data.message = pendingMessage
+		return noChange
+	}
+	for connectionName, connectionSpec := range desiredPhysicalContainerNetworkConnections(physical, networks) {
+		_, connectionErr := createPhysicalContainerNetworkConnection(ctx, r.Client, r.NoCacheClient, physical, connectionName, connectionSpec)
+		if connectionErr != nil {
+			log.Error(connectionErr, "Failed to declare networks of a reused container")
+			data.message = connectionErr.Error()
+			return additionalReconciliationNeeded
+		}
+	}
+	data.networksUndeclared = false
+	return noChange
+}
+
 func handleLogicalContainerRunning(
 	ctx context.Context, reconciler *LogicalContainerReconciler, container *apiv2.LogicalContainer,
 	state logicalContainerState, data *logicalContainerData, log logr.Logger,
@@ -705,6 +736,9 @@ func handleLogicalContainerRunning(
 		return change | additionalReconciliationNeeded
 	}
 	data.reason, data.message = "", ""
+	if data.networksUndeclared && physical.DeletionTimestamp.IsZero() {
+		change |= reconciler.declareReusedContainerNetworks(ctx, container, data, physical, log)
+	}
 	publish := state == logicalContainerStateRunning
 	if _, endpointErr := syncLogicalEndpoints(ctx, reconciler.Client, reconciler.NoCacheClient, container, data, logicalContainerOwnerUIDField, &data.unobservedChildren, publish, physical.Status.PortMappings...); endpointErr != nil {
 		log.Error(endpointErr, "Failed to synchronize logical container endpoints")

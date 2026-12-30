@@ -103,9 +103,11 @@ type logicalContainerData struct {
 	lifecycleKey         string
 	physicalContainerUID types.UID
 	physicalImageUID     types.UID
-	unobservedChildren   unobservedLogicalChildren
-	lease                *statestore.ResourceLease
-	leaseFailureMessage  string
+	// True while a reused container still needs connections declared for its networks.
+	networksUndeclared  bool
+	unobservedChildren  unobservedLogicalChildren
+	lease               *statestore.ResourceLease
+	leaseFailureMessage string
 }
 
 func (data *logicalContainerData) Clone() *logicalContainerData {
